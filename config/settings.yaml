@@ -1,0 +1,31 @@
+# Main settings. Safe to commit (no secrets here).
+
+mode: paper            # paper = no real orders. Live trading is not built yet.
+
+watchlist:
+  # exchange, trading symbol as in Angel One's instrument list
+  - {exchange: NSE, symbol: RELIANCE-EQ}
+  - {exchange: NSE, symbol: TCS-EQ}
+  - {exchange: NSE, symbol: HDFCBANK-EQ}
+  - {exchange: NSE, symbol: Nifty 50}
+  - {exchange: NSE, symbol: Nifty Bank}
+
+segments:              # which parts of the instrument list to cache
+  equity: [NSE]
+  futures_options: [NFO]
+  commodities: [MCX]
+
+cache:
+  dir: data/cache
+  instruments_max_age_hours: 20   # instrument list is refreshed once a day
+
+risk:                  # used from step 6 onwards
+  max_loss_per_day_inr: 2000
+  max_capital_per_trade_inr: 20000
+  max_open_positions: 3
+
+news:
+  scam_filter: none    # will point at your scam-filter app once we have it
+  rss_feeds:
+    - https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms
+    - https://www.moneycontrol.com/rss/marketreports.xml

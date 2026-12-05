@@ -1,0 +1,15 @@
+# secrets
+.env
+*.session.json
+
+# runtime data and logs
+data/
+logs/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
