@@ -67,4 +67,4 @@ data/, logs/           created at runtime, git-ignored
 - `.env`, `data/` and `logs/` are git-ignored. Never commit them.
 - The SmartAPI library writes error logs (which include your API key) into `logs/`. Don't share that folder.
 - A home internet IP can change. If login or orders start failing, check your current IP
-  (`curl ifconfig.me`) against the one on your SmartAPI app.
+  (`curl -4 ifconfig.me`, use the IPv4 address) against the one on your SmartAPI app.
