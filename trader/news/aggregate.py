@@ -29,14 +29,35 @@ class SymbolNews:
     social_count: int = 0
     publishers: set = field(default_factory=set)
     flags: list[str] = field(default_factory=list)
-    headlines: list[dict] = field(default_factory=list)
+    headlines: list[dict] = field(default_factory=list)   # trusted news used
+    fake: list[dict] = field(default_factory=list)        # suspicious items, with how they were treated
+    social: list[dict] = field(default_factory=list)      # Reddit discussions
+
+
+def item(a: Article, age: float) -> dict:
+    return {"title": a.title, "url": a.url, "source": a.source, "sentiment": round(a.sentiment, 2),
+            "trust": round(a.trust_score or 0, 2), "age_h": round(age), "flags": list(a.flags),
+            "engagement": a.engagement, "kind": a.kind}
+
+
+def treatment(a: Article) -> str:
+    """Explain what the fake/suspicious item was trying to do and what we did with it."""
+    flags = " ".join(a.flags)
+    if "pump" in flags or (a.sentiment > 0.15 and "fear" not in flags):
+        aim = "trying to make people BUY (hype)"
+    elif "fear" in flags or a.sentiment < -0.15:
+        aim = "trying to make people SELL (panic)"
+    else:
+        aim = "unclear aim"
+    return f"Looks unreliable, {aim}. Ignored: it does not affect the signal."
 
 
 def compile_matchers(keys_aliases: dict[str, list[str]]) -> dict[str, list[re.Pattern]]:
     out = {}
     for key, aliases in keys_aliases.items():
         pats = []
-        for term in [key, *aliases]:
+        extra = [key.capitalize()] if key.isalpha() and len(key) >= 5 else []   # "Reliance", "Wipro"
+        for term in [key, *aliases, *extra]:
             if not term or len(term) < 2:
                 continue
             flags = 0 if term.isupper() else re.IGNORECASE
@@ -112,10 +133,17 @@ def score_symbols(articles: list[Article], flt: ScamFilter, keys: list[str],
         ok = a.trust_score >= (TRUST_MIN_NEWS if is_news else TRUST_MIN_SOCIAL)
         (trusted if ok else flagged).append(a)
         if not ok:
+            for k in a.symbols:
+                if k in result and len(result[k].fake) < 6:
+                    it = item(a, age)
+                    it["treatment"] = treatment(a)
+                    result[k].fake.append(it)
             continue
         for k in a.symbols:
             if k not in acc:
                 continue
+            if not is_news and len(result[k].social) < 6:
+                result[k].social.append(item(a, age))
             if is_news:
                 w = a.trust_score * decay
                 acc[k]["n"][0] += w * a.sentiment
@@ -124,10 +152,8 @@ def score_symbols(articles: list[Article], flt: ScamFilter, keys: list[str],
                 result[k].publishers.add(a.source)
                 if a.sentiment > 0.2: acc[k]["pos_pub"].add(a.source)
                 if a.sentiment < -0.2: acc[k]["neg_pub"].add(a.source)
-                if len(result[k].headlines) < 5:
-                    result[k].headlines.append({"title": a.title, "url": a.url, "source": a.source,
-                                                "sentiment": round(a.sentiment, 2),
-                                                "trust": round(a.trust_score, 2), "age_h": round(age)})
+                if len(result[k].headlines) < 6:
+                    result[k].headlines.append(item(a, age))
             else:
                 w = a.trust_score * decay * (1 + math.log1p(max(a.engagement, 0)) / 3)
                 acc[k]["s"][0] += w * a.sentiment
@@ -145,9 +171,11 @@ def score_symbols(articles: list[Article], flt: ScamFilter, keys: list[str],
         if len(acc[k]["neg_pub"]) >= 2 and r.news_score < 0:
             r.news_score = max(-1.0, r.news_score * 1.2); r.flags.append("confirmed by 2+ trusted outlets (negative)")
         if r.social_count >= 3 and r.social_score > 0.3 and r.news_score <= 0.05:
-            r.flags.append("POSSIBLE PUMP: social hype without trusted news. Social ignored.")
+            r.flags.append("POSSIBLE PUMP: lots of hype on social media but no trusted news behind it. "
+                           "Someone may be trying to make people buy. Social ignored.")
             r.social_score = 0.0
         if r.social_count >= 3 and r.social_score < -0.3 and r.news_score >= -0.05:
-            r.flags.append("POSSIBLE FEAR CAMPAIGN: social panic without trusted news. Social ignored.")
+            r.flags.append("POSSIBLE FEAR CAMPAIGN: lots of panic on social media but no trusted news behind it. "
+                           "Someone may be trying to make people sell. Social ignored.")
             r.social_score = 0.0
     return result, trusted, flagged

@@ -36,10 +36,13 @@ class Scored:
     action: str = "WAIT"
     confidence: int = 0
     reasons: list | None = None
+    world: list | None = None          # world / market headlines (dicts)
+    fund: dict | None = None           # annual revenue / profit
 
 
-def score(u: Underlying, tech: TechSummary, news: SymbolNews, market_news: float, price: float) -> Scored:
-    s = Scored(u, tech, news, market_news, price)
+def score(u: Underlying, tech: TechSummary, news: SymbolNews, market_news: float, price: float,
+          world: list | None = None, fund: dict | None = None) -> Scored:
+    s = Scored(u, tech, news, market_news, price, world=world or [], fund=fund)
     reasons: list[str] = []
     news_part = news.news_score
     if u.category == "stock":
@@ -101,13 +104,78 @@ def _tf_strip(t: TechSummary) -> dict:
     return {tf: (None if r.score is None else round(r.score, 2)) for tf, r in t.per_tf.items()}
 
 
+def _trend_word(x: float) -> str:
+    return "bullish" if x > 0.1 else "bearish" if x < -0.1 else "sideways"
+
+
+def _mood(x: float) -> str:
+    return "positive" if x > 0.1 else "negative" if x < -0.1 else "neutral"
+
+
+def explain(s: Scored) -> dict:
+    """Structured reasons shown under every signal."""
+    from trader.data.fundamentals import summary as fund_summary
+
+    t = s.tech
+    valid = [r for r in t.per_tf.values() if r.score is not None]
+    bull = sum(1 for r in valid if r.score > 0.1)
+    bear = sum(1 for r in valid if r.score < -0.1)
+    chart = [f"Bullish on {bull}, bearish on {bear}, neutral on {len(valid) - bull - bear} of {len(valid)} timeframes"]
+    for tf in ("1M", "1d", "4h", "1h", "30m", "5m"):
+        r = t.per_tf.get(tf)
+        if r and r.score is not None and r.notes:
+            chart.append(f"{tf}: {', '.join(r.notes[:3])}")
+    d = t.per_tf.get("1d")
+    if d and d.support and d.resistance:
+        chart.append(f"Support near {d.support:,.2f}, resistance near {d.resistance:,.2f} (last 20 days)")
+
+    n = s.news
+    news_lines = [f"{n.trusted_count} trusted articles from {len(n.publishers)} outlets. Overall news is {_mood(n.news_score)}."
+                  if n.trusted_count else "No trusted news about this name in the last few days."]
+    news_lines += [f for f in n.flags if f.startswith("confirmed")]
+
+    risk = []
+    if n.news_score < -0.1 and s.action == "BUY":
+        risk.append("news is negative")
+    if n.news_score > 0.1 and s.action == "SELL":
+        risk.append("news is positive")
+    if d and d.rsi and d.rsi > 75:
+        risk.append(f"daily RSI {d.rsi:.0f} is overbought, a pullback is possible")
+    if d and d.rsi and d.rsi < 25:
+        risk.append(f"daily RSI {d.rsi:.0f} is oversold, a bounce is possible")
+    if t.alignment < 0.6:
+        risk.append("timeframes disagree")
+    if s.market_news < -0.15 and s.u.category != "commodity":
+        risk.append("overall market news is negative")
+    risk_txt = "; ".join(risk) or "a sudden market-wide move"
+
+    if s.action == "BUY":
+        verdict = (f"BUY. Chart is {_trend_word(t.score)}, news is {_mood(n.news_score)}. "
+                   f"Main risk: {risk_txt}. Always use the stop-loss.")
+    elif s.action == "SELL":
+        verdict = (f"SELL. Chart is {_trend_word(t.score)}, news is {_mood(n.news_score)}. "
+                   f"Main risk: {risk_txt}. Always use the stop-loss.")
+    else:
+        verdict = (f"WAIT. Signals are not strong enough (score {s.final:+.2f}; needs +0.20 to buy or "
+                   f"-0.20 to sell). Chart {_trend_word(t.score)}, news {_mood(n.news_score)}.")
+    return {
+        "chart": chart,
+        "news": n.headlines[:5], "news_summary": news_lines,
+        "fake": n.fake[:5], "fake_summary": [f for f in n.flags if f.startswith("POSSIBLE")],
+        "social": n.social[:5],
+        "world": (s.world or [])[:4],
+        "fundamentals": fund_summary(s.fund) if s.u.category == "stock" else None,
+        "verdict": verdict,
+    }
+
+
 def _base_row(s: Scored) -> dict:
-    return {"key": s.u.key, "name": s.u.display, "category": s.u.category, "action": s.action,
+    return {"why": explain(s), "key": s.u.key, "name": s.u.display, "category": s.u.category, "action": s.action,
             "score": s.final, "confidence": s.confidence, "price": round(s.price, 2),
             "tech": round(s.tech.score, 2), "news": round(s.news.news_score, 2),
             "social": round(s.news.social_score, 2), "news_count": s.news.trusted_count,
             "social_count": s.news.social_count, "reasons": s.reasons, "flags": s.news.flags,
-            "timeframes": _tf_strip(s.tech), "headlines": s.news.headlines[:3]}
+            "timeframes": _tf_strip(s.tech)}
 
 
 PLAIN = {
@@ -239,3 +307,53 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
                         "max_profit": round(prem * lot)}
             out["options_sell"].append(row)
     return out
+
+
+def holding_advice(s: Scored, h: dict) -> dict:
+    """Hold / sell / buy more / average down for a stock you already own."""
+    qty = int(float(h.get("quantity") or 0))
+    avg = float(h.get("averageprice") or 0)
+    ltp = float(h.get("ltp") or 0) or float(s.price or 0)
+    pnl_pct = (ltp / avg - 1) * 100 if avg else 0.0
+    f = s.final
+    rev_g = (s.fund or {}).get("revenue_growth_pct")
+    d = s.tech.per_tf.get("1d")
+    d_rsi = d.rsi if d and d.rsi else 50
+    support = d.support if d and d.support else None
+    stop = round(max(support or 0, ltp - 2 * _daily_atr(s)), 2)
+    why_extra = []
+
+    if f <= SELL_T:
+        if pnl_pct > 0:
+            verdict, plain = "BOOK PROFIT", "Signals turned negative while you're in profit. Selling locks in the gain."
+        elif rev_g is not None and rev_g > 10 and s.news.news_score > -0.1:
+            verdict = "HOLD WITH STOP"
+            plain = (f"Chart and news are weak, but revenue is still growing {rev_g:+.1f}%. "
+                     f"Hold only if it stays above {stop:,.2f}; sell if it closes below.")
+        else:
+            verdict, plain = "SELL", f"Chart and news are negative. Consider exiting to stop further loss (now {pnl_pct:+.1f}%)."
+    elif f >= BUY_T:
+        if pnl_pct < -5 and (rev_g is None or rev_g > 0):
+            new_avg = (avg + ltp) / 2
+            verdict = "AVERAGE DOWN"
+            plain = (f"Signals are positive and the price is {abs(pnl_pct):.1f}% below your buy price. "
+                     f"Buying {qty} more at about {ltp:,.2f} brings your average to about {new_avg:,.2f}.")
+        elif pnl_pct > 25 and d_rsi > 75:
+            verdict, plain = "HOLD, BOOK PARTIAL", f"Up {pnl_pct:.0f}% and overbought. Keep most, sell a part to lock profit."
+        elif s.tech.alignment >= 0.6:
+            verdict, plain = "BUY MORE", "Chart is strong across timeframes and news supports it. Adding is reasonable."
+        else:
+            verdict, plain = "HOLD", "Positive overall, but timeframes don't fully agree. Keep holding."
+    else:
+        if pnl_pct > 30 and f < 0:
+            verdict, plain = "HOLD, BOOK PARTIAL", f"Up {pnl_pct:.0f}% and signals are fading. Consider selling a part."
+        else:
+            verdict, plain = "HOLD", "No strong signal either way. Keep holding and watch the stop-loss."
+    why_extra.append(f"Your position: {qty} shares at avg {avg:,.2f}, now {ltp:,.2f} ({pnl_pct:+.1f}%).")
+    row = _base_row(s)
+    row["why"]["position"] = why_extra
+    row["why"]["verdict"] = f"{verdict}. {plain}"
+    row |= {"what": f"{verdict}: {s.u.key}", "plain": plain, "verdict": verdict, "qty": qty,
+            "avg": round(avg, 2), "ltp": round(ltp, 2), "pnl": round((ltp - avg) * qty, 2),
+            "pnl_pct": round(pnl_pct, 2), "stop": stop, "fund": s.fund}
+    return row

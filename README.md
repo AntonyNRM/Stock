@@ -39,7 +39,19 @@ Automated, news-aware intraday trading. **Paper mode only for now** (no real ord
    - `ANGEL_TOTP_SECRET` – the text secret shown when you enable TOTP (not the 6-digit code)
    - `ANGEL_PUBLIC_IP` – the same IP you entered as Primary Static IP on the app
 
-## Signals dashboard
+## Live dashboard (runs continuously)
+
+1. Start it:  `./start.sh`  then open **http://localhost:8000**
+2. It re-analyses every 5 minutes while markets are open (every 30 minutes when closed) and re-reads news every 15 minutes. The page updates by itself.
+3. To start it automatically on every login, and restart it if it crashes:  `./scripts/install_autostart.sh`
+   (remove with `./scripts/install_autostart.sh --remove`). Logs: `logs/server.log`.
+4. To open it from your phone on the same Wi-Fi: set `server.host: 0.0.0.0` in `config/settings.yaml`, then open `http://<your-mac-ip>:8000`.
+5. It runs only while your Mac is awake. For 24/7 it will move to the GCP server later.
+
+Tabs: Overview, My holdings (hold / sell / buy more / average down), Stocks, Commodities, Futures, Options (buying and selling), News, All data.
+Every signal has 6 reason boxes: chart, trusted news, fake or manipulative news found, Reddit discussions, world events, and the verdict.
+
+## One-off run (static file)
 
 ```bash
 source .venv/bin/activate

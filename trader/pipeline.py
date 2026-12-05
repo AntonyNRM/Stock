@@ -1,0 +1,258 @@
+"""One analysis cycle: market data -> charts -> news & scam check -> signals -> payload.
+
+Used by scripts/run_analysis.py (run once) and scripts/serve.py (runs forever).
+PAPER MODE: nothing here places orders.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import asdict
+from datetime import datetime, time as dtime, timedelta, timezone
+
+from trader.analysis.technicals import analyse_all
+from trader.config import ROOT, load_credentials
+from trader.data.cache import JsonCache
+from trader.data.candles import CandleStore, build_timeframes
+from trader.data.fundamentals import get_fundamentals
+from trader.data.instruments import load_instruments
+from trader.news.aggregate import compile_matchers, fetch_all, item, score_symbols, tag_symbols
+from trader.news.base import Article
+from trader.news.credibility import RuleBasedFilter
+from trader.news.rss import GoogleNewsSource, RssSource
+from trader.news.social import SUBREDDITS, RedditSource
+from trader.strategy.recommend import build, holding_advice, score
+from trader.universe import NIFTY50_FALLBACK, build_universe, fetch_nifty50
+
+IST = timezone(timedelta(hours=5, minutes=30))
+COMMODITY_QUERY = {
+    "GOLD": "gold price outlook", "GOLDM": "gold price outlook", "SILVER": "silver price outlook",
+    "SILVERM": "silver price outlook", "CRUDEOIL": "crude oil price", "CRUDEOILM": "crude oil price",
+    "NATURALGAS": "natural gas price", "COPPER": "copper price", "ZINC": "zinc price",
+    "ALUMINIUM": "aluminium price", "LEAD": "lead metal price",
+}
+WORLD_QUERIES = ["global stock markets", "US Federal Reserve interest rates", "crude oil OPEC",
+                 "geopolitical tensions markets", "China economy", "dollar rupee forex", "US tariffs trade"]
+MARKET_QUERIES = ["Sensex Nifty outlook", "FII DII flows India", "RBI policy India economy"]
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def market_status(t: datetime | None = None) -> dict:
+    t = t or now_ist()
+    weekday = t.weekday() < 5
+    nse = weekday and dtime(9, 15) <= t.time() <= dtime(15, 30)
+    mcx = weekday and dtime(9, 0) <= t.time() <= dtime(23, 30)
+    if not weekday:
+        label = "Markets closed (weekend)"
+    elif nse:
+        label = "NSE open"
+    elif mcx:
+        label = "NSE closed, MCX open"
+    else:
+        label = "Markets closed"
+    return {"nse_open": nse, "mcx_open": mcx, "any_open": nse or mcx, "label": label}
+
+
+def to_jsonable(a: Article) -> dict:
+    d = asdict(a)
+    d["published"] = a.published.isoformat() if a.published else None
+    return d
+
+
+def from_jsonable(d: dict) -> Article:
+    d = dict(d)
+    d["published"] = datetime.fromisoformat(d["published"]) if d.get("published") else None
+    return Article(**d)
+
+
+class Pipeline:
+    def __init__(self, settings: dict, offline: bool = False, log=print):
+        self.settings = settings
+        self.offline = offline
+        self.log = log
+        self.cache = JsonCache(ROOT / settings["cache"]["dir"])
+        self.client = None
+        self.login_date = None
+        self.need_login = True
+        self.last_news_at = 0.0
+
+    # ---- session ------------------------------------------------------------
+    def ensure_login(self) -> None:
+        if self.offline:
+            return
+        today = now_ist().date()
+        if self.client is None or self.need_login or self.login_date != today:
+            from trader.broker.angel import AngelClient
+            if self.client:
+                self.client.logout()
+            self.log("Logging in to Angel One ...")
+            self.client = AngelClient(load_credentials())
+            self.client.login()
+            self.login_date, self.need_login = today, False
+
+    def close(self) -> None:
+        if self.client:
+            self.client.logout()
+            self.client = None
+
+    def quote_fn(self, ex_tokens: dict) -> dict:
+        if self.client is None:
+            return {}
+        return {str(q.get("symbolToken")): q for q in self.client.quotes(ex_tokens, "FULL")}
+
+    # ---- news -----------------------------------------------------------------
+    def news_sources(self, universe) -> list:
+        ns = self.settings.get("news", {})
+        srcs = [RssSource(u) for u in ns.get("rss_feeds", [])]
+        seen: set[str] = set()
+        for u in universe:
+            if u.category == "stock":
+                q = f'"{u.aliases[0]}" share' if u.aliases else f"{u.key} share price"
+            elif u.category == "index":
+                q = f"{u.display} market today"
+            else:
+                q = COMMODITY_QUERY.get(u.key, f"{u.key.lower()} price")
+            if q in seen:
+                continue
+            seen.add(q)
+            g = GoogleNewsSource(q); g.tag = u.key; srcs.append(g)
+        for q in MARKET_QUERIES:
+            g = GoogleNewsSource(q); g.tag = "NIFTY"; srcs.append(g)
+        for q in WORLD_QUERIES:
+            g = GoogleNewsSource(q); g.tag = "WORLD"; srcs.append(g)
+        if ns.get("reddit", True):
+            srcs += [RedditSource(s) for s in SUBREDDITS]
+        return srcs
+
+    def get_news(self, universe) -> tuple[list[Article], list[str]]:
+        every = 60 * float(self.settings.get("news", {}).get("refresh_minutes", 15))
+        cached = self.cache.get("news_latest")
+        if self.offline or (cached is not None and time.time() - self.last_news_at < every):
+            return [from_jsonable(d) for d in cached or []], []
+        self.log("Reading news, world events and Reddit ...")
+        articles, errors = fetch_all(self.news_sources(universe))
+        if articles:
+            self.cache.set("news_latest", [to_jsonable(a) for a in articles])
+            self.last_news_at = time.time()
+        return articles, errors
+
+    # ---- one full cycle -----------------------------------------------------------
+    def run_cycle(self) -> dict:
+        t0 = time.time()
+        warnings: list[str] = []
+        status = market_status()
+        try:
+            self.ensure_login()
+        except Exception as e:
+            self.need_login = True
+            raise RuntimeError(f"Angel One login failed: {e}") from e
+
+        try:
+            instruments = load_instruments(self.cache, self.settings["cache"]["instruments_max_age_hours"])
+            today = now_ist().date()
+
+            holdings = []
+            if self.client:
+                try:
+                    holdings = self.client.holdings()
+                    self.cache.set("holdings_latest", holdings)
+                except Exception as e:
+                    warnings.append(f"Could not read holdings: {e}")
+            else:
+                holdings = self.cache.get("holdings_latest") or []
+
+            syms = self.cache.get("nifty50", 7 * 86400)
+            if syms is None:
+                syms = NIFTY50_FALLBACK if self.offline else fetch_nifty50()
+                if not self.offline:
+                    self.cache.set("nifty50", syms)
+            universe = build_universe(instruments, today, stock_symbols=syms, holdings=holdings)
+            prices: dict[str, float] = {}
+            if self.client:
+                by_ex: dict[str, list[str]] = {}
+                for u in universe:
+                    by_ex.setdefault(u.exchange, []).append(u.token)
+                for ex, toks in by_ex.items():
+                    for n in range(0, len(toks), 50):
+                        try:
+                            for tok, q in self.quote_fn({ex: toks[n:n + 50]}).items():
+                                if q.get("ltp"):
+                                    prices[tok] = float(q["ltp"])
+                        except Exception as e:
+                            warnings.append(f"Live quotes failed for {ex}: {e}")
+
+            self.log(f"Analysing {len(universe)} instruments on 10 timeframes ...")
+            store = CandleStore(self.client, self.cache)
+            techs, last_bar = {}, None
+            for u in universe:
+                use_cache = self.offline or not (status["nse_open"] if u.exchange != "MCX" else status["mcx_open"])
+                base = store.base_candles(u.exchange, u.token, offline=use_cache)
+                techs[u.key] = analyse_all(build_timeframes(base))
+                bars = base["5m"] or base["1d"]
+                if bars:
+                    if base["5m"] and (last_bar is None or base["5m"][-1][0] > last_bar):
+                        last_bar = base["5m"][-1][0]
+                    prices.setdefault(u.token, bars[-1][4])
+            missing = [u.key for u in universe if not prices.get(u.token)]
+            if missing:
+                warnings.append(f"No price data for: {', '.join(missing)}")
+
+            articles, errors = self.get_news(universe)
+            keys = [u.key for u in universe] + ["WORLD"]
+            tag_symbols(articles, compile_matchers({u.key: u.aliases for u in universe}))
+            sym_news, trusted, flagged = score_symbols(articles, RuleBasedFilter(), keys)
+            world_score = sym_news["WORLD"].news_score
+            nifty_score = sym_news["NIFTY"].news_score if "NIFTY" in sym_news else 0.0
+            market_news = 0.6 * nifty_score + 0.4 * world_score
+            now_utc = datetime.now(timezone.utc)
+            world_items = sorted(
+                [a for a in trusted if "WORLD" in a.symbols],
+                key=lambda a: -abs(a.sentiment))[:8]
+            world = [item(a, (now_utc - (a.published or now_utc)).total_seconds() / 3600) for a in world_items]
+
+            stock_keys = [u.key for u in universe if u.category == "stock"]
+            funds = {} if self.offline and not self.cache.get("fund_RELIANCE") else \
+                get_fundamentals(stock_keys, self.cache)
+
+            scored = [score(u, techs[u.key], sym_news[u.key], market_news, prices[u.token],
+                            world=world, fund=funds.get(u.key))
+                      for u in universe if prices.get(u.token)]
+            recs = build(scored, instruments, today, self.quote_fn if self.client else None,
+                         self.settings["risk"]["max_capital_per_trade_inr"])
+
+            by_key = {s.u.key: s for s in scored}
+            hold_rows = []
+            for h in holdings:
+                sym = str(h.get("tradingsymbol", "")).replace("-EQ", "").replace("-BE", "").strip()
+                if sym in by_key:
+                    hold_rows.append(holding_advice(by_key[sym], h))
+            recs["holdings"] = hold_rows
+
+            def art(a):
+                return {"title": a.title, "url": a.url, "source": a.source, "trust": a.trust_score or 0,
+                        "sentiment": round(a.sentiment, 2), "symbols": a.symbols[:6], "flags": a.flags,
+                        "kind": a.kind}
+
+            trusted.sort(key=lambda a: (-(len(a.symbols) > 0), -abs(a.sentiment)))
+            payload = {
+                "generated": now_ist().strftime("%a %d %b %Y, %I:%M %p IST"),
+                "generated_ts": time.time(),
+                "data_note": (f"last candle {last_bar:%a %d %b %I:%M %p}" if last_bar else "cache"),
+                "market": status,
+                "mode": "paper",
+                "capital_per_trade": self.settings["risk"]["max_capital_per_trade_inr"],
+                "warnings": warnings,
+                "market_news": {"score": round(market_news, 2), "world": world},
+                "recommendations": recs,
+                "news": {"trusted": [art(a) for a in trusted], "flagged": [art(a) for a in flagged],
+                         "errors": errors},
+                "cycle_seconds": round(time.time() - t0),
+            }
+            counts = {k: len(v) for k, v in recs.items() if k != "all"}
+            self.log(f"Cycle done in {payload['cycle_seconds']}s. Signals: {counts}")
+            return payload
+        except Exception:
+            self.need_login = True
+            raise

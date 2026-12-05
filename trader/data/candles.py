@@ -105,7 +105,7 @@ class CandleStore:
         for tf, (interval, days, max_age) in BASE.items():
             key = f"candles_{exchange}_{token}_{tf}"
             rows = self.cache.get(key, None if offline else max_age)
-            if rows is None and not offline and self.client is not None:
+            if rows is None and self.client is not None:
                 rows = self._fetch(exchange, token, interval, days)
                 if rows:
                     self.cache.set(key, rows)

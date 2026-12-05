@@ -73,6 +73,7 @@ class Underlying:
     aliases: list[str] = field(default_factory=list)
     lot_size: int = 1
     fno: bool = False        # has futures/options on NFO
+    holding: bool = False    # you own it (from Angel One holdings)
 
 
 def _parse_expiry(s: str) -> date | None:
@@ -136,7 +137,8 @@ def option_type(inst: dict) -> str:
     return str(inst.get("symbol", ""))[-2:].upper()
 
 
-def build_universe(instruments: list[dict], today: date, stock_symbols: list[str] | None = None) -> list[Underlying]:
+def build_universe(instruments: list[dict], today: date, stock_symbols: list[str] | None = None,
+                   holdings: list[dict] | None = None) -> list[Underlying]:
     out: list[Underlying] = []
     fno_names = {i.get("name") for i in instruments
                  if i.get("exch_seg") == "NFO" and (i.get("instrumenttype") or "").upper() in {"FUTSTK", "FUTIDX"}}
@@ -147,11 +149,31 @@ def build_universe(instruments: list[dict], today: date, stock_symbols: list[str
             out.append(Underlying(fno_name, display, "index", "NSE", inst["symbol"], inst["token"],
                                   ALIASES.get(fno_name, []), fno=fno_name in fno_names))
 
+    seen = set()
     for sym in stock_symbols or fetch_nifty50():
         inst = find(instruments, "NSE", f"{sym}-EQ")
         if inst:
+            seen.add(sym)
             out.append(Underlying(sym, sym, "stock", "NSE", inst["symbol"], inst["token"],
                                   ALIASES.get(sym, []), fno=sym in fno_names))
+
+    held = {}
+    for h in holdings or []:
+        sym = str(h.get("tradingsymbol", "")).replace("-EQ", "").replace("-BE", "").strip()
+        if sym:
+            held[sym] = h
+    for u in out:
+        if u.key in held:
+            u.holding = True
+    for sym, h in held.items():
+        if sym in seen:
+            continue
+        ex = h.get("exchange") or "NSE"
+        inst = find(instruments, ex, h.get("tradingsymbol", "")) or find(instruments, "NSE", f"{sym}-EQ") \
+            or find(instruments, "BSE", sym)
+        if inst:
+            out.append(Underlying(sym, sym, "stock", inst["exch_seg"], inst["symbol"], inst["token"],
+                                  ALIASES.get(sym, []), fno=sym in fno_names, holding=True))
 
     for name in MCX_COMMODITIES:
         fut = nearest_contract(instruments, "MCX", name, {"FUTCOM"}, today, min_days=3)

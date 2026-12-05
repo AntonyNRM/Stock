@@ -24,7 +24,14 @@ risk:                  # used from step 6 onwards
   max_capital_per_trade_inr: 20000
   max_open_positions: 3
 
+server:
+  host: 127.0.0.1      # use 0.0.0.0 to open the dashboard from your phone on the same Wi-Fi
+  port: 8000
+  refresh_minutes_open: 5      # how often to re-analyse while markets are open
+  refresh_minutes_closed: 30   # and when they're closed
+
 news:
+  refresh_minutes: 15  # how often to re-read news and Reddit
   scam_filter: rules   # built-in rule-based check; your own scam-filter app can replace it
   reddit: true         # read r/IndianStreetBets, r/IndianStockMarket, ... (counts only 15%)
   rss_feeds:

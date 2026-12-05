@@ -68,6 +68,10 @@ class AngelClient:
     def funds(self) -> dict:
         return self.api.rmsLimit().get("data") or {}
 
+    def holdings(self) -> list[dict]:
+        resp = self.api.holding()
+        return (resp or {}).get("data") or []
+
     # ---- market data ---------------------------------------------------
     def ltp(self, exchange: str, symbol: str, token: str) -> float | None:
         resp = self.api.ltpData(exchange, symbol, token)
