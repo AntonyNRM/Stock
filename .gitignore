@@ -3,8 +3,8 @@
 *.session.json
 
 # runtime data and logs
-data/
-logs/
+/data/
+/logs/
 
 # python
 __pycache__/
