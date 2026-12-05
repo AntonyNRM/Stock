@@ -72,6 +72,40 @@ class AngelClient:
         resp = self.api.holding()
         return (resp or {}).get("data") or []
 
+    # ---- orders (LIVE) ---------------------------------------------------
+    # SEBI rules from April 2026: API orders must come from your registered static IP,
+    # and MARKET / IOC orders are not allowed for algos. So we only send LIMIT orders.
+    def place_limit_order(self, symbol: str, token: str, exchange: str, side: str, qty: int,
+                          price: float, product: str) -> tuple[str | None, str | None]:
+        params = {
+            "variety": "NORMAL", "tradingsymbol": symbol, "symboltoken": str(token),
+            "transactiontype": side, "exchange": exchange, "ordertype": "LIMIT",
+            "producttype": product, "duration": "DAY", "price": f"{price:.2f}",
+            "quantity": str(int(qty)), "squareoff": "0", "stoploss": "0",
+        }
+        resp = self.api.placeOrderFullResponse(params)
+        if resp and resp.get("status") and resp.get("data"):
+            return str(resp["data"].get("orderid")), None
+        return None, (resp or {}).get("message") or "order rejected by broker"
+
+    def cancel_order(self, order_id: str) -> None:
+        self.api.cancelOrder(order_id, "NORMAL")
+
+    def order_book(self) -> dict[str, dict]:
+        resp = self.api.orderBook()
+        return {str(o.get("orderid")): o for o in ((resp or {}).get("data") or [])}
+
+    def margin_required(self, exchange: str, token: str, qty: int, price: float, product: str, side: str) -> float | None:
+        try:
+            resp = self.api.getMarginApi({"positions": [{
+                "exchange": exchange, "qty": int(qty), "price": float(price), "productType": product,
+                "token": str(token), "tradeType": side}]})
+            data = (resp or {}).get("data") or {}
+            v = data.get("totalMarginRequired")
+            return float(v) if v is not None else None
+        except Exception:
+            return None
+
     # ---- market data ---------------------------------------------------
     def ltp(self, exchange: str, symbol: str, token: str) -> float | None:
         resp = self.api.ltpData(exchange, symbol, token)

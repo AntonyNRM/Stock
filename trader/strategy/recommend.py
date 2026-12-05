@@ -18,7 +18,7 @@ from typing import Callable
 
 from trader.analysis.technicals import TechSummary
 from trader.news.aggregate import SymbolNews
-from trader.universe import Underlying, nearest_contract, option_chain, option_type, strike_of
+from trader.universe import Underlying, nearest_contract, option_chain, option_type, strike_of, tick_of
 
 BUY_T, SELL_T = 0.20, -0.20
 NEWS_VETO = 0.35
@@ -175,7 +175,18 @@ def _base_row(s: Scored) -> dict:
             "tech": round(s.tech.score, 2), "news": round(s.news.news_score, 2),
             "social": round(s.news.social_score, 2), "news_count": s.news.trusted_count,
             "social_count": s.news.social_count, "reasons": s.reasons, "flags": s.news.flags,
-            "timeframes": _tf_strip(s.tech)}
+            "timeframes": _tf_strip(s.tech),
+            "order": (order_info("stock" if s.u.category == "stock" else "commodity", s.u.symbol, s.u.token,
+                                 s.u.exchange, s.u.lot_size, s.u.tick, "SELL" if s.action == "SELL" else "BUY")
+                      if s.u.category in {"stock", "commodity"} else None),
+            "stop_hint": levels(s.price, _atr30(s), s.action if s.action != "WAIT" else "BUY")["stop"],
+            "target_hint": levels(s.price, _atr30(s), s.action if s.action != "WAIT" else "BUY")["target"]}
+
+
+def order_info(kind: str, symbol: str, token: str, exchange: str, lot: int, tick: float, side: str) -> dict:
+    """Everything the order ticket needs to place this trade."""
+    return {"kind": kind, "symbol": symbol, "token": str(token), "exchange": exchange,
+            "lot": int(lot or 1), "tick": tick, "side": side}
 
 
 PLAIN = {
@@ -204,6 +215,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
         row = _base_row(s) | levels(s.price, _atr30(s), s.action)
         row["qty"] = max(1, math.floor(capital_per_trade / s.price)) if s.price else 0
         row["capital"] = round(row["qty"] * s.price)
+        row["order"] = order_info("stock", s.u.symbol, s.u.token, s.u.exchange, 1, s.u.tick, s.action)
         row["what"] = f"{s.action} {s.u.key} (cash, intraday)"
         row["plain"] = PLAIN[("stock", s.action)]
         out["stocks"].append(row)
@@ -211,6 +223,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
     for s in ranked(lambda s: s.u.category == "commodity"):
         row = _base_row(s) | levels(s.price, _atr30(s), s.action)
         row["lot"] = s.u.lot_size
+        row["order"] = order_info("commodity", s.u.symbol, s.u.token, "MCX", s.u.lot_size, s.u.tick, s.action)
         row["what"] = f"{s.action} {s.u.symbol} (MCX future)"
         row["plain"] = PLAIN[("commodity", s.action)]
         out["commodities"].append(row)
@@ -266,6 +279,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
             fp = ltp(f) or s.price
             lot = int(float(f.get("lotsize") or 1))
             row = _base_row(s) | levels(fp, _atr30(s), s.action)
+            row["order"] = order_info("future", f["symbol"], f["token"], "NFO", lot, tick_of(f), s.action)
             row |= {"what": f"{s.action} {f['symbol']}", "lot": lot, "expiry": f.get("expiry"),
                     "contract_value": round(fp * lot), "margin_approx": round(fp * lot * lot_mult),
                     "plain": PLAIN[("future", s.action)]}
@@ -278,6 +292,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
             under = levels(s.price, _atr30(s), s.action)
             row = _base_row(s)
             side = "UP" if s.action == "BUY" else "DOWN"
+            row["order"] = order_info("option_buy", o["symbol"], o["token"], "NFO", lot, tick_of(o), "BUY")
             row |= {"what": f"BUY {o['symbol']}", "strike": strike_of(o), "type": option_type(o),
                     "expiry": o.get("expiry"), "lot": lot, "premium": prem,
                     "underlying_stop": under["stop"], "underlying_target": under["target"],
@@ -297,6 +312,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
             k = strike_of(o)
             stays = "ABOVE" if option_type(o) == "PE" else "BELOW"
             row = _base_row(s)
+            row["order"] = order_info("option_sell", o["symbol"], o["token"], "NFO", lot, tick_of(o), "SELL")
             row |= {"what": f"SELL {o['symbol']}", "strike": k, "type": option_type(o),
                     "expiry": o.get("expiry"), "lot": lot, "premium": prem,
                     "margin_approx": round(s.price * lot * lot_mult),
@@ -355,5 +371,7 @@ def holding_advice(s: Scored, h: dict) -> dict:
     row["why"]["verdict"] = f"{verdict}. {plain}"
     row |= {"what": f"{verdict}: {s.u.key}", "plain": plain, "verdict": verdict, "qty": qty,
             "avg": round(avg, 2), "ltp": round(ltp, 2), "pnl": round((ltp - avg) * qty, 2),
-            "pnl_pct": round(pnl_pct, 2), "stop": stop, "fund": s.fund}
+            "pnl_pct": round(pnl_pct, 2), "stop": stop, "fund": s.fund,
+            "order": order_info("holding", s.u.symbol, s.u.token, s.u.exchange, 1, s.u.tick,
+                                "SELL" if verdict in {"SELL", "BOOK PROFIT"} else "BUY")}
     return row

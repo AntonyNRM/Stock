@@ -74,6 +74,16 @@ class Underlying:
     lot_size: int = 1
     fno: bool = False        # has futures/options on NFO
     holding: bool = False    # you own it (from Angel One holdings)
+    tick: float = 0.05       # minimum price step
+
+
+def tick_of(inst: dict) -> float:
+    """Angel's master stores tick size in paise (5.0 = Rs 0.05)."""
+    try:
+        t = float(inst.get("tick_size") or 5) / 100
+        return t if t > 0 else 0.05
+    except (TypeError, ValueError):
+        return 0.05
 
 
 def _parse_expiry(s: str) -> date | None:
@@ -155,7 +165,7 @@ def build_universe(instruments: list[dict], today: date, stock_symbols: list[str
         if inst:
             seen.add(sym)
             out.append(Underlying(sym, sym, "stock", "NSE", inst["symbol"], inst["token"],
-                                  ALIASES.get(sym, []), fno=sym in fno_names))
+                                  ALIASES.get(sym, []), fno=sym in fno_names, tick=tick_of(inst)))
 
     held = {}
     for h in holdings or []:
@@ -173,12 +183,12 @@ def build_universe(instruments: list[dict], today: date, stock_symbols: list[str
             or find(instruments, "BSE", sym)
         if inst:
             out.append(Underlying(sym, sym, "stock", inst["exch_seg"], inst["symbol"], inst["token"],
-                                  ALIASES.get(sym, []), fno=sym in fno_names, holding=True))
+                                  ALIASES.get(sym, []), fno=sym in fno_names, holding=True, tick=tick_of(inst)))
 
     for name in MCX_COMMODITIES:
         fut = nearest_contract(instruments, "MCX", name, {"FUTCOM"}, today, min_days=3)
         if fut:
             out.append(Underlying(name, f"{name} {fut.get('expiry', '')}", "commodity", "MCX",
                                   fut["symbol"], fut["token"], ALIASES.get(name, []),
-                                  lot_size=int(float(fut.get("lotsize") or 1))))
+                                  lot_size=int(float(fut.get("lotsize") or 1)), tick=tick_of(fut)))
     return out

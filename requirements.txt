@@ -7,3 +7,4 @@ python-dotenv>=1.0
 PyYAML>=6.0
 pytest>=8.0
 yfinance>=0.2.50
+anthropic>=2.0

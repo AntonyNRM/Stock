@@ -51,6 +51,30 @@ Automated, news-aware intraday trading. **Paper mode only for now** (no real ord
 Tabs: Overview, My holdings (hold / sell / buy more / average down), Stocks, Commodities, Futures, Options (buying and selling), News, All data.
 Every signal has 6 reason boxes: chart, trusted news, fake or manipulative news found, Reddit discussions, world events, and the verdict.
 
+## Trading from the dashboard
+
+1. Every signal and holding has 4 buttons: **Buy**, **Sell** (real money), **Paper Buy**, **Paper Sell** (simulated with live prices).
+2. The order ticket pre-fills quantity, limit price, target and stop. Tick:
+   - place the target order right after the entry fills
+   - smart stop: watch the drop, explain why (real news / whole market / likely manipulation), exit at your max loss %
+   - exit early on real (trusted) negative news
+   - let Claude exit if it advises EXIT (only if the Claude analyst is on)
+3. **Positions** tab: open trades, live P&L, loss vs your max loss, status and reasons, Exit / Edit buttons.
+4. **Journal** tab: paper and real results kept separate (win rate, total P&L, accuracy when following the signal). Download as CSV.
+5. Real orders are **off** until you set `trading.allow_live: true` in `config/settings.yaml`. Then each real order needs a confirm tick.
+   Guards: daily loss limit (kill switch turns on by itself), max open trades, max order value, funds/margin check, price must be within 5% of live.
+6. Only LIMIT orders are sent (SEBI's April 2026 rules ban market orders for API trading). Orders must come from your registered static IP.
+
+## Claude analyst (optional)
+
+1. Get an API key at console.anthropic.com and add `ANTHROPIC_API_KEY=...` to `.env`. Then run `./update.sh` or restart the service.
+2. It reviews the top signals every 15 minutes during market hours (every 2 hours when closed), and advises HOLD/EXIT when a trade falls below its soft stop.
+3. Cost with the default `claude-opus-5-5`: about $1 to $3 per market day. `claude-haiku-5-5` in settings is roughly 40x cheaper.
+
+## Updating
+
+`./update.sh` downloads the latest code, installs packages, runs tests and restarts the dashboard.
+
 ## One-off run (static file)
 
 ```bash

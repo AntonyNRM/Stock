@@ -24,8 +24,17 @@ TRUSTED = {
     "hindustantimes.com": 0.75, "timesofindia.indiatimes.com": 0.75, "nseindia.com": 1.0,
     "bseindia.com": 1.0, "pib.gov.in": 1.0, "rbi.org.in": 1.0, "sebi.gov.in": 1.0,
     "ft.com": 0.95, "wsj.com": 0.95, "cnbc.com": 0.85, "apnews.com": 0.9, "bbc.com": 0.85,
-    "zeebiz.com": 0.7, "goodreturns.in": 0.6, "marketscreener.com": 0.7, "investing.com": 0.7,
+    "zeebiz.com": 0.7, "goodreturns.in": 0.65, "marketscreener.com": 0.7, "investing.com": 0.7,
+    "upstox.com": 0.68, "groww.in": 0.68, "angelone.in": 0.68, "zerodha.com": 0.7, "kotaksecurities.com": 0.68,
+    "kotakneo.com": 0.68, "tradingview.com": 0.65, "5paisa.com": 0.65, "icicidirect.com": 0.68,
+    "motilaloswal.com": 0.68, "trendlyne.com": 0.65, "tickertape.in": 0.65, "screener.in": 0.65,
+    "news18.com": 0.7, "ndtv.com": 0.75, "indiatoday.in": 0.72, "firstpost.com": 0.7, "theprint.in": 0.72,
+    "deccanherald.com": 0.72, "telegraphindia.com": 0.72, "thequint.com": 0.68, "outlookbusiness.com": 0.72,
+    "fortuneindia.com": 0.75, "forbesindia.com": 0.75, "entrackr.com": 0.68, "inc42.com": 0.68,
+    "yahoo.com": 0.75, "marketwatch.com": 0.8, "barrons.com": 0.85, "theguardian.com": 0.85,
+    "nytimes.com": 0.85, "aljazeera.com": 0.8, "economist.com": 0.9, "kitco.com": 0.75, "oilprice.com": 0.7,
 }
+UNKNOWN_TRUST = 0.62   # unknown sites pass the bar but count less than known outlets
 TRUSTED_NAMES = {"Economic Times": 0.9, "The Economic Times": 0.9, "Moneycontrol": 0.85, "Mint": 0.9,
                  "Business Standard": 0.9, "Reuters": 0.95, "Bloomberg": 0.95, "CNBC TV18": 0.85,
                  "NDTV Profit": 0.85, "The Hindu BusinessLine": 0.9, "Financial Express": 0.85,
@@ -53,9 +62,11 @@ class RuleBasedFilter:
         if a.kind == "social":
             base = 0.45
         else:
-            base = TRUSTED.get(a.domain.replace("www.", ""), TRUSTED_NAMES.get(a.source, 0.5))
-            if base == 0.5:
-                flags.append("unknown publisher")
+            dom = a.domain.replace("www.", "")
+            base = TRUSTED.get(dom) or next((v for d, v in TRUSTED.items() if dom.endswith("." + d)), None) \
+                or TRUSTED_NAMES.get(a.source)
+            if base is None:
+                base = UNKNOWN_TRUST
         pump = [w for w in PUMP if w in text]
         fear = [w for w in FEAR if w in text]
         if pump:

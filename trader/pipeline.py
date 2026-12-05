@@ -67,9 +67,19 @@ def from_jsonable(d: dict) -> Article:
     return Article(**d)
 
 
+def _attach_ai(recs: dict, cache: dict) -> None:
+    for name, rows in recs.items():
+        for r in rows:
+            if r.get("key") in cache:
+                r["ai"] = cache[r["key"]]
+
+
 class Pipeline:
-    def __init__(self, settings: dict, offline: bool = False, log=print):
+    def __init__(self, settings: dict, offline: bool = False, log=print, analyst=None):
         self.settings = settings
+        self.analyst = analyst
+        self.ai_cache: dict = {}
+        self.ai_at = 0.0
         self.offline = offline
         self.log = log
         self.cache = JsonCache(ROOT / settings["cache"]["dir"])
@@ -137,6 +147,27 @@ class Pipeline:
             self.cache.set("news_latest", [to_jsonable(a) for a in articles])
             self.last_news_at = time.time()
         return articles, errors
+
+    # ---- Claude second opinion (optional) -------------------------------------------
+    def ai_review(self, recs: dict, status: dict, market_news: float, world: list) -> dict:
+        a = self.analyst
+        if not a or not a.enabled:
+            return {"enabled": False, "note": "Add ANTHROPIC_API_KEY to .env to turn on the Claude analyst."}
+        ai_cfg = self.settings.get("ai", {}) or {}
+        every = 60 * float(ai_cfg.get("review_minutes_open", 15) if status["any_open"] else ai_cfg.get("review_minutes_closed", 120))
+        if time.time() - self.ai_at >= every:
+            picks = recs["stocks"][:4] + recs["commodities"][:2] + recs["futures"][:2] + recs["options_buy"][:2]
+            picks += [h for h in recs.get("holdings", []) if h.get("verdict") != "HOLD"][:6]
+            if picks:
+                self.log(f"Asking Claude to review {len(picks)} signals ...")
+                res = a.review(picks, {"market_news_score": round(market_news, 2), "status": status["label"],
+                                       "world": [w["title"] for w in world[:5]]})
+                if res:
+                    self.ai_cache = res
+                    self.ai_at = time.time()
+        _attach_ai(recs, self.ai_cache)
+        return a.status() | {"market_view": self.ai_cache.get("_market_view", ""),
+                             "reviewed_at": self.ai_at or None}
 
     # ---- one full cycle -----------------------------------------------------------
     def run_cycle(self) -> dict:
@@ -230,6 +261,8 @@ class Pipeline:
                     hold_rows.append(holding_advice(by_key[sym], h))
             recs["holdings"] = hold_rows
 
+            ai_info = self.ai_review(recs, status, market_news, world)
+
             def art(a):
                 return {"title": a.title, "url": a.url, "source": a.source, "trust": a.trust_score or 0,
                         "sentiment": round(a.sentiment, 2), "symbols": a.symbols[:6], "flags": a.flags,
@@ -249,6 +282,7 @@ class Pipeline:
                 "news": {"trusted": [art(a) for a in trusted], "flagged": [art(a) for a in flagged],
                          "errors": errors},
                 "cycle_seconds": round(time.time() - t0),
+                "ai": ai_info,
             }
             counts = {k: len(v) for k, v in recs.items() if k != "all"}
             self.log(f"Cycle done in {payload['cycle_seconds']}s. Signals: {counts}")

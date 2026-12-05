@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import sys
 import threading
 import time
@@ -20,9 +21,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from trader.ai.analyst import Analyst  # noqa: E402
 from trader.config import ROOT, load_settings  # noqa: E402
 from trader.dashboard.render import page  # noqa: E402
 from trader.pipeline import Pipeline, market_status, now_ist  # noqa: E402
+from trader.trading.manager import TradeManager  # noqa: E402
 
 OUT = ROOT / "data" / "output"
 LOGS = ROOT / "logs"
@@ -55,9 +58,8 @@ class State:
             self.status["last_update_ts"] = p.get("generated_ts")
 
 
-def loop(state: State, settings: dict, offline: bool, log) -> None:
+def loop(state: State, settings: dict, pipe: Pipeline, log) -> None:
     srv = settings.get("server", {})
-    pipe = Pipeline(settings, offline=offline, log=log)
     failures = 0
     while True:
         state.status["state"] = "updating"
@@ -84,8 +86,19 @@ def loop(state: State, settings: dict, offline: bool, log) -> None:
         state.wake.clear()
 
 
-def make_handler(state: State):
-    html = page().encode()
+def monitor(tm: TradeManager, settings: dict, log) -> None:
+    every = float((settings.get("trading") or {}).get("monitor_seconds", 15))
+    while True:
+        try:
+            tm.tick()
+        except Exception as e:
+            tm.last_tick_error = str(e)
+            log(f"Monitor error: {e}")
+        time.sleep(every)
+
+
+def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool):
+    html = page(token=token).encode()
 
     class H(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, ctype: str):
@@ -104,15 +117,47 @@ def make_handler(state: State):
                 self._send(200, body, "application/json")
             elif self.path.startswith("/api/status"):
                 self._send(200, json.dumps(state.status, default=str).encode(), "application/json")
+            elif self.path.startswith("/api/trades"):
+                self._send(200, json.dumps(tm.snapshot(), default=str).encode(), "application/json")
+            elif self.path.startswith("/api/journal.csv"):
+                body = tm.journal.read_bytes() if tm.journal.exists() else b"no trades yet\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv")
+                self.send_header("Content-Disposition", "attachment; filename=trade_journal.csv")
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
-            if self.path.startswith("/api/refresh"):
-                state.wake.set()
-                self._send(200, b'{"ok":true}', "application/json")
-            else:
-                self._send(404, b"not found", "text/plain")
+            # Custom header + random token: blocks other websites from sending orders via your browser.
+            if self.headers.get("X-Token") != token:
+                return self._send(403, b'{"error":"bad token - reload the page"}', "application/json")
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except Exception:
+                return self._send(400, b'{"error":"bad request"}', "application/json")
+            try:
+                if self.path.startswith("/api/refresh"):
+                    state.wake.set()
+                    res = {"ok": True}
+                elif not allow_orders:
+                    raise ValueError("Orders are disabled when the dashboard is opened from another device")
+                elif self.path.startswith("/api/order"):
+                    res = tm.place(body)
+                elif self.path.startswith("/api/trade/exit"):
+                    res = tm.exit(body["id"], body.get("reason") or "manual exit")
+                elif self.path.startswith("/api/trade/update"):
+                    res = tm.update(body["id"], body.get("fields") or {})
+                elif self.path.startswith("/api/kill"):
+                    tm.set_kill(bool(body.get("on")))
+                    res = {"ok": True}
+                else:
+                    return self._send(404, b"not found", "text/plain")
+                self._send(200, json.dumps(res, default=str).encode(), "application/json")
+            except Exception as e:
+                self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
 
         def log_message(self, *a):   # keep the console quiet
             pass
@@ -135,8 +180,15 @@ def main() -> int:
         logging.info(msg)
 
     state = State()
-    threading.Thread(target=loop, args=(state, settings, "--offline" in sys.argv, log), daemon=True).start()
-    server = ThreadingHTTPServer((host, port), make_handler(state))
+    analyst = Analyst(settings, log=log)
+    log(f"Claude analyst: {'ON (' + analyst.model + ')' if analyst.enabled else 'off (no ANTHROPIC_API_KEY)'}")
+    pipe = Pipeline(settings, offline="--offline" in sys.argv, log=log, analyst=analyst)
+    tm = TradeManager(settings, ROOT / "data" / "trades", lambda: pipe.client, lambda: state.payload, analyst, log)
+    threading.Thread(target=loop, args=(state, settings, pipe, log), daemon=True).start()
+    threading.Thread(target=monitor, args=(tm, settings, log), daemon=True).start()
+    token = secrets.token_hex(16)
+    allow_orders = host in ("127.0.0.1", "localhost") or bool((settings.get("trading") or {}).get("allow_remote_orders"))
+    server = ThreadingHTTPServer((host, port), make_handler(state, tm, token, allow_orders))
     log(f"Dashboard running at http://{'localhost' if host == '127.0.0.1' else host}:{port}  (Ctrl+C to stop)")
     try:
         server.serve_forever()
