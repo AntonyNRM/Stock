@@ -1,0 +1,241 @@
+"""Turn chart + news scores into clear, plain-English trade signals per category.
+
+Rules (in order of priority):
+1. Trusted news counts most (45%), chart next (40%), social chatter least (15%).
+   If there is no trusted news, the chart decides (85%) with lower confidence.
+2. Strong negative news blocks a BUY, strong positive news blocks a SELL.
+3. Score >= +0.20 -> BUY, <= -0.20 -> SELL, otherwise WAIT.
+4. Stop-loss = 1.5 x ATR (30-min bars). Target = 2 x the risk.
+
+These are signals for paper trading, not guarantees.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date
+from typing import Callable
+
+from trader.analysis.technicals import TechSummary
+from trader.news.aggregate import SymbolNews
+from trader.universe import Underlying, nearest_contract, option_chain, option_type, strike_of
+
+BUY_T, SELL_T = 0.20, -0.20
+NEWS_VETO = 0.35
+QuoteFn = Callable[[dict[str, list[str]]], dict[str, dict]]
+
+
+@dataclass
+class Scored:
+    u: Underlying
+    tech: TechSummary
+    news: SymbolNews
+    market_news: float
+    price: float
+    final: float = 0.0
+    action: str = "WAIT"
+    confidence: int = 0
+    reasons: list | None = None
+
+
+def score(u: Underlying, tech: TechSummary, news: SymbolNews, market_news: float, price: float) -> Scored:
+    s = Scored(u, tech, news, market_news, price)
+    reasons: list[str] = []
+    news_part = news.news_score
+    if u.category == "stock":
+        news_part = max(-1.0, min(1.0, news_part + 0.3 * market_news))
+    has_news = news.trusted_count > 0 or (u.category == "stock" and abs(market_news) > 0.05)
+    if has_news:
+        final = 0.45 * news_part + 0.40 * tech.score + 0.15 * news.social_score
+    else:
+        final = 0.85 * tech.score + 0.15 * news.social_score
+
+    if news.trusted_count:
+        mood = "positive" if news.news_score > 0.1 else "negative" if news.news_score < -0.1 else "neutral"
+        reasons.append(f"News {mood} ({news.trusted_count} trusted articles, {len(news.publishers)} outlets)")
+    else:
+        reasons.append("No trusted news for this name: chart-only signal")
+    if news_part <= -NEWS_VETO and final > 0:
+        final = min(final, 0.1); reasons.append("Negative news overrides the bullish chart")
+    if news_part >= NEWS_VETO and final < 0:
+        final = max(final, -0.1); reasons.append("Positive news overrides the bearish chart")
+
+    trend = "bullish" if tech.score > 0.1 else "bearish" if tech.score < -0.1 else "sideways"
+    reasons.append(f"Chart {trend} on {round(tech.alignment * 100)}% of timeframes")
+    reasons += tech.key_notes[:2]
+    reasons += [f for f in news.flags if f.startswith("POSSIBLE")]
+
+    s.final = round(final, 3)
+    s.action = "BUY" if final >= BUY_T else "SELL" if final <= SELL_T else "WAIT"
+    agree = news.trusted_count and (news_part * tech.score > 0)
+    s.confidence = int(min(90, 100 * abs(final) * (0.6 + 0.4 * tech.alignment) + (10 if agree else 0)))
+    s.reasons = reasons
+    return s
+
+
+def _atr30(s: Scored) -> float:
+    r = s.tech.per_tf.get("30m")
+    if r and r.atr:
+        return r.atr
+    r = s.tech.per_tf.get("1h")
+    if r and r.atr:
+        return r.atr * 0.7
+    return s.price * 0.01
+
+
+def _daily_atr(s: Scored) -> float:
+    r = s.tech.per_tf.get("1d")
+    return r.atr if r and r.atr else s.price * 0.015
+
+
+def levels(price: float, atr: float, action: str) -> dict:
+    risk = 1.5 * atr
+    if action == "BUY":
+        return {"entry": round(price, 2), "stop": round(price - risk, 2), "target": round(price + 2 * risk, 2)}
+    if action == "SELL":
+        return {"entry": round(price, 2), "stop": round(price + risk, 2), "target": round(price - 2 * risk, 2)}
+    return {"entry": round(price, 2), "stop": None, "target": None}
+
+
+def _tf_strip(t: TechSummary) -> dict:
+    return {tf: (None if r.score is None else round(r.score, 2)) for tf, r in t.per_tf.items()}
+
+
+def _base_row(s: Scored) -> dict:
+    return {"key": s.u.key, "name": s.u.display, "category": s.u.category, "action": s.action,
+            "score": s.final, "confidence": s.confidence, "price": round(s.price, 2),
+            "tech": round(s.tech.score, 2), "news": round(s.news.news_score, 2),
+            "social": round(s.news.social_score, 2), "news_count": s.news.trusted_count,
+            "social_count": s.news.social_count, "reasons": s.reasons, "flags": s.news.flags,
+            "timeframes": _tf_strip(s.tech), "headlines": s.news.headlines[:3]}
+
+
+PLAIN = {
+    ("stock", "BUY"): "Buy now and sell later today at the target or the stop. You profit if the price goes UP.",
+    ("stock", "SELL"): "Intraday short: sell first, buy back later today. You profit if the price goes DOWN. Close by 3:15 PM.",
+    ("commodity", "BUY"): "Buy the futures contract. You profit if the price goes UP.",
+    ("commodity", "SELL"): "Sell the futures contract. You profit if the price goes DOWN.",
+    ("future", "BUY"): "Buy 1 lot of the future. You profit if it goes UP. Loss can exceed margin if not stopped.",
+    ("future", "SELL"): "Sell 1 lot of the future. You profit if it goes DOWN. Loss can exceed margin if not stopped.",
+}
+
+
+def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: QuoteFn | None,
+          capital_per_trade: float, max_per_list: int = 6) -> dict:
+    out = {"stocks": [], "commodities": [], "futures": [], "options_buy": [], "options_sell": [], "all": []}
+    for s in scored:
+        out["all"].append(_base_row(s))
+
+    def ranked(cat_filter):
+        items = [s for s in scored if cat_filter(s) and s.action != "WAIT"]
+        buys = sorted([s for s in items if s.action == "BUY"], key=lambda s: -s.final)[:max_per_list]
+        sells = sorted([s for s in items if s.action == "SELL"], key=lambda s: s.final)[:max_per_list]
+        return buys + sells
+
+    for s in ranked(lambda s: s.u.category == "stock"):
+        row = _base_row(s) | levels(s.price, _atr30(s), s.action)
+        row["qty"] = max(1, math.floor(capital_per_trade / s.price)) if s.price else 0
+        row["capital"] = round(row["qty"] * s.price)
+        row["what"] = f"{s.action} {s.u.key} (cash, intraday)"
+        row["plain"] = PLAIN[("stock", s.action)]
+        out["stocks"].append(row)
+
+    for s in ranked(lambda s: s.u.category == "commodity"):
+        row = _base_row(s) | levels(s.price, _atr30(s), s.action)
+        row["lot"] = s.u.lot_size
+        row["what"] = f"{s.action} {s.u.symbol} (MCX future)"
+        row["plain"] = PLAIN[("commodity", s.action)]
+        out["commodities"].append(row)
+
+    # F&O: indices always, plus the strongest F&O stocks
+    fno = [s for s in scored if s.u.fno and s.action != "WAIT"]
+    idx = [s for s in fno if s.u.category == "index"]
+    stk = sorted([s for s in fno if s.u.category == "stock"], key=lambda s: -abs(s.final))[:8]
+    picks = idx + stk
+
+    futs, opts_b, opts_s = {}, {}, {}
+    for s in picks:
+        itype = {"FUTIDX"} if s.u.category == "index" else {"FUTSTK"}
+        f = nearest_contract(instruments, "NFO", s.u.key, itype, today, min_days=1)
+        if f:
+            futs[s.u.key] = f
+        exp, chain = option_chain(instruments, s.u.key, today)
+        if not chain:
+            continue
+        strikes = sorted({strike_of(i) for i in chain})
+        atm = min(strikes, key=lambda k: abs(k - s.price))
+        want = "CE" if s.action == "BUY" else "PE"
+        opts_b[s.u.key] = next((i for i in chain if strike_of(i) == atm and option_type(i) == want), None)
+        d_atr = _daily_atr(s)
+        if s.action == "BUY":   # bullish -> sell put below price
+            cands = [k for k in strikes if k <= s.price - d_atr]
+            k = max(cands) if cands else None
+            sell_type = "PE"
+        else:                   # bearish -> sell call above price
+            cands = [k for k in strikes if k >= s.price + d_atr]
+            k = min(cands) if cands else None
+            sell_type = "CE"
+        if k is not None:
+            opts_s[s.u.key] = next((i for i in chain if strike_of(i) == k and option_type(i) == sell_type), None)
+
+    tokens = [i["token"] for i in list(futs.values()) + list(opts_b.values()) + list(opts_s.values()) if i]
+    quotes: dict[str, dict] = {}
+    if quote_fn and tokens:
+        for n in range(0, len(tokens), 50):
+            try:
+                quotes |= quote_fn({"NFO": tokens[n:n + 50]})
+            except Exception:
+                pass
+
+    def ltp(inst):
+        q = quotes.get(str(inst["token"])) if inst else None
+        return float(q["ltp"]) if q and q.get("ltp") else None
+
+    for s in picks:
+        lot_mult = 0.12 if s.u.category == "index" else 0.20
+        f = futs.get(s.u.key)
+        if f:
+            fp = ltp(f) or s.price
+            lot = int(float(f.get("lotsize") or 1))
+            row = _base_row(s) | levels(fp, _atr30(s), s.action)
+            row |= {"what": f"{s.action} {f['symbol']}", "lot": lot, "expiry": f.get("expiry"),
+                    "contract_value": round(fp * lot), "margin_approx": round(fp * lot * lot_mult),
+                    "plain": PLAIN[("future", s.action)]}
+            out["futures"].append(row)
+
+        o = opts_b.get(s.u.key)
+        if o:
+            prem = ltp(o)
+            lot = int(float(o.get("lotsize") or 1))
+            under = levels(s.price, _atr30(s), s.action)
+            row = _base_row(s)
+            side = "UP" if s.action == "BUY" else "DOWN"
+            row |= {"what": f"BUY {o['symbol']}", "strike": strike_of(o), "type": option_type(o),
+                    "expiry": o.get("expiry"), "lot": lot, "premium": prem,
+                    "underlying_stop": under["stop"], "underlying_target": under["target"],
+                    "plain": f"Buy this {option_type(o)}. You profit if {s.u.key} goes {side}. "
+                             f"Most you can lose is the premium you pay."}
+            if prem:
+                move_t = abs(under["target"] - s.price) * 0.5
+                move_s = abs(s.price - under["stop"]) * 0.5
+                row |= {"entry": round(prem, 2), "stop": round(max(prem * 0.6, prem - move_s), 2),
+                        "target": round(prem + move_t, 2), "capital": round(prem * lot)}
+            out["options_buy"].append(row)
+
+        o = opts_s.get(s.u.key)
+        if o:
+            prem = ltp(o)
+            lot = int(float(o.get("lotsize") or 1))
+            k = strike_of(o)
+            stays = "ABOVE" if option_type(o) == "PE" else "BELOW"
+            row = _base_row(s)
+            row |= {"what": f"SELL {o['symbol']}", "strike": k, "type": option_type(o),
+                    "expiry": o.get("expiry"), "lot": lot, "premium": prem,
+                    "margin_approx": round(s.price * lot * lot_mult),
+                    "plain": f"Sell this {option_type(o)}. You keep the premium if {s.u.key} stays {stays} "
+                             f"{k:g} until expiry. Big loss possible if it doesn't. Needs large margin."}
+            if prem:
+                row |= {"entry": round(prem, 2), "stop": round(prem * 2, 2), "target": round(prem * 0.3, 2),
+                        "max_profit": round(prem * lot)}
+            out["options_sell"].append(row)
+    return out

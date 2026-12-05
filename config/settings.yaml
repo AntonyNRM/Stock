@@ -25,7 +25,10 @@ risk:                  # used from step 6 onwards
   max_open_positions: 3
 
 news:
-  scam_filter: none    # will point at your scam-filter app once we have it
+  scam_filter: rules   # built-in rule-based check; your own scam-filter app can replace it
+  reddit: true         # read r/IndianStreetBets, r/IndianStockMarket, ... (counts only 15%)
   rss_feeds:
     - https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms
     - https://www.moneycontrol.com/rss/marketreports.xml
+    - https://www.livemint.com/rss/markets
+    - https://www.business-standard.com/rss/markets-106.rss

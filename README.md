@@ -7,10 +7,10 @@ Automated, news-aware intraday trading. **Paper mode only for now** (no real ord
 | Step | What | Status |
 |---|---|---|
 | 1 | Project setup, SmartAPI login (TOTP), instrument list + JSON cache, news interface | ✅ this version |
-| 2 | Live prices (WebSocket) + candles for stocks, F&O, MCX | ⏳ |
-| 3 | Cloud database for history (JSON cache stays for speed) | ⏳ |
-| 4 | News sources + your scam filter plugged in + sentiment score | ⏳ |
-| 5 | Strategy: chart signals + news score → buy / sell / hold | ⏳ |
+| 2 | Candles for 10 timeframes (5m → 1 month), JSON cache | ✅ |
+| 3 | Storage: JSON only for now (no database) | ✅ |
+| 4 | News + Reddit, credibility / pump / fear check, sentiment | ✅ (rule-based filter; your scam app can replace it) |
+| 5 | Signals + dashboard: stocks, commodities, futures, option buying, option selling | ✅ |
 | 6 | Risk limits + kill switch | ⏳ |
 | 7 | Paper trading for 2–4 weeks | ⏳ |
 | 8 | Pipeline on a GCP Mumbai VM with static IP | ⏳ |
@@ -39,7 +39,23 @@ Automated, news-aware intraday trading. **Paper mode only for now** (no real ord
    - `ANGEL_TOTP_SECRET` – the text secret shown when you enable TOTP (not the 6-digit code)
    - `ANGEL_PUBLIC_IP` – the same IP you entered as Primary Static IP on the app
 
-## Daily use (step 1 checks)
+## Signals dashboard
+
+```bash
+source .venv/bin/activate
+python scripts/run_analysis.py --open     # fresh data, then opens the dashboard
+python scripts/run_analysis.py --offline  # no login, uses cached data
+```
+
+How a signal is made:
+1. Candles for 5m, 10m, 20m, 30m, 1h, 2h, 3h, 4h, 1 day, 1 month are analysed (trend, RSI, MACD, Supertrend, breakouts, higher highs/lows, candle patterns).
+2. News from trusted outlets + Google News + Reddit is collected.
+3. Each article gets a trust score. Pump language, fear/rumour language, clickbait and unknown sites lower it. Low-trust items are ignored and listed as flagged.
+4. Social hype or panic with no trusted news behind it is marked as a possible pump or fear campaign and ignored.
+5. Overall score = 45% news + 40% chart + 15% social (chart only if there is no news). Strong news overrides the chart.
+6. Score ≥ 0.20 → BUY, ≤ −0.20 → SELL, otherwise WAIT. Stop = 1.5 × ATR(30m), target = 2 × risk.
+
+## Step 1 checks
 
 ```bash
 source .venv/bin/activate

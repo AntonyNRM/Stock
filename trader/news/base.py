@@ -16,8 +16,13 @@ class Article:
     source: str
     published: datetime | None = None
     summary: str = ""
+    domain: str = ""                                   # publisher website, e.g. livemint.com
+    kind: str = "news"                                 # news | social
+    engagement: int = 0                                # upvotes/comments for social posts
     symbols: list[str] = field(default_factory=list)   # filled later by matching
     trust_score: float | None = None                  # set by the scam filter (0..1)
+    flags: list[str] = field(default_factory=list)    # why it looks suspicious
+    sentiment: float = 0.0                            # -1 bearish .. +1 bullish
 
 
 class NewsSource(Protocol):
