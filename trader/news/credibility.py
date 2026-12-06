@@ -33,12 +33,21 @@ TRUSTED = {
     "fortuneindia.com": 0.75, "forbesindia.com": 0.75, "entrackr.com": 0.68, "inc42.com": 0.68,
     "yahoo.com": 0.75, "marketwatch.com": 0.8, "barrons.com": 0.85, "theguardian.com": 0.85,
     "nytimes.com": 0.85, "aljazeera.com": 0.8, "economist.com": 0.9, "kitco.com": 0.75, "oilprice.com": 0.7,
+    "scanx.trade": 0.63, "univest.in": 0.63, "businessupturn.com": 0.63, "marketsmojo.com": 0.63,
+    "metal.com": 0.68,
 }
 UNKNOWN_TRUST = 0.62   # unknown sites pass the bar but count less than known outlets
 TRUSTED_NAMES = {"Economic Times": 0.9, "The Economic Times": 0.9, "Moneycontrol": 0.85, "Mint": 0.9,
                  "Business Standard": 0.9, "Reuters": 0.95, "Bloomberg": 0.95, "CNBC TV18": 0.85,
                  "NDTV Profit": 0.85, "The Hindu BusinessLine": 0.9, "Financial Express": 0.85,
-                 "Business Today": 0.8}
+                 "Business Today": 0.8, "Upstox": 0.68, "Kotak Neo": 0.68, "Kotak Securities": 0.68,
+                 "Groww": 0.68, "Angel One": 0.68, "Zerodha": 0.7, "TradingView": 0.65, "Univest": 0.63,
+                 "scanx.trade": 0.63, "ScanX": 0.63, "Business Upturn": 0.63, "MarketsMojo": 0.63,
+                 "Shanghai Metals Market": 0.68, "Trendlyne": 0.65, "Tickertape": 0.65, "5paisa": 0.65,
+                 "ICICI Direct": 0.68, "Motilal Oswal": 0.68, "Zee Business": 0.7, "Investing.com": 0.7,
+                 "Moneycontrol.com": 0.85, "Livemint": 0.9, "The Financial Express": 0.85,
+                 "CNBC-TV18": 0.85, "Business Insider India": 0.7, "Hindustan Times": 0.75,
+                 "The Times of India": 0.75, "Times of India": 0.75, "Yahoo Finance": 0.75}
 
 PUMP = ["multibagger", "multi-bagger", "guaranteed", "guarantee", "100% return", "double your money",
         "10x", "5x return", "jackpot", "rocket", "to the moon", "hidden gem", "next big", "don't miss",
