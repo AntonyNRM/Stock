@@ -95,6 +95,10 @@ tr.det td{background:#f6efe3;padding:12px}tr.det{display:none}tr.det.open{displa
 .lossbar{width:90px;height:6px;background:var(--line);border-radius:3px;display:inline-block;vertical-align:middle}.lossbar i{display:block;height:100%;border-radius:3px}
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:800px){.stats{grid-template-columns:1fr}}
 .box.ai{border-color:#dcc7b0;background:#f6eee4}
+.rc{display:grid;grid-template-columns:1fr 1fr;gap:3px 4px;margin-top:4px;font-size:11px;min-width:150px}.rc label{display:flex;gap:3px;align-items:center;white-space:nowrap;color:#4a3f35;cursor:pointer}
+.rc input[type=text]{width:100%;padding:2px 5px;border:1px solid var(--line);border-radius:5px;font:inherit;font-size:11px;background:#faf5ec}
+.sw{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none}.sw input{display:none}.sw i{width:30px;height:17px;border-radius:9px;background:#d8cdbb;position:relative;transition:.15s}.sw i:after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:50%;background:#faf5ec;transition:.15s}
+.sw input:checked+i{background:#5a9a4a}.sw.red input:checked+i{background:#c0503a}.sw input:checked+i:after{left:15px}.sw input:disabled+i{opacity:.4}
 .hz{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-bottom:12px}.hz button{border:0;background:#faf5ec;padding:6px 14px;font:inherit;cursor:pointer}.hz button.on{background:var(--accent);color:#faf5ec}
 .sc{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
 .scard{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}.scard h3{margin:0 0 4px;font-size:14px;display:flex;justify-content:space-between;gap:8px}
@@ -213,17 +217,28 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  drawTrades();drawAnalysis();showTab(tab)}
 function showTab(t){tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
 document.addEventListener('click',e=>{const nb=e.target.closest('nav button');if(nb){showTab(nb.dataset.t);return}
- if(e.target.closest('a,button,input,select'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
+ if(e.target.closest('a,button,input,select,label,.rc'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
 const TOKEN="__TOKEN__";let TR=null;const ROWS={};let rowSeq=0;
 async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(body||{})});const j=await r.json().catch(()=>({error:'bad response'}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function tradeBtns(r){if(!LIVE||!r.order)return '<span class="sub">–</span>';const id='r'+(++rowSeq);ROWS[id]=r;const live=TR&&TR.account.allow_live;
- const dis=live?'':'disabled title="Real trading is off. Set trading.allow_live: true in config/settings.yaml"';
- return `<div class="tb"><button class="rb" ${dis} onclick="ticket('${id}','real','BUY')">Buy</button><button class="rs" ${dis} onclick="ticket('${id}','real','SELL')">Sell</button><button class="pb" onclick="ticket('${id}','paper','BUY')">Paper Buy</button><button class="ps" onclick="ticket('${id}','paper','SELL')">Paper Sell</button></div>`}
+ const dis=live?'':'disabled title="Real trading is off. Turn on the Real trading switch at the top"';
+ return `<div class="tb"><button class="rb" ${dis} onclick="ticket('${id}','real','BUY')">Buy</button><button class="rs" ${dis} onclick="ticket('${id}','real','SELL')">Sell</button><button class="pb" onclick="ticket('${id}','paper','BUY')">Paper Buy</button><button class="ps" onclick="ticket('${id}','paper','SELL')">Paper Sell</button></div>${rowCtl(r)}`}
+const RC={};const rkey=r=>r.order.symbol;
+function rowCtl(r){const k=rkey(r),c=RC[k]||{};const ai=TR&&TR.account.ai&&TR.account.ai.enabled;
+ return `<div class="rc" data-rk="${esc(k)}"><label title="When the price reaches your SL, Claude decides: hold (shakeout) or exit. Max loss % still exits for sure."><input type="checkbox" data-f="csl" ${c.csl?'checked':''}> Claude SL</label><label title="Claude reviews the open trade every 15 min and can exit any time (lock profit or cut loss) when 70%+ sure."><input type="checkbox" data-f="cex" ${c.cex?'checked':''}> Claude exit</label>
+ <input type="text" data-f="sl" placeholder="SL ₹ or %" value="${esc(c.sl||'')}" title="Stop-loss: a price (e.g. 1450) or % from entry (e.g. 2%). Without Claude SL it exits as soon as this is hit."><input type="text" data-f="ex" placeholder="Exit ₹ or %" value="${esc(c.ex||'')}" title="Exit / target: a price or % profit from entry (e.g. 5%)."></div>${ai?'':(c.csl||c.cex?'<div class="sub flag" style="font-size:10px">Claude is off (top bar)</div>':'')}`}
+document.addEventListener('input',e=>{const el=e.target.closest('.rc [data-f]');if(!el)return;const k=el.closest('.rc').dataset.rk;RC[k]=RC[k]||{};RC[k][el.dataset.f]=el.type==='checkbox'?el.checked:el.value;
+ document.querySelectorAll(`.rc[data-rk="${CSS.escape(k)}"] [data-f="${el.dataset.f}"]`).forEach(x=>{if(x!==el){if(x.type==='checkbox')x.checked=el.checked;else x.value=el.value}})});
+function lvl(v,entry,side,what){v=String(v||'').trim();if(!v)return null;const pc=v.endsWith('%');const n=parseFloat(v);if(isNaN(n)||!entry)return pc?null:(isNaN(n)?null:n);
+ if(!pc)return n;const p=n/100,up=(what==='ex')===(side==='BUY');return entry*(up?1+p:1-p)}
 function estCap(o,qty,price,product){const v=qty*price;if(o.kind==='option_buy'||product==='DELIVERY')return v;if(o.kind==='stock'||o.kind==='holding')return v/5;return v*(/NIFTY/.test(o.symbol)?0.12:0.2)}
 function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.account:{default_max_loss:{}};
  const fno=!(o.kind==='stock'||o.kind==='holding');const sameDir=(r.action===side)||(r.verdict&&((side==='SELL')===/SELL|BOOK/.test(r.verdict)));
  const entry=r.entry||r.ltp||r.price;let target=sameDir?(r.target||r.target_hint):null,stop=sameDir?(r.stop||r.stop_hint):null;
  if(!sameDir&&entry){const d=Math.abs((r.target_hint||entry*1.02)-entry)||entry*0.02;target=side==='BUY'?entry+d:entry-d;stop=side==='BUY'?entry-d/2:entry+d/2}
+ const rc=RC[o.symbol]||{};const ai=A.ai&&A.ai.enabled;
+ const sl2=lvl(rc.sl,entry,side,'sl'),ex2=lvl(rc.ex,entry,side,'ex');if(sl2)stop=sl2;if(ex2)target=ex2;
+ const smode=rc.csl?'claude':(rc.sl?'hard':'smart');
  const ml=(A.default_max_loss||{})[o.kind]||5;const prod=o.kind==='holding'?'DELIVERY':'INTRADAY';
  const qty0=o.kind==='holding'&&side==='SELL'?(r.qty||1):(fno?1:Math.max(1,Math.floor((D.capital_per_trade||20000)/(entry||1))));
  const t=document.getElementById('ticket');
@@ -232,13 +247,18 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
  <div><label>${fno?'Lots (1 lot = '+o.lot+')':'Quantity'}</label><input type="number" id="t_q" min="1" value="${qty0}"></div>
  <div><label>Limit price (live ± 0.3% if blank)</label><input type="number" id="t_p" step="${o.tick}" value="${entry?Number(entry).toFixed(2):''}"></div>
  <div><label>Target (sell point)</label><input type="number" id="t_t" step="${o.tick}" value="${target?Number(target).toFixed(2):''}"></div>
- <div><label>Soft stop (start watching below)</label><input type="number" id="t_s" step="${o.tick}" value="${stop?Number(stop).toFixed(2):''}"></div>
+ <div><label>Stop-loss price</label><input type="number" id="t_s" step="${o.tick}" value="${stop?Number(stop).toFixed(2):''}"></div>
  <div><label>Max loss % (exit for sure here)</label><input type="number" id="t_m" step="0.5" value="${ml}"></div>
  <div><label>Product</label><select id="t_pr">${(fno?['INTRADAY','CARRYFORWARD']:['INTRADAY','DELIVERY']).map(x=>`<option ${x===prod?'selected':''}>${x}</option>`).join('')}</select></div>
  <label class="chk full"><input type="checkbox" id="t_at" checked> Place the target order right after the entry fills</label>
- <label class="chk full"><input type="checkbox" id="t_ss" checked> Smart stop: watch the drop, explain why, exit at max loss %</label>
+ <div class="full"><label>When the stop-loss is hit</label><select id="t_sm">
+  <option value="smart" ${smode==='smart'?'selected':''}>Smart: watch, explain why it fell, exit only at max loss %</option>
+  <option value="claude" ${smode==='claude'?'selected':''}>Claude SL: Claude decides hold or exit (max loss % still exits)</option>
+  <option value="hard" ${smode==='hard'?'selected':''}>Hard SL: exit as soon as the stop-loss price is hit</option></select></div>
+ <label class="chk full"><input type="checkbox" id="t_cx" ${rc.cex?'checked':''}> Claude exit: Claude reviews this trade every 15 min and can close it any time (profit or loss) when 70%+ sure</label>
+ ${ai?'':'<div class="full sub flag">Claude is switched off or has no credit. Claude SL / Claude exit will start working when you switch Claude on at the top.</div>'}
+ <label class="chk full"><input type="checkbox" id="t_ss" checked> Watch the trade and exit for sure at max loss %</label>
  <label class="chk full"><input type="checkbox" id="t_bn" checked> Exit early if real (trusted) negative news appears</label>
- <label class="chk full"><input type="checkbox" id="t_ai" ${A.ai&&A.ai.enabled?'':'disabled'}> Let Claude exit if it advises EXIT with 70%+ confidence ${A.ai&&A.ai.enabled?'':'<span class="sub">(Claude analyst is off)</span>'}</label>
  <div class="full sum" id="t_sum"></div>
  ${mode==='real'?'<label class="chk full" style="color:var(--sell)"><input type="checkbox" id="t_ok"> I understand this sends a REAL order with real money.</label>':''}
  </div><div class="ft"><span class="err" id="t_err"></span><button class="btn" onclick="closeT()">Cancel</button><button class="btn ${mode==='real'?'danger':'primary'}" id="t_go">${mode==='real'?'Place REAL order':'Place paper order'}</button></div>`;
@@ -252,7 +272,7 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
   const q=+document.getElementById('t_q').value||1;
   const body={mode,side,key:r.key,order:o,lots:q,qty:q,price:+document.getElementById('t_p').value||null,target:+document.getElementById('t_t').value||null,stop:+document.getElementById('t_s').value||null,
    max_loss_pct:+document.getElementById('t_m').value||null,product:document.getElementById('t_pr').value,auto_target:document.getElementById('t_at').checked,smart_stop:document.getElementById('t_ss').checked,
-   exit_on_bad_news:document.getElementById('t_bn').checked,ai_exit:document.getElementById('t_ai').checked,confirm:mode==='real',signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence}};
+   exit_on_bad_news:document.getElementById('t_bn').checked,stop_mode:document.getElementById('t_sm').value,ai_manage:document.getElementById('t_cx').checked,confirm:mode==='real',signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence}};
   document.getElementById('t_go').disabled=true;
   try{await api('/api/order',body);closeT();await pollTrades();showTab('positions')}catch(e){err.textContent=e.message;document.getElementById('t_go').disabled=false}};
  document.getElementById('modal').classList.add('on')}
@@ -260,12 +280,16 @@ function closeT(){document.getElementById('modal').classList.remove('on')}
 async function exitTrade(id){if(!confirm('Exit this trade now?'))return;try{await api('/api/trade/exit',{id});pollTrades()}catch(e){alert(e.message)}}
 async function editTrade(id){const t=TR.open.find(x=>x.id===id);const tg=prompt('Target price',t.target??'');if(tg===null)return;const ml=prompt('Max loss %',t.max_loss_pct);if(ml===null)return;
  try{await api('/api/trade/update',{id,fields:{target:tg,max_loss_pct:ml}});pollTrades()}catch(e){alert(e.message)}}
-async function kill(on){if(on&&!confirm('Turn ON the kill switch? This exits all REAL trades and blocks new real orders.'))return;try{await api('/api/kill',{on});pollTrades()}catch(e){alert(e.message)}}
+async function kill(on){if(on&&!confirm('KILL SWITCH: exit EVERY open trade (paper and real), square off every open position in your Angel account (intraday, F&O, MCX, today\'s buys) and block new real orders.\n\nLong-term holdings from earlier days are NOT sold.\n\nContinue?'))return;
+ try{const r=await api('/api/kill',{on});pollTrades();if(on&&r.report){const x=r.report;alert(`Kill switch ON.\nApp trades exiting: ${x.trades}\nAngel positions squared off: ${x.broker_positions}${x.errors.length?'\nProblems: '+x.errors.join('; '):''}`)}}catch(e){alert(e.message)}}
+async function sw(field,on,el){if(field==='allow_live'&&on&&!confirm('Turn ON real trading?\n\nBuy / Sell buttons will send REAL orders with real money (each one still asks you to confirm). Limits stay on: daily loss cap, max open trades, max order value.'))return el.checked=false;
+ try{await api('/api/switches',{[field]:on});await pollTrades();draw()}catch(e){alert(e.message);el.checked=!on}}
 async function pollTrades(){if(!LIVE)return;try{const prev=TR&&TR.account.allow_live;TR=await (await fetch('/api/trades',{cache:'no-store'})).json();if(D&&prev!==TR.account.allow_live)draw();else drawTrades()}catch(e){}}
 function drawTrades(){if(!TR)return;const A=TR.account,S=TR.stats;const el=document.getElementById('acct');el.style.display='flex';
  el.innerHTML=`<span>Paper balance <b>${inr(A.paper_balance)}</b></span><span>Real funds <b>${A.funds&&A.funds.available!=null?inr(A.funds.available):'–'}</b></span>
  <span>Today: paper <b class="${A.today_paper>=0?'up':'down'}">${inr(A.today_paper)}</b> · real <b class="${A.today_real>=0?'up':'down'}">${inr(A.today_real)}</b> (stop at -${inr(A.daily_max_loss)})</span>
- <span>Real trading: <b>${A.allow_live?'enabled':'off'}</b></span><span>Claude: <b>${A.ai&&A.ai.enabled?'on':'off'}</b>${A.ai&&A.ai.enabled?' · ~$'+A.ai.approx_cost_usd+' used':''}</span>
+ <label class="sw red" title="Real orders with real money"><input type="checkbox" ${A.allow_live?'checked':''} onchange="sw('allow_live',this.checked,this)"><i></i>Real trading <b>${A.allow_live?'ON':'off'}</b></label>
+ <label class="sw" title="${A.ai&&A.ai.has_key?'Claude analysis, Claude SL and Claude exit':'Add ANTHROPIC_API_KEY to .env first'}"><input type="checkbox" ${A.ai&&A.ai.has_key&&!A.ai.paused?'checked':''} ${A.ai&&A.ai.has_key?'':'disabled'} onchange="sw('ai_on',this.checked,this)"><i></i>Claude <b>${A.ai&&A.ai.enabled?'ON':'off'}</b></label>${A.ai&&A.ai.enabled?' <span>~$'+A.ai.approx_cost_usd+' used</span>':''}${A.ai&&A.ai.last_error?` <span class="flag" title="${esc(A.ai.last_error)}">Claude error: ${esc(cut(A.ai.last_error,60))}</span>`:''}
  ${A.market_change!=null?`<span>Nifty ${pct(A.market_change)}</span>`:''}
  <button class="btn kill ${A.kill_switch?'on':''}" onclick="kill(${!A.kill_switch})">${A.kill_switch?'KILL SWITCH ON (click to turn off)':'Kill switch'}</button>`;
  const pos=document.getElementById('pos');if(pos){const rows=TR.open;

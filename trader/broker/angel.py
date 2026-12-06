@@ -88,6 +88,11 @@ class AngelClient:
             return str(resp["data"].get("orderid")), None
         return None, (resp or {}).get("message") or "order rejected by broker"
 
+    def positions(self) -> list[dict]:
+        """Today's open positions in the Angel account (intraday, F&O, MCX, today's delivery buys)."""
+        resp = self.api.position()
+        return (resp or {}).get("data") or []
+
     def cancel_order(self, order_id: str) -> None:
         self.api.cancelOrder(order_id, "NORMAL")
 

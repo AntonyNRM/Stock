@@ -139,7 +139,7 @@ class LinkAnalyzer:
     def fill_missing(self, stocks: list[dict], cache, limit: int = 12) -> int:
         """stocks: [{symbol, name, sector}]. Asks Claude once per stock per 30 days."""
         a = self.analyst
-        if not a or not a.enabled or not hasattr(a, "relations"):
+        if not a or not getattr(a, "active", a.enabled) or not hasattr(a, "relations"):
             return 0
         tried = cache.get("rel_tried") or {}
         todo = [s for s in stocks if not self.db.has_relations(s["symbol"])

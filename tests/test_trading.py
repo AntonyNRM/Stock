@@ -122,3 +122,77 @@ def test_real_bad_news_triggers_early_exit(tmp_path, monkeypatch):
     b.price = 98
     tm.tick()
     assert t["state"] == "CLOSED" and "negative news" in t["exit_reason"]
+
+
+class FakeAI:
+    enabled = True
+    paused = False
+    has_key = True
+
+    @property
+    def active(self):
+        return self.enabled and not self.paused
+
+    def __init__(self, decision="EXIT"):
+        self.decision = decision
+        self.calls = 0
+
+    def watch(self, trade, ctx):
+        import time as _t
+        self.calls += 1
+        return {"decision": self.decision, "confidence": 80, "reason": "test", "at": _t.time()}
+
+    def status(self):
+        return {"enabled": self.active, "has_key": True, "paused": self.paused}
+
+
+def test_top_bar_switches(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, allow_live=False)
+    with pytest.raises(ValueError):
+        tm.place({"mode": "real", "side": "BUY", "order": ORDER, "qty": 1, "confirm": True})
+    tm.set_switches({"allow_live": True})
+    t = tm.place({"mode": "real", "side": "BUY", "order": ORDER, "qty": 1, "confirm": True})
+    assert t["state"] == "PENDING"
+    tm2 = M.TradeManager({"trading": {"allow_live": False}}, tmp_path, lambda: b, lambda: {}, None, log=lambda m: None)
+    assert tm2.allow_live is True                      # remembered after restart
+    ai = FakeAI()
+    tm.analyst = ai
+    tm.set_switches({"ai_on": False})
+    assert ai.paused and not tm._ai_on()
+
+
+def test_hard_stop_exits_at_sl(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100, "stop": 98,
+                  "stop_mode": "hard", "max_loss_pct": 10})
+    b.price = 97.9
+    tm.tick()
+    assert t["state"] == "CLOSED" and "stop-loss" in t["exit_reason"]
+
+
+def test_claude_exit_reviews_open_trade(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch)
+    ai = FakeAI("EXIT")
+    tm.analyst = ai
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100, "ai_manage": True})
+    b.price = 101                                     # in profit, no stop involved
+    tm.tick()
+    for _ in range(50):
+        if t.get("ai"):
+            break
+        _t.sleep(0.02)
+    tm.tick()
+    assert ai.calls == 1 and t["state"] == "CLOSED" and "Claude exit" in t["exit_reason"]
+
+
+def test_kill_switch_exits_everything_and_broker_positions(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    p = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100})
+    b.positions = lambda: [{"netqty": "-50", "symboltoken": "777", "tradingsymbol": "NIFTY26DECFUT", "exchange": "NFO",
+                            "producttype": "CARRYFORWARD", "ltp": "25000"},
+                           {"netqty": "0", "symboltoken": "888", "tradingsymbol": "X-EQ", "exchange": "NSE"}]
+    rep = tm.set_kill(True)
+    assert p["state"] == "CLOSED" and rep["trades"] == 1 and rep["broker_positions"] == 1
+    sq = [o for o in b.orders.values() if o["side"] == "BUY" and o["qty"] == 50]
+    assert sq and sq[0]["price"] > 25000

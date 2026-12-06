@@ -119,14 +119,20 @@ class Analyst:
         self.tokens_out = 0
         self.last_error: str | None = None
         self._client = None
+        self.has_key = self.enabled
+        self.paused = False          # switched from the dashboard's top bar
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and not self.paused
 
     def status(self) -> dict:
         cost = self.tokens_in / 1e6 * 4 + self.tokens_out / 1e6 * 20   # Opus 5.5 list price, USD
-        return {"enabled": self.enabled, "model": self.model, "calls": self.calls,
+        return {"enabled": self.active, "has_key": self.has_key, "paused": self.paused, "model": self.model, "calls": self.calls,
                 "approx_cost_usd": round(cost, 3), "last_error": self.last_error}
 
     def _ask(self, prompt: str, schema: dict, max_tokens: int = 8000) -> dict | None:
-        if not self.enabled:
+        if not self.active:
             return None
         import anthropic
 

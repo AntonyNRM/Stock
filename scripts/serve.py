@@ -195,8 +195,9 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 elif self.path.startswith("/api/trade/update"):
                     res = tm.update(body["id"], body.get("fields") or {})
                 elif self.path.startswith("/api/kill"):
-                    tm.set_kill(bool(body.get("on")))
-                    res = {"ok": True}
+                    res = {"ok": True, "report": tm.set_kill(bool(body.get("on")))}
+                elif self.path.startswith("/api/switches"):
+                    res = tm.set_switches({k: body[k] for k in ("allow_live", "ai_on") if k in body})
                 else:
                     return self._send(404, b"not found", "text/plain")
                 self._send(200, json.dumps(res, default=str).encode(), "application/json")

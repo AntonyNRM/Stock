@@ -52,6 +52,8 @@ class TradeManager:
         self.last_tick = None
         self.last_tick_error: str | None = None
         self._ai_busy: set[str] = set()
+        if self.analyst is not None:
+            self.analyst.paused = not self.state.get("ai_on", True)
 
     # ---- persistence -----------------------------------------------------------
     def _load(self) -> dict:
@@ -73,7 +75,26 @@ class TradeManager:
 
     @property
     def allow_live(self) -> bool:
-        return bool(self.cfg.get("allow_live", False))
+        """Top-bar switch wins; config/settings.yaml trading.allow_live is the starting value."""
+        v = self.state.get("allow_live")
+        return bool(self.cfg.get("allow_live", False)) if v is None else bool(v)
+
+    def _ai_on(self) -> bool:
+        a = self.analyst
+        return bool(a and getattr(a, "active", a.enabled))
+
+    def set_switches(self, fields: dict) -> dict:
+        with self.lock:
+            if "allow_live" in fields:
+                self.state["allow_live"] = bool(fields["allow_live"])
+                self.log(f"Real trading switched {'ON' if self.state['allow_live'] else 'OFF'} from the dashboard")
+            if "ai_on" in fields:
+                self.state["ai_on"] = bool(fields["ai_on"])
+                if self.analyst is not None:
+                    self.analyst.paused = not self.state["ai_on"]
+                self.log(f"Claude switched {'ON' if self.state['ai_on'] else 'OFF'} from the dashboard")
+            self._save()
+            return self.account()
 
     # ---- account ------------------------------------------------------------
     def funds(self) -> dict:
@@ -181,7 +202,7 @@ class TradeManager:
 
             if mode == "real":
                 if not self.allow_live:
-                    raise ValueError("Real trading is off. Set trading.allow_live: true in config/settings.yaml first.")
+                    raise ValueError("Real trading is off. Turn on the 'Real trading' switch at the top first.")
                 if not req.get("confirm"):
                     raise ValueError("Real orders need your confirmation")
                 if self.state.get("kill_switch"):
@@ -208,6 +229,11 @@ class TradeManager:
 
             target = float(req["target"]) if req.get("target") else None
             stop = float(req["stop"]) if req.get("stop") else None
+            # stop_mode: smart = watch + explain, exit at max loss % | claude = Claude decides at the SL |
+            #            hard = exit as soon as the SL is crossed
+            stop_mode = req.get("stop_mode") or ("claude" if req.get("ai_sl") else "smart")
+            if stop_mode not in ("smart", "claude", "hard"):
+                stop_mode = "smart"
             if target:
                 target = round_tick(target, tick)
             max_loss = float(req.get("max_loss_pct") or (DEFAULT_MAX_LOSS | (self.cfg.get("default_max_loss_pct") or {})).get(kind, 5))
@@ -218,7 +244,9 @@ class TradeManager:
                 "qty": qty, "product": self._product(kind, req.get("product"), o["exchange"]),
                 "entry_limit": price, "target": target, "soft_stop": stop, "max_loss_pct": max_loss,
                 "auto_target": bool(req.get("auto_target", True)), "smart_stop": bool(req.get("smart_stop", True)),
-                "exit_on_bad_news": bool(req.get("exit_on_bad_news", True)), "ai_exit": bool(req.get("ai_exit", False)),
+                "exit_on_bad_news": bool(req.get("exit_on_bad_news", True)),
+                "stop_mode": stop_mode, "ai_exit": stop_mode == "claude" or bool(req.get("ai_exit", False)),
+                "ai_manage": bool(req.get("ai_manage", False)),
                 "signal": req.get("signal") or {}, "state": "PENDING", "ltp": ltp, "pnl": 0.0, "pnl_pct": 0.0,
                 "peak_pct": 0.0, "watch": {"status": "waiting for fill", "reasons": []}, "log": [],
             }
@@ -266,25 +294,65 @@ class TradeManager:
             for k in ("target", "soft_stop", "max_loss_pct"):
                 if k in fields and fields[k] not in (None, ""):
                     t[k] = float(fields[k])
-            for k in ("auto_target", "smart_stop", "exit_on_bad_news", "ai_exit"):
+            for k in ("auto_target", "smart_stop", "exit_on_bad_news", "ai_exit", "ai_manage"):
                 if k in fields:
                     t[k] = bool(fields[k])
+            if fields.get("stop_mode") in ("smart", "claude", "hard"):
+                t["stop_mode"] = fields["stop_mode"]
+                t["ai_exit"] = t["stop_mode"] == "claude"
             self._note(t, f"Settings changed: {', '.join(fields)}")
             self._save()
             return t
 
-    def set_kill(self, on: bool) -> None:
+    def set_kill(self, on: bool) -> dict:
+        """ON = exit EVERY open trade (paper and real), square off every open position in the
+        Angel account (intraday, F&O, MCX, today's delivery buys) and block new real orders.
+        Long-term holdings (bought on earlier days) are NOT sold."""
+        report = {"trades": 0, "broker_positions": 0, "errors": []}
         with self.lock:
             self.state["kill_switch"] = bool(on)
             self.log(f"Kill switch {'ON' if on else 'OFF'}")
             if on:
+                app_tokens = set()
                 for t in self.state["trades"]:
-                    if t["mode"] == "real" and t["state"] not in DONE:
+                    if t["state"] not in DONE:
+                        app_tokens.add(str(t["token"]))
                         if t["state"] == "PENDING":
                             self._cancel_entry(t, "kill switch")
                         else:
                             self._exit(t, "kill switch", t.get("ltp"))
+                        report["trades"] += 1
+                c = self.get_client()
+                if c is not None and hasattr(c, "positions"):
+                    try:
+                        for p in c.positions():
+                            qty = int(float(p.get("netqty") or 0))
+                            tok = str(p.get("symboltoken"))
+                            if not qty or tok in app_tokens:
+                                continue
+                            ex = p.get("exchange", "NSE")
+                            if not self._exchange_open(ex):
+                                report["errors"].append(f"{p.get('tradingsymbol')}: market closed")
+                                continue
+                            ltp = float(p.get("ltp") or 0) or self._ltp(ex, tok)
+                            if not ltp:
+                                report["errors"].append(f"{p.get('tradingsymbol')}: no price")
+                                continue
+                            side = "SELL" if qty > 0 else "BUY"
+                            buf = float(self.cfg.get("limit_buffer_pct", 0.3)) / 100
+                            tick = 0.05
+                            price = round_tick(ltp * (1 - buf if side == "SELL" else 1 + buf), tick, up=(side == "BUY"))
+                            oid, err = c.place_limit_order(p.get("tradingsymbol"), tok, ex, side, abs(qty), price,
+                                                           p.get("producttype") or "INTRADAY")
+                            if oid:
+                                report["broker_positions"] += 1
+                                self.log(f"Kill switch: square-off {side} {abs(qty)} {p.get('tradingsymbol')} @ {price} (order {oid})")
+                            else:
+                                report["errors"].append(f"{p.get('tradingsymbol')}: {err}")
+                    except Exception as e:
+                        report["errors"].append(f"positions: {e}")
             self._save()
+        return report
 
     def _get(self, trade_id: str) -> dict:
         for t in self.state["trades"]:
@@ -484,6 +552,26 @@ class TradeManager:
                 t["be_moved"] = True
                 self._note(t, "Moved soft stop to entry (break-even) after a 1R move")
 
+        # 5b) hard stop-loss you typed (exit as soon as it is crossed)
+        if t.get("stop_mode") == "hard" and t.get("soft_stop") and \
+                ((ltp <= t["soft_stop"]) if sgn > 0 else (ltp >= t["soft_stop"])):
+            self._exit(t, f"stop-loss {t['soft_stop']} hit", ltp)
+            return
+
+        # 5c) Claude exit: Claude reviews the open trade every 15 minutes and may close it (profit or loss)
+        if t.get("ai_manage") and self._ai_on():
+            if time.time() - t.get("ai_review_at", 0) > 900 and t["id"] not in self._ai_busy:
+                t["ai_review_at"] = time.time()
+                self._ai_busy.add(t["id"])
+                threading.Thread(target=self._ask_ai, args=(
+                    t["id"], "PERIODIC REVIEW", [f"P&L now {t['pnl_pct']:+.2f}%. Target {t.get('target')}, "
+                                                 f"stop {t.get('soft_stop')}. Exit now if profit is at risk or the reason for the trade is gone."]),
+                                 daemon=True).start()
+            ai = t.get("ai") or {}
+            if ai.get("decision") == "EXIT" and (ai.get("confidence") or 0) >= 70 and time.time() - (ai.get("at") or 0) < 900:
+                self._exit(t, f"Claude exit: {ai.get('reason', '')}", ltp)
+                return
+
         # 6) smart stop
         if not t.get("smart_stop"):
             t["watch"] = {"status": "monitoring off", "reasons": []}
@@ -503,7 +591,7 @@ class TradeManager:
             self._exit(t, "real negative news while below stop", ltp)
             return
         ai = t.get("ai") or {}
-        if self.analyst and self.analyst.enabled and time.time() - (ai.get("at") or 0) > 600 and t["id"] not in self._ai_busy:
+        if self._ai_on() and time.time() - (ai.get("at") or 0) > 600 and t["id"] not in self._ai_busy:
             self._ai_busy.add(t["id"])
             threading.Thread(target=self._ask_ai, args=(t["id"], verdict, reasons), daemon=True).start()
         if t.get("ai_exit") and ai.get("decision") == "EXIT" and (ai.get("confidence") or 0) >= 70 \

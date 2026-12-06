@@ -251,7 +251,7 @@ class SectorEngine:
         cached = self.cache.get("sector_ai") or {}
         every = 3600 * float(self.cfg.get("ai_hours", 24))
         a = self.analyst
-        if a and a.enabled and time.time() - cached.get("at", 0) >= every and hasattr(a, "sector_outlook"):
+        if a and getattr(a, "active", a.enabled) and time.time() - cached.get("at", 0) >= every and hasattr(a, "sector_outlook"):
             self.log("Asking Claude for the sector outlook ...")
             res = a.sector_outlook(brief)
             if res:
@@ -340,7 +340,7 @@ class SectorEngine:
             "trend": trend, "holdings_sector": hold,
             "archive": self.archive.stats() | {"backfill_left": len(self.backfill_todo())},
             "ai": {"summary": ai.get("summary", ""), "at": ai.get("at"),
-                   "enabled": bool(self.analyst and self.analyst.enabled),
+                   "enabled": bool(self.analyst and getattr(self.analyst, "active", self.analyst.enabled)),
                    "error": getattr(self.analyst, "last_error", None) if self.analyst else None},
             "weights": WEIGHTS,
         }

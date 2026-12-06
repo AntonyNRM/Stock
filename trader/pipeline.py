@@ -165,8 +165,10 @@ class Pipeline:
     # ---- Claude second opinion (optional) -------------------------------------------
     def ai_review(self, recs: dict, status: dict, market_news: float, world: list) -> dict:
         a = self.analyst
-        if not a or not a.enabled:
-            return {"enabled": False, "note": "Add ANTHROPIC_API_KEY to .env to turn on the Claude analyst."}
+        if not a or not getattr(a, "active", a.enabled):
+            note = ("Claude is switched off (top bar)." if a and a.enabled
+                    else "Add ANTHROPIC_API_KEY to .env to turn on the Claude analyst.")
+            return (a.status() if a else {"enabled": False}) | {"note": note}
         ai_cfg = self.settings.get("ai", {}) or {}
         every = 60 * float(ai_cfg.get("review_minutes_open", 15) if status["any_open"] else ai_cfg.get("review_minutes_closed", 120))
         if time.time() - self.ai_at >= every:
@@ -296,7 +298,7 @@ class Pipeline:
                 self.db.add_signals(recs["all"] + recs["holdings"])
             except Exception as e:
                 warnings.append(f"Database: {e}")
-            if self.analyst and self.analyst.enabled:
+            if self.analyst and getattr(self.analyst, "active", self.analyst.enabled):
                 try:
                     picks = recs["stocks"][:6] + recs["holdings"]
                     self.links.fill_missing([{"symbol": r["key"], "name": r.get("name"), "sector": None}
