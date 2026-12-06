@@ -185,7 +185,7 @@ const C={act:{h:'Action',f:r=>act(r.action)},
  conf:{h:'Confidence',f:r=>conf(r.confidence)},tf:{h:striph,f:r=>strip(r.timeframes)}};
 C.trade={h:'Trade',f:r=>tradeBtns(r)};
 C.est={h:'Est. profit / lot',n:1,f:r=>estCell(r)};
-const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["options","Options"],["news","News"],["all","All data"]];
+const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["options","Stock options"],["news","News"],["all","All data"]];
 function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
  if(!ST){el.innerHTML='<span><span class="dot starting"></span>Connecting…</span>';return}
@@ -194,7 +194,7 @@ function drawStatus(){const el=document.getElementById('status');
  el.innerHTML=`<span><span class="dot ${ST.state}"></span>${lbl}</span><span>Updated ${ago(ST.last_update_ts)}</span>${ST.state!=='updating'&&nx!=null?`<span>Next update in ${nx} min</span>`:''}<span>${esc(ST.market&&ST.market.label)}</span>${D?`<span>${esc(D.data_note)}</span>`:''}<button class="btn" id="rf">Refresh now</button>${ST.last_error?`<span class="flag">${esc(ST.last_error)}</span>`:''}`;
  document.getElementById('rf').onclick=async()=>{await fetch('/api/refresh',{method:'POST'});ST.state='updating';drawStatus()}}
 function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recommendations,H=R.holdings||[];EK.length=0;
- ['stocks','commodities','futures','options_buy','options_sell'].forEach(c=>(R[c]||[]).forEach(r=>{r._ek=c+':'+r.key+':'+r.what;r._ei=null}));
+ ['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell'].forEach(c=>(R[c]||[]).forEach(r=>{r._ek=c+':'+r.key+':'+r.what;r._ei=null}));
  document.getElementById('nav').innerHTML=TABS.map(([k,l])=>`<button data-t="${k}" class="${k===tab?'on':''}">${l}${k==='holdings'&&H.length?' ('+H.length+')':''}</button>`).join('');
  const nifty=R.all.find(r=>r.key==='NIFTY');
  const best=k=>[...R.stocks].filter(r=>r.action===k).sort((a,b)=>k==='BUY'?b.score-a.score:a.score-b.score)[0];
@@ -206,7 +206,7 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  <div class="tile"><div class="k">My holdings</div><div class="v">${H.length} stocks</div><div class="d">${H.filter(h=>/SELL|BOOK/.test(h.verdict)).length} to sell · ${H.filter(h=>/BUY|AVERAGE/.test(h.verdict)).length} to add · ${H.filter(h=>/HOLD/.test(h.verdict)).length} hold</div></div>
  <div class="tile"><div class="k">News checked</div><div class="v">${D.news.trusted.length} trusted</div><div class="d">${D.news.flagged.length} flagged as unreliable and ignored</div></div></div>
  <div class="cols"><div><h2>Top signals in each category</h2><p class="note">Click a row for all the reasons.</p>`+
- table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2)],[C.act,C.what,C.entry,C.stop,C.target,C.est,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
+ table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2),...(R.index_options_buy||[]).slice(0,2)],[C.act,C.what,C.entry,C.stop,C.target,C.est,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
  `</div><div>${D.ai&&D.ai.market_view?`<h2>Claude's market view</h2><div class="item">${esc(D.ai.market_view)}</div>`:''}<h2>World events now</h2><p class="note">These move the whole market.</p>${world.length?world.map(n=>`<div class="item">${link(n)}<div class="meta">${esc(n.source)} · ${n.age_h}h ago · ${sent(n.sentiment)}</div></div>`).join(''):'<div class="empty">No major world news picked up.</div>'}</div></div></section>`;
  M+=`<section id="analysis"><div id="ana"><div class="empty">Loading sector analysis…</div></div></section>`;
  M+=`<section id="daily"><div id="dpl"></div></section><section id="positions"><div id="pos"></div></section><section id="journal"><div id="jrn"></div></section>`;
@@ -220,9 +220,17 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  table('c',R.commodities,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},C.est,C.conf,C.trade,C.tf],'No commodity signals right now.')+`</section>`;
  M+=`<section id="futures"><h2>Futures: buy or sell</h2><p class="note">Margin is a rough estimate. Check the exact figure in the app.</p>`+
  table('f',R.futures,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No futures signals right now.')+`</section>`;
- M+=`<section id="options"><h2>Option buying (small capital)</h2><p class="note">You pay a premium. The most you can lose is what you pay. Entry, stop and target are option premium prices.</p>`+
+ const IS=R.index_status||[],XB=R.index_options_buy||[],XS=R.index_options_sell||[];
+ const expTag=r=>r.expiry_day?'<span class="flag" style="font-weight:800">EXPIRY TODAY</span>':`<span class="sub">${r.days_to_expiry}d · ${esc(r.expiry_kind||'')}</span>`;
+ M+=`<section id="indexopt"><h2>Index options: NSE and BSE</h2><p class="note">Every index Angel One offers options on. Weekly expiries now exist only for Nifty (Tuesday) and Sensex (Thursday); the others are monthly (last Tuesday on NSE, last Thursday on BSE). On an expiry day the same-day contract is shown along with the next one.</p>
+ <div class="tiles">${IS.map(x=>`<div class="tile"><div class="k">${esc(x.name)} · ${x.exchange==='BFO'?'BSE':'NSE'}</div><div class="v">${act(x.action)} ${num(x.price)}</div><div class="d">${x.fno?'':'<span class="flag">no options found in the instrument list</span> '}${x.expiry_today?'<b class="flag">Expiry today</b> · ':''}${x.weekly?'weekly ('+x.weekly+')':'monthly'} · next: ${esc((x.expiries||[]).slice(0,2).join(', ')||'–')}</div></div>`).join('')}</div>
+ <h2>Index option buying</h2><p class="note">You pay the premium; that is the most you can lose. Entry, stop and target are premium prices. Expiry-day contracts get a tighter stop because time decay is fastest on the last day.</p>`+
+ table('xb',XB,[{h:'Action',f:r=>act('BUY')},C.what,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No index option-buying signals right now: the indices are on WAIT. Waiting is also a position.')+
+ `<h2>Index option selling (needs big margin)</h2><p class="note">You receive the premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
+ table('xs',XS,[{h:'Action',f:r=>act('SELL')},C.what,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No index option-selling signals right now.')+`</section>`;
+ M+=`<section id="options"><h2>Stock option buying (small capital)</h2><p class="note">You pay a premium. The most you can lose is what you pay. Entry, stop and target are option premium prices.</p>`+
  table('ob',R.options_buy,[{h:'Action',f:r=>act('BUY')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No option-buying signals right now.')+
- `<h2>Option selling (needs big margin)</h2><p class="note">You receive a premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
+ `<h2>Stock option selling (needs big margin)</h2><p class="note">You receive a premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
  table('os',R.options_sell,[{h:'Action',f:r=>act('SELL')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No option-selling signals right now.')+`</section>`;
  const ni=a=>`<div class="item">${link(a)}<div class="meta">${esc(a.source)} · trust ${Math.round(a.trust*100)}% · ${sent(a.sentiment)} ${a.symbols.length?'· '+a.symbols.map(esc).join(', '):''}</div>${a.flags.length?`<div class="meta flag">${a.flags.map(esc).join(' · ')}</div>`:''}</div>`;
  M+=`<section id="news"><p class="note">News is the main input. Items below the trust bar are not used. ${D.news.errors.length?'Sources that failed this round: '+D.news.errors.map(esc).join(', '):''}</p><div class="news"><div><h2>Trusted news used (${D.news.trusted.length})</h2>${D.news.trusted.slice(0,80).map(ni).join('')||'<div class="empty">None</div>'}</div><div><h2>Flagged as fake / unreliable (${D.news.flagged.length})</h2>${D.news.flagged.slice(0,80).map(ni).join('')||'<div class="empty">None</div>'}</div></div></section>`;
@@ -415,7 +423,7 @@ function drawAnalysis(){const el=document.getElementById('ana');if(!el)return;
  h+=`<p class="note" style="margin-top:16px">How the score works: long-term themes count most for 5 and 10 years; price trend, news mood and company results count more for 2 years. ${ai.enabled?'Claude\'s view adds 30% when available.':''} This is research to help you decide, not a guarantee.</p>`;
  el.innerHTML=h}
 async function pollEst(){if(!LIVE||!D)return;try{LE=await (await fetch('/api/estimates',{cache:'no-store'})).json();
- document.querySelectorAll('.est[data-ei]').forEach(el=>{const k=EK[+el.dataset.ei];const r=k&&['stocks','commodities','futures','options_buy','options_sell'].flatMap(c=>D.recommendations[c]||[]).find(x=>x._ek===k);if(r)el.outerHTML=estCell(r)})}catch(e){}}
+ document.querySelectorAll('.est[data-ei]').forEach(el=>{const k=EK[+el.dataset.ei];const r=k&&['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell'].flatMap(c=>D.recommendations[c]||[]).find(x=>x._ek===k);if(r)el.outerHTML=estCell(r)})}catch(e){}}
 async function poll(){try{const s=await (await fetch('/api/status',{cache:'no-store'})).json();const changed=!ST||s.last_update_ts!==ST.last_update_ts;ST=s;
  if(changed&&s.last_update_ts){D=await (await fetch('/api/signals',{cache:'no-store'})).json();draw()}}catch(e){ST={state:'error',last_error:'Dashboard server not reachable. Is serve.py running?'}}drawStatus()}
 if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,5000);setInterval(pollEst,30000);pollAnalysis();setInterval(pollAnalysis,60000)}else{draw();drawStatus()}

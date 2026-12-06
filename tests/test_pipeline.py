@@ -147,3 +147,46 @@ def test_full_pipeline(tmp_path):
                         "flagged": [], "errors": []}}
     html = render(payload, tmp_path / "d.html").read_text()
     assert "Trading Signals" in html and "RELIANCE" in html and "</script><" not in html.split('type="application/json">')[1].split("</script>")[0]
+
+
+def test_index_options_nse_bse_and_expiry_day():
+    """Sensex (BSE / BFO) with a contract expiring TODAY and next week; Nifty on NFO."""
+    instr = list(INSTR) + [
+        {"token": "99919000", "symbol": "SENSEX", "name": "SENSEX", "instrumenttype": "AMXIDX", "exch_seg": "BSE",
+         "expiry": "", "strike": "0", "lotsize": "1"},
+        {"token": "sf", "symbol": "SENSEX24DEC26FUT", "name": "SENSEX", "instrumenttype": "FUTIDX", "exch_seg": "BFO",
+         "expiry": "24DEC2026", "strike": "-1", "lotsize": "20"}]
+    for exp, tag in (("05DEC2026", "S0"), ("10DEC2026", "S1")):
+        for k in range(1000, 1600, 50):
+            for typ in ("CE", "PE"):
+                instr.append({"token": f"{tag}{k}{typ}", "symbol": f"SENSEX{exp[:5]}{exp[7:]}{k}{typ}", "name": "SENSEX",
+                              "instrumenttype": "OPTIDX", "exch_seg": "BFO", "expiry": exp,
+                              "strike": f"{k * 100}.000000", "lotsize": "20"})
+    uni = build_universe(instr, TODAY, stock_symbols=["RELIANCE"])
+    sx = next(u for u in uni if u.key == "SENSEX")
+    assert sx.category == "index" and sx.exchange == "BSE" and sx.fno_ex == "BFO" and sx.fno
+    techs, prices = {}, {}
+    for u in uni:
+        b = base(0.0008, 1250 if u.category == "index" else 1100)
+        techs[u.key] = analyse_all(build_timeframes(b)); prices[u.key] = b["5m"][-1][4]
+    from trader.news.aggregate import SymbolNews
+    scored = [score(u, techs[u.key], SymbolNews(u.key), 0.0, prices[u.key]) for u in uni]
+    seen_ex = set()
+
+    def quotes(ex):
+        seen_ex.update(ex)
+        return {t: {"ltp": 30.0} for toks in ex.values() for t in toks}
+    recs = build(scored, instr, TODAY, quotes, 20000)
+    assert "BFO" in seen_ex and "NFO" in seen_ex
+    ib = recs["index_options_buy"]
+    sensex = [r for r in ib if r["underlying"] == "SENSEX"]
+    assert {r["days_to_expiry"] for r in sensex} == {0, 5}           # expiry-day contract and next week
+    zero = next(r for r in sensex if r["expiry_day"])
+    assert "EXPIRY DAY" in zero["plain"] and zero["order"]["exchange"] == "BFO" and zero["est"]
+    assert any(r["underlying"] == "NIFTY" for r in ib)
+    assert not any(r.get("underlying") in ("NIFTY", "SENSEX") for r in recs["options_buy"])   # stock options only there
+    assert any(r["order"]["exchange"] == "BFO" for r in recs["futures"])
+    st = {r["key"]: r for r in recs["index_status"]}
+    assert st["SENSEX"]["expiry_today"] and st["SENSEX"]["weekly"] == "Thursday" and st["NIFTY"]["weekly"] == "Tuesday"
+    from trader.trading.charges import compute
+    assert compute("option_buy", "INTRADAY", "BFO", "BUY", 20, 30, 40)["segment"] == "bse_options"

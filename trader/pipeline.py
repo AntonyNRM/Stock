@@ -174,7 +174,7 @@ class Pipeline:
         ai_cfg = self.settings.get("ai", {}) or {}
         every = 60 * float(ai_cfg.get("review_minutes_open", 15) if status["any_open"] else ai_cfg.get("review_minutes_closed", 120))
         if time.time() - self.ai_at >= every:
-            picks = recs["stocks"][:4] + recs["commodities"][:2] + recs["futures"][:2] + recs["options_buy"][:2]
+            picks = recs["stocks"][:4] + recs["commodities"][:2] + recs["futures"][:2] + recs["options_buy"][:2] + recs["index_options_buy"][:2]
             picks += [h for h in recs.get("holdings", []) if h.get("verdict") != "HOLD"][:6]
             if picks:
                 self.log(f"Asking Claude to review {len(picks)} signals ...")

@@ -128,6 +128,9 @@ def estimate(row: dict, s, mkt: dict, flow: dict | None) -> dict | None:
         p += x; add("Target distance", x, f"target needs {under_need_pct * 100:.1f}%, a normal day moves {day_pct * 100:.1f}%")
     if kind == "option_sell":
         p += 0.08; add("Option seller edge", 0.08, "time decay works for the seller")
+    if row.get("expiry_day"):
+        x = -0.06 if kind == "option_buy" else 0.03
+        p += x; add("Expiry day", x, "contract expires today: premium decays fastest, moves are sharp")
 
     p = clamp(p, 0.2, 0.75)
     profit = abs(target - entry) * units

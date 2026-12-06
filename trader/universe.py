@@ -23,12 +23,19 @@ NIFTY50_FALLBACK = [
     "ULTRACEMCO", "WIPRO",
 ]
 
-# (display name, Angel index symbol, F&O underlying name)
+# (display name, cash exchange, Angel index symbol(s), F&O underlying name, F&O exchange)
+# Expiries (checked Dec 2026): weekly = NIFTY (Tuesday) and SENSEX (Thursday); all others monthly only.
 INDICES = [
-    ("NIFTY 50", "Nifty 50", "NIFTY"),
-    ("BANK NIFTY", "Nifty Bank", "BANKNIFTY"),
-    ("FIN NIFTY", "Nifty Fin Service", "FINNIFTY"),
+    ("NIFTY 50", "NSE", ["Nifty 50"], "NIFTY", "NFO"),
+    ("BANK NIFTY", "NSE", ["Nifty Bank"], "BANKNIFTY", "NFO"),
+    ("FIN NIFTY", "NSE", ["Nifty Fin Service"], "FINNIFTY", "NFO"),
+    ("MIDCAP NIFTY", "NSE", ["NIFTY MID SELECT", "Nifty Midcap Select", "NIFTY MIDCAP SELECT"], "MIDCPNIFTY", "NFO"),
+    ("NIFTY NEXT 50", "NSE", ["Nifty Next 50", "NIFTY NEXT 50"], "NIFTYNXT50", "NFO"),
+    ("SENSEX", "BSE", ["SENSEX"], "SENSEX", "BFO"),
+    ("BANKEX", "BSE", ["BANKEX"], "BANKEX", "BFO"),
+    ("SENSEX 50", "BSE", ["SNSX50", "SENSEX50", "SENSEX 50"], "SENSEX50", "BFO"),
 ]
+WEEKLY_INDEX = {"NIFTY": "Tuesday", "SENSEX": "Thursday"}
 
 MCX_COMMODITIES = ["GOLD", "GOLDM", "SILVER", "SILVERM", "CRUDEOIL", "CRUDEOILM", "NATURALGAS",
                    "COPPER", "ZINC", "ALUMINIUM", "LEAD"]
@@ -55,6 +62,8 @@ ALIASES = {
     "JIOFIN": ["Jio Financial"], "INDIGO": ["IndiGo", "InterGlobe Aviation"], "MAXHEALTH": ["Max Healthcare"],
     "NIFTY": ["Nifty", "Sensex", "Dalal Street", "Indian stocks", "Indian equities", "stock market"],
     "BANKNIFTY": ["Bank Nifty", "banking stocks", "RBI"], "FINNIFTY": ["Fin Nifty", "financial stocks"],
+    "MIDCPNIFTY": ["Nifty Midcap", "midcap stocks", "mid-cap"], "NIFTYNXT50": ["Nifty Next 50"],
+    "SENSEX": ["Sensex", "BSE Sensex"], "BANKEX": ["Bankex", "BSE Bankex"], "SENSEX50": ["Sensex 50"],
     "GOLD": ["gold"], "GOLDM": ["gold"], "SILVER": ["silver"], "SILVERM": ["silver"],
     "CRUDEOIL": ["crude", "oil price", "Brent", "OPEC"], "CRUDEOILM": ["crude", "oil price", "Brent", "OPEC"],
     "NATURALGAS": ["natural gas"], "COPPER": ["copper"], "ZINC": ["zinc"], "ALUMINIUM": ["aluminium", "aluminum"],
@@ -74,6 +83,7 @@ class Underlying:
     lot_size: int = 1
     fno: bool = False        # has futures/options on NFO
     holding: bool = False    # you own it (from Angel One holdings)
+    fno_ex: str = "NFO"      # where its futures / options trade (NFO for NSE, BFO for BSE)
     tick: float = 0.05       # minimum price step
 
 
@@ -122,8 +132,21 @@ def nearest_contract(instruments: list[dict], exchange: str, name: str, itypes: 
     return best
 
 
-def option_chain(instruments: list[dict], name: str, today: date, exchange: str = "NFO") -> tuple[date | None, list[dict]]:
-    """Nearest-expiry options (expiring after today) for an underlying."""
+def option_chain(instruments: list[dict], name: str, today: date, exchange: str = "NFO",
+                 include_today: bool = False, skip: int = 0) -> tuple[date | None, list[dict]]:
+    """Nearest-expiry options for an underlying (after today, or from today when include_today).
+    skip=1 gives the expiry after that one."""
+    exps = option_expiries(instruments, name, today, exchange, include_today)
+    if len(exps) <= skip:
+        return None, []
+    exp = exps[skip]
+    return exp, [i for i in instruments if i.get("exch_seg") == exchange and i.get("name") == name
+                 and (i.get("instrumenttype") or "").upper() in {"OPTIDX", "OPTSTK"}
+                 and _parse_expiry(i.get("expiry", "")) == exp]
+
+
+def option_expiries(instruments: list[dict], name: str, today: date, exchange: str = "NFO",
+                    include_today: bool = False) -> list[date]:
     by_exp: dict[date, list[dict]] = {}
     for inst in instruments:
         if inst.get("exch_seg") != exchange or inst.get("name") != name:
@@ -131,12 +154,9 @@ def option_chain(instruments: list[dict], name: str, today: date, exchange: str 
         if (inst.get("instrumenttype") or "").upper() not in {"OPTIDX", "OPTSTK"}:
             continue
         exp = _parse_expiry(inst.get("expiry", ""))
-        if exp and exp > today:
+        if exp and (exp > today or (include_today and exp == today)):
             by_exp.setdefault(exp, []).append(inst)
-    if not by_exp:
-        return None, []
-    exp = min(by_exp)
-    return exp, by_exp[exp]
+    return sorted(by_exp)
 
 
 def strike_of(inst: dict) -> float:
@@ -152,12 +172,14 @@ def build_universe(instruments: list[dict], today: date, stock_symbols: list[str
     out: list[Underlying] = []
     fno_names = {i.get("name") for i in instruments
                  if i.get("exch_seg") == "NFO" and (i.get("instrumenttype") or "").upper() in {"FUTSTK", "FUTIDX"}}
+    idx_fno = {(i.get("exch_seg"), i.get("name")) for i in instruments
+               if i.get("exch_seg") in ("NFO", "BFO") and (i.get("instrumenttype") or "").upper() in {"FUTIDX", "OPTIDX"}}
 
-    for display, idx_symbol, fno_name in INDICES:
-        inst = find(instruments, "NSE", idx_symbol)
+    for display, ex, idx_symbols, fno_name, fno_ex in INDICES:
+        inst = next((x for x in (find(instruments, ex, s) for s in idx_symbols) if x), None)
         if inst:
-            out.append(Underlying(fno_name, display, "index", "NSE", inst["symbol"], inst["token"],
-                                  ALIASES.get(fno_name, []), fno=fno_name in fno_names))
+            out.append(Underlying(fno_name, display, "index", ex, inst["symbol"], inst["token"],
+                                  ALIASES.get(fno_name, []), fno=(fno_ex, fno_name) in idx_fno, fno_ex=fno_ex))
 
     seen = set()
     for sym in stock_symbols or fetch_nifty50():

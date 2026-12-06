@@ -19,7 +19,8 @@ from typing import Callable
 from trader.analysis.technicals import TechSummary
 from trader.strategy.estimate import estimate, flow_from_quote
 from trader.news.aggregate import SymbolNews
-from trader.universe import Underlying, nearest_contract, option_chain, option_type, strike_of, tick_of
+from trader.universe import (WEEKLY_INDEX, Underlying, nearest_contract, option_chain, option_expiries,
+                             option_type, strike_of, tick_of)
 
 BUY_T, SELL_T = 0.20, -0.20
 NEWS_VETO = 0.35
@@ -256,7 +257,8 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
         row["flow"] = f
         return row
 
-    out = {"stocks": [], "commodities": [], "futures": [], "options_buy": [], "options_sell": [], "all": []}
+    out = {"stocks": [], "commodities": [], "futures": [], "options_buy": [], "options_sell": [],
+           "index_options_buy": [], "index_options_sell": [], "index_status": [], "all": []}
     for s in scored:
         out["all"].append(_base_row(s))
 
@@ -283,45 +285,59 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
         row["plain"] = PLAIN[("commodity", s.action)]
         out["commodities"].append(est(row, s))
 
-    # F&O: indices always, plus the strongest F&O stocks
+    # F&O: every index with a signal, plus the strongest F&O stocks
     fno = [s for s in scored if s.u.fno and s.action != "WAIT"]
     idx = [s for s in fno if s.u.category == "index"]
     stk = sorted([s for s in fno if s.u.category == "stock"], key=lambda s: -abs(s.final))[:8]
     picks = idx + stk
 
-    futs, opts_b, opts_s = {}, {}, {}
+    futs: dict[str, dict] = {}
+    opt_specs: list[tuple] = []          # (scored, "buy"/"sell", instrument, expiry date)
     for s in picks:
-        itype = {"FUTIDX"} if s.u.category == "index" else {"FUTSTK"}
-        f = nearest_contract(instruments, "NFO", s.u.key, itype, today, min_days=1)
+        ex = s.u.fno_ex
+        is_idx = s.u.category == "index"
+        f = nearest_contract(instruments, ex, s.u.key, {"FUTIDX"} if is_idx else {"FUTSTK"}, today, min_days=1)
         if f:
             futs[s.u.key] = f
-        exp, chain = option_chain(instruments, s.u.key, today)
-        if not chain:
-            continue
-        strikes = sorted({strike_of(i) for i in chain})
-        atm = min(strikes, key=lambda k: abs(k - s.price))
-        want = "CE" if s.action == "BUY" else "PE"
-        opts_b[s.u.key] = next((i for i in chain if strike_of(i) == atm and option_type(i) == want), None)
-        d_atr = _daily_atr(s)
-        if s.action == "BUY":   # bullish -> sell put below price
-            cands = [k for k in strikes if k <= s.price - d_atr]
-            k = max(cands) if cands else None
-            sell_type = "PE"
-        else:                   # bearish -> sell call above price
-            cands = [k for k in strikes if k >= s.price + d_atr]
-            k = min(cands) if cands else None
-            sell_type = "CE"
-        if k is not None:
-            opts_s[s.u.key] = next((i for i in chain if strike_of(i) == k and option_type(i) == sell_type), None)
+        exps = option_expiries(instruments, s.u.key, today, ex, include_today=is_idx)
+        # index: nearest expiry (can be TODAY = expiry day) and the next one; stocks: nearest only
+        use = exps[:2] if is_idx else exps[:1]
+        for n, exp in enumerate(use):
+            _, chain = option_chain(instruments, s.u.key, today, ex, include_today=is_idx, skip=n)
+            if not chain:
+                continue
+            strikes = sorted({strike_of(i) for i in chain})
+            atm = min(strikes, key=lambda k: abs(k - s.price))
+            want = "CE" if s.action == "BUY" else "PE"
+            o = next((i for i in chain if strike_of(i) == atm and option_type(i) == want), None)
+            if o:
+                opt_specs.append((s, "buy", o, exp))
+            if n:                                     # sell side: nearest expiry only
+                continue
+            d_atr = _daily_atr(s)
+            if s.action == "BUY":   # bullish -> sell put below price
+                cands = [k for k in strikes if k <= s.price - d_atr]
+                k, sell_type = (max(cands) if cands else None), "PE"
+            else:                   # bearish -> sell call above price
+                cands = [k for k in strikes if k >= s.price + d_atr]
+                k, sell_type = (min(cands) if cands else None), "CE"
+            if k is not None:
+                o = next((i for i in chain if strike_of(i) == k and option_type(i) == sell_type), None)
+                if o:
+                    opt_specs.append((s, "sell", o, exp))
 
-    tokens = [i["token"] for i in list(futs.values()) + list(opts_b.values()) + list(opts_s.values()) if i]
+    by_ex: dict[str, list[str]] = {}
+    for i in list(futs.values()) + [x[2] for x in opt_specs]:
+        by_ex.setdefault(i.get("exch_seg") or "NFO", []).append(str(i["token"]))
     quotes: dict[str, dict] = {}
-    if quote_fn and tokens:
-        for n in range(0, len(tokens), 50):
-            try:
-                quotes |= quote_fn({"NFO": tokens[n:n + 50]})
-            except Exception:
-                pass
+    if quote_fn:
+        for ex, toks in by_ex.items():
+            toks = sorted(set(toks))
+            for n in range(0, len(toks), 50):
+                try:
+                    quotes |= quote_fn({ex: toks[n:n + 50]})
+                except Exception:
+                    pass
 
     def ltp(inst):
         q = quotes.get(str(inst["token"])) if inst else None
@@ -334,49 +350,63 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
             fp = ltp(f) or s.price
             lot = int(float(f.get("lotsize") or 1))
             row = _base_row(s) | levels(fp, _atr30(s), s.action)
-            row["order"] = order_info("future", f["symbol"], f["token"], "NFO", lot, tick_of(f), s.action)
+            row["order"] = order_info("future", f["symbol"], f["token"], f.get("exch_seg") or "NFO", lot, tick_of(f), s.action)
             row |= {"what": f"{s.action} {f['symbol']}", "lot": lot, "expiry": f.get("expiry"),
                     "contract_value": round(fp * lot), "margin_approx": round(fp * lot * lot_mult),
                     "plain": PLAIN[("future", s.action)]}
             out["futures"].append(est(row, s, quotes.get(str(f["token"]))))
 
-        o = opts_b.get(s.u.key)
-        if o:
-            prem = ltp(o)
-            lot = int(float(o.get("lotsize") or 1))
+    for s, side, o, exp in opt_specs:
+        is_idx = s.u.category == "index"
+        ex = o.get("exch_seg") or "NFO"
+        prem = ltp(o)
+        lot = int(float(o.get("lotsize") or 1))
+        days = (exp - today).days
+        exp_note = ("EXPIRY DAY: this contract expires today at 3:30 PM. Premium can go to zero fast; exit the same day. "
+                    if days == 0 else f"Expires in {days} day{'s' if days != 1 else ''}. ")
+        weekly = WEEKLY_INDEX.get(s.u.key)
+        extra = {"expiry_day": days == 0, "days_to_expiry": days, "underlying": s.u.key, "exchange": ex,
+                 "expiry_kind": ("weekly" if weekly else "monthly") if is_idx else "monthly"}
+        row = _base_row(s)
+        if side == "buy":
             under = levels(s.price, _atr30(s), s.action)
-            row = _base_row(s)
-            side = "UP" if s.action == "BUY" else "DOWN"
-            row["order"] = order_info("option_buy", o["symbol"], o["token"], "NFO", lot, tick_of(o), "BUY")
+            up = "UP" if s.action == "BUY" else "DOWN"
+            row["order"] = order_info("option_buy", o["symbol"], o["token"], ex, lot, tick_of(o), "BUY")
             row |= {"what": f"BUY {o['symbol']}", "strike": strike_of(o), "type": option_type(o),
                     "expiry": o.get("expiry"), "lot": lot, "premium": prem,
                     "underlying_stop": under["stop"], "underlying_target": under["target"],
-                    "plain": f"Buy this {option_type(o)}. You profit if {s.u.key} goes {side}. "
-                             f"Most you can lose is the premium you pay."}
+                    "plain": exp_note * (days == 0) + f"Buy this {option_type(o)}. You profit if {s.u.key} goes {up}. "
+                             f"Most you can lose is the premium you pay. " + exp_note * (days != 0)} | extra
             if prem:
                 move_t = abs(under["target"] - s.price) * 0.5
                 move_s = abs(s.price - under["stop"]) * 0.5
-                row |= {"entry": round(prem, 2), "stop": round(max(prem * 0.6, prem - move_s), 2),
+                floor = 0.5 if days == 0 else 0.6               # expiry day: tighter stop, decay is brutal
+                row |= {"entry": round(prem, 2), "stop": round(max(prem * floor, prem - move_s), 2),
                         "target": round(prem + move_t, 2), "capital": round(prem * lot)}
-            out["options_buy"].append(est(row, s, quotes.get(str(o["token"]))))
-
-        o = opts_s.get(s.u.key)
-        if o:
-            prem = ltp(o)
-            lot = int(float(o.get("lotsize") or 1))
+            dest = "index_options_buy" if is_idx else "options_buy"
+        else:
             k = strike_of(o)
             stays = "ABOVE" if option_type(o) == "PE" else "BELOW"
-            row = _base_row(s)
-            row["order"] = order_info("option_sell", o["symbol"], o["token"], "NFO", lot, tick_of(o), "SELL")
+            row["order"] = order_info("option_sell", o["symbol"], o["token"], ex, lot, tick_of(o), "SELL")
             row |= {"what": f"SELL {o['symbol']}", "strike": k, "type": option_type(o),
                     "expiry": o.get("expiry"), "lot": lot, "premium": prem,
                     "margin_approx": round(s.price * lot * lot_mult),
-                    "plain": f"Sell this {option_type(o)}. You keep the premium if {s.u.key} stays {stays} "
-                             f"{k:g} until expiry. Big loss possible if it doesn't. Needs large margin."}
+                    "plain": exp_note * (days == 0) + f"Sell this {option_type(o)}. You keep the premium if {s.u.key} stays {stays} "
+                             f"{k:g} until expiry. Big loss possible if it doesn't. Needs large margin. " + exp_note * (days != 0)} | extra
             if prem:
                 row |= {"entry": round(prem, 2), "stop": round(prem * 2, 2), "target": round(prem * 0.3, 2),
                         "max_profit": round(prem * lot)}
-            out["options_sell"].append(est(row, s, quotes.get(str(o["token"]))))
+            dest = "index_options_sell" if is_idx else "options_sell"
+        out[dest].append(est(row, s, quotes.get(str(o["token"]))))
+
+    # one line per index: signal, expiries on offer, whether today is an expiry day
+    for s in [x for x in scored if x.u.category == "index"]:
+        exps = option_expiries(instruments, s.u.key, today, s.u.fno_ex, include_today=True)[:3]
+        out["index_status"].append({
+            "key": s.u.key, "name": s.u.display, "exchange": s.u.fno_ex, "action": s.action, "score": s.final,
+            "confidence": s.confidence, "price": round(s.price, 2),
+            "weekly": WEEKLY_INDEX.get(s.u.key), "expiries": [e.strftime("%d %b %Y") for e in exps],
+            "expiry_today": bool(exps) and exps[0] == today, "fno": s.u.fno})
     return out
 
 

@@ -175,3 +175,14 @@ Every signal shows the expected profit or loss for 1 lot. It is built from:
 - news
 
 It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/estimate.py`.
+
+## Index options (NSE and BSE)
+
+1. The **Index options** tab covers these indices, wherever Angel One lists options:
+   - NSE: Nifty, Bank Nifty, Fin Nifty, Midcap Nifty (MIDCPNIFTY), Nifty Next 50
+   - BSE: Sensex, Bankex, Sensex 50
+2. Expiries:
+   - Weekly: Nifty (Tuesday) and Sensex (Thursday).
+   - Monthly: all the others.
+   - On an expiry day, the same-day contract is shown as well as the next one. It is marked EXPIRY TODAY and gets a tighter stop.
+3. The **Stock options** tab now holds stock options only.

@@ -8,6 +8,8 @@ config/settings.yaml under `charges:` if Angel One or the government changes the
   equity_delivery  Rs 20 or 0.1% (lower)    0.1% buy + sell          0.00297%           0.015%  + DP Rs 20 on sell
   futures          Rs 20                    0.05% sell               0.00173%           0.002%
   options          Rs 20                    0.15% of premium, sell   0.03503% premium   0.003%
+  bse_futures      Rs 20                    0.05% sell               0                  0.002%   (Sensex, Bankex on BFO)
+  bse_options      Rs 20                    0.15% of premium, sell   0.0325% premium    0.003%
   mcx_futures      Rs 20                    0.01% sell (CTT)         0.0021%            0.002%
   mcx_options      Rs 20                    0.05% sell (CTT)         0.0418%            0.003%
   SEBI fee 0.0001% (Rs 10 / crore) on all.  GST 18% on brokerage + exchange txn + SEBI fee (+ DP).
@@ -25,6 +27,8 @@ RATES = {
     "equity_delivery": {"brok_pct": 0.1, "brok_cap": 20, "stt_buy": 0.1, "stt_sell": 0.1, "txn": 0.00297, "stamp": 0.015, "dp": 20},
     "futures": {"brok_pct": None, "brok_cap": 20, "stt_buy": 0, "stt_sell": 0.05, "txn": 0.00173, "stamp": 0.002, "dp": 0},
     "options": {"brok_pct": None, "brok_cap": 20, "stt_buy": 0, "stt_sell": 0.15, "txn": 0.03503, "stamp": 0.003, "dp": 0},
+    "bse_futures": {"brok_pct": None, "brok_cap": 20, "stt_buy": 0, "stt_sell": 0.05, "txn": 0.0, "stamp": 0.002, "dp": 0},
+    "bse_options": {"brok_pct": None, "brok_cap": 20, "stt_buy": 0, "stt_sell": 0.15, "txn": 0.0325, "stamp": 0.003, "dp": 0},
     "mcx_futures": {"brok_pct": None, "brok_cap": 20, "stt_buy": 0, "stt_sell": 0.01, "txn": 0.0021, "stamp": 0.002, "dp": 0},
     "mcx_options": {"brok_pct": None, "brok_cap": 20, "stt_buy": 0, "stt_sell": 0.05, "txn": 0.0418, "stamp": 0.003, "dp": 0},
 }
@@ -37,9 +41,9 @@ def segment(kind: str, product: str | None, exchange: str | None) -> str:
     if exchange == "MCX":
         return "mcx_options" if kind.startswith("option") else "mcx_futures"
     if kind in ("option_buy", "option_sell"):
-        return "options"
+        return "bse_options" if exchange == "BFO" else "options"
     if kind == "future":
-        return "futures"
+        return "bse_futures" if exchange == "BFO" else "futures"
     return "equity_delivery" if (product or "").upper() in ("DELIVERY", "CNC") else "equity_intraday"
 
 

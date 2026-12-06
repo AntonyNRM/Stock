@@ -282,7 +282,7 @@ class TradeManager:
 
     def _product(self, kind: str, product: str | None, exchange: str) -> str:
         if product in {"INTRADAY", "DELIVERY", "CARRYFORWARD"}:
-            if exchange in {"NFO", "MCX"} and product == "DELIVERY":
+            if exchange in {"NFO", "BFO", "MCX"} and product == "DELIVERY":
                 return "CARRYFORWARD"
             return product
         return "DELIVERY" if kind == "holding" else "INTRADAY"
@@ -817,7 +817,8 @@ class TradeManager:
         """Signal rows re-scored with live VIX, Nifty move and fresh news (dashboard polls this)."""
         recs = (self.get_payload() or {}).get("recommendations") or {}
         out = {}
-        for cat in ("stocks", "commodities", "futures", "options_buy", "options_sell"):
+        for cat in ("stocks", "commodities", "futures", "options_buy", "options_sell",
+                    "index_options_buy", "index_options_sell"):
             for r in recs.get(cat, []):
                 if not r.get("est"):
                     continue
