@@ -87,6 +87,11 @@ def test_full_run(tmp_path):
     assert p["scores"]["10y"] > 0.3 and p["reasons"]["2y"] and p["monthly"]
     assert res["holdings_sector"] == {"TCS": "IT", "NIFTYBEES": "BROAD", "PRIVISCL": "CHEMICALS", "SOMETHING": "CHEMICALS"}
     assert res["trend"]["series"]["POWER"][-1]["rank"] >= 1
+    st = res["sectors"]["POWER"]["stocks"]
+    assert len(st) >= 5 and all(set(x["scores"]) == {"2y", "3y", "5y", "10y"} for x in st)
+    assert sorted(x["rank"]["5y"] for x in st) == list(range(1, len(st) + 1))
+    assert any(x["name"] == "NTPC" for x in st) and any(x["name"] == "Power Grid" for x in st)
+    assert st[0]["reasons"]["2y"] and res["top_stocks"]["10y"][0]["sector"]
     assert isinstance(res["trend"]["changes"], list)
     # saved to disk: latest + one snapshot per day
     assert json.loads((tmp_path / "data/analysis/sectors_latest.json").read_text())["sectors"]

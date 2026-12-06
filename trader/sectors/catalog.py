@@ -157,3 +157,65 @@ def tag_sectors(text: str, symbols: list[str] | None = None) -> list[str]:
         if rx.search(text):
             out.add(k)
     return sorted(out)
+
+# More stocks to rank inside each sector (on top of the representative stocks above).
+EXTRA = {
+    "BANKS": ["FEDERALBNK", "IDFCFIRSTB", "BANDHANBNK"], "PSUBANKS": ["INDIANB", "BANKINDIA"],
+    "FINSERV": ["SHRIRAMFIN", "CHOLAFIN", "ICICIGI", "JIOFIN", "ANGELONE", "MUTHOOTFIN"],
+    "IT": ["LTIM", "PERSISTENT", "COFORGE", "MPHASIS"], "PHARMA": ["TORNTPHARM", "ZYDUSLIFE", "MANKIND", "AUROPHARMA"],
+    "HEALTHCARE": ["METROPOLIS", "MEDANTA", "KIMS"], "AUTO": ["HEROMOTOCO", "TMPV", "MOTHERSON", "BOSCHLTD", "SONACOMS", "UNOMINDA"],
+    "FMCG": ["TATACONSUM", "GODREJCP", "MARICO", "COLPAL", "VBL"], "METALS": ["COALINDIA", "NMDC", "SAIL", "NATIONALUM"],
+    "OIL_GAS": ["HINDPETRO", "PETRONET", "OIL"], "POWER": ["ADANIPOWER", "JSWENERGY", "TORNTPOWER", "SUZLON", "IREDA"],
+    "CAPGOODS": ["ADANIPORTS", "POLYCAB", "KEI", "HAVELLS", "THERMAX"], "DEFENCE": ["BEML", "DATAPATTNS", "SOLARINDS"],
+    "REALTY": ["PHOENIXLTD", "BRIGADE"], "CEMENT": ["GRASIM", "JKCEMENT", "RAMCOCEM"], "TELECOM": ["TATACOMM"],
+    "CHEMICALS": ["FLUOROCHEM", "PIDILITIND", "TATACHEM", "CLEAN", "PRIVISCL"], "AGRI": ["SUMICHEM", "DHANUKA"],
+    "CONSUMER": ["ASIANPAINT", "PAGEIND", "BATAINDIA", "DIXON"], "EMS": ["PGEL", "AVALON"],
+    "PLATFORMS": ["GROWW", "INFOEDGE", "IRCTC"], "MEDIA": ["TIPSMUSIC", "NETWORK18"],
+}
+
+# Short names used to find a company in headlines.
+NAMES = {
+    "HDFCBANK": "HDFC Bank", "ICICIBANK": "ICICI Bank", "KOTAKBANK": "Kotak", "AXISBANK": "Axis Bank", "INDUSINDBK": "IndusInd",
+    "FEDERALBNK": "Federal Bank", "IDFCFIRSTB": "IDFC First", "BANDHANBNK": "Bandhan", "SBIN": "SBI", "BANKBARODA": "Bank of Baroda",
+    "PNB": "Punjab National Bank", "CANBK": "Canara Bank", "UNIONBANK": "Union Bank", "INDIANB": "Indian Bank", "BANKINDIA": "Bank of India",
+    "BAJFINANCE": "Bajaj Finance", "BAJAJFINSV": "Bajaj Finserv", "SBILIFE": "SBI Life", "HDFCLIFE": "HDFC Life", "HDFCAMC": "HDFC AMC",
+    "SHRIRAMFIN": "Shriram Finance", "CHOLAFIN": "Cholamandalam", "ICICIGI": "ICICI Lombard", "JIOFIN": "Jio Financial",
+    "ANGELONE": "Angel One", "MUTHOOTFIN": "Muthoot", "TCS": "TCS", "INFY": "Infosys", "HCLTECH": "HCLTech", "WIPRO": "Wipro",
+    "TECHM": "Tech Mahindra", "LTIM": "LTIMindtree", "PERSISTENT": "Persistent", "COFORGE": "Coforge", "MPHASIS": "Mphasis",
+    "SUNPHARMA": "Sun Pharma", "DRREDDY": "Dr Reddy", "CIPLA": "Cipla", "DIVISLAB": "Divi's", "LUPIN": "Lupin",
+    "TORNTPHARM": "Torrent Pharma", "ZYDUSLIFE": "Zydus", "MANKIND": "Mankind", "AUROPHARMA": "Aurobindo",
+    "APOLLOHOSP": "Apollo Hospitals", "MAXHEALTH": "Max Healthcare", "FORTIS": "Fortis", "NH": "Narayana", "LALPATHLAB": "Dr Lal",
+    "METROPOLIS": "Metropolis", "MEDANTA": "Medanta", "KIMS": "KIMS", "MARUTI": "Maruti", "M&M": "Mahindra", "BAJAJ-AUTO": "Bajaj Auto",
+    "EICHERMOT": "Eicher", "TVSMOTOR": "TVS Motor", "HEROMOTOCO": "Hero MotoCorp", "TMPV": "Tata Motors", "MOTHERSON": "Motherson",
+    "BOSCHLTD": "Bosch", "SONACOMS": "Sona", "UNOMINDA": "Uno Minda", "HINDUNILVR": "Hindustan Unilever", "ITC": "ITC",
+    "NESTLEIND": "Nestle India", "BRITANNIA": "Britannia", "DABUR": "Dabur", "TATACONSUM": "Tata Consumer", "GODREJCP": "Godrej Consumer",
+    "MARICO": "Marico", "COLPAL": "Colgate", "VBL": "Varun Beverages", "TATASTEEL": "Tata Steel", "JSWSTEEL": "JSW Steel",
+    "HINDALCO": "Hindalco", "VEDL": "Vedanta", "JINDALSTEL": "Jindal Steel", "COALINDIA": "Coal India", "NMDC": "NMDC", "SAIL": "SAIL",
+    "NATIONALUM": "Nalco", "RELIANCE": "Reliance", "ONGC": "ONGC", "BPCL": "BPCL", "IOC": "Indian Oil", "GAIL": "GAIL",
+    "HINDPETRO": "HPCL", "PETRONET": "Petronet", "OIL": "Oil India", "NTPC": "NTPC", "POWERGRID": "Power Grid", "TATAPOWER": "Tata Power",
+    "ADANIGREEN": "Adani Green", "NHPC": "NHPC", "ADANIPOWER": "Adani Power", "JSWENERGY": "JSW Energy", "TORNTPOWER": "Torrent Power",
+    "SUZLON": "Suzlon", "IREDA": "IREDA", "LT": "Larsen", "SIEMENS": "Siemens", "ABB": "ABB India", "BHEL": "BHEL", "CUMMINSIND": "Cummins",
+    "ADANIPORTS": "Adani Ports", "POLYCAB": "Polycab", "KEI": "KEI Industries", "HAVELLS": "Havells", "THERMAX": "Thermax",
+    "HAL": "HAL", "BEL": "Bharat Electronics", "BDL": "Bharat Dynamics", "MAZDOCK": "Mazagon", "COCHINSHIP": "Cochin Shipyard",
+    "BEML": "BEML", "DATAPATTNS": "Data Patterns", "SOLARINDS": "Solar Industries", "DLF": "DLF", "GODREJPROP": "Godrej Properties",
+    "OBEROIRLTY": "Oberoi Realty", "PRESTIGE": "Prestige", "LODHA": "Lodha", "PHOENIXLTD": "Phoenix Mills", "BRIGADE": "Brigade",
+    "ULTRACEMCO": "UltraTech", "SHREECEM": "Shree Cement", "AMBUJACEM": "Ambuja", "ACC": "ACC", "DALBHARAT": "Dalmia",
+    "GRASIM": "Grasim", "JKCEMENT": "JK Cement", "RAMCOCEM": "Ramco Cements", "BHARTIARTL": "Airtel", "INDUSTOWER": "Indus Towers",
+    "IDEA": "Vodafone Idea", "TATACOMM": "Tata Communications", "PIDILITIND": "Pidilite", "SRF": "SRF", "DEEPAKNTR": "Deepak Nitrite",
+    "AARTIIND": "Aarti Industries", "NAVINFLUOR": "Navin Fluorine", "FLUOROCHEM": "Gujarat Fluorochemicals", "TATACHEM": "Tata Chemicals",
+    "CLEAN": "Clean Science", "PRIVISCL": "Privi", "PIIND": "PI Industries", "UPL": "UPL", "COROMANDEL": "Coromandel",
+    "CHAMBLFERT": "Chambal", "BAYERCROP": "Bayer CropScience", "SUMICHEM": "Sumitomo Chemical", "DHANUKA": "Dhanuka",
+    "TITAN": "Titan", "TRENT": "Trent", "DMART": "DMart", "VOLTAS": "Voltas", "ASIANPAINT": "Asian Paints", "PAGEIND": "Page Industries",
+    "BATAINDIA": "Bata", "DIXON": "Dixon", "KAYNES": "Kaynes", "AMBER": "Amber Enterprises", "SYRMA": "Syrma", "CGPOWER": "CG Power",
+    "PGEL": "PG Electroplast", "AVALON": "Avalon", "ETERNAL": "Zomato", "SWIGGY": "Swiggy", "PAYTM": "Paytm", "NYKAA": "Nykaa",
+    "POLICYBZR": "PB Fintech", "GROWW": "Groww", "INFOEDGE": "Info Edge", "IRCTC": "IRCTC", "ZEEL": "Zee Entertainment",
+    "SUNTV": "Sun TV", "PVRINOX": "PVR", "NAZARA": "Nazara", "SAREGAMA": "Saregama", "TIPSMUSIC": "Tips", "NETWORK18": "Network18",
+}
+
+
+def sector_stocks(key: str) -> list[str]:
+    seen, out = set(), []
+    for s in SECTORS[key]["reps"] + EXTRA.get(key, []):
+        if s not in seen:
+            seen.add(s); out.append(s)
+    return out

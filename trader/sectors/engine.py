@@ -21,7 +21,10 @@ from pathlib import Path
 
 from trader.data.cache import JsonCache
 from trader.sectors.archive import NewsArchive, month_windows
-from trader.sectors.catalog import ETFS_BROAD, H, SECTORS, STOCK_SECTOR, yahoo_to_sector
+import re
+
+from trader.sectors.catalog import ETFS_BROAD, H, SECTORS, STOCK_SECTOR, sector_stocks, yahoo_to_sector
+from trader.sectors.catalog import NAMES as STOCK_NAMES
 from trader.sectors.prices import NIFTY, basket, cagr, get_monthly, monthly_returns, ret
 
 # How much each input counts, per horizon. Long horizons lean on structural themes,
@@ -33,6 +36,14 @@ WEIGHTS = {
     "10y": {"theme": .65, "news30": .03, "news365": .05, "mom3": .00, "mom12": .04, "fund": .10, "long": .13},
 }
 AI_SHARE = 0.3
+
+# Ranking stocks inside a sector, per horizon
+STOCK_W = {
+    "2y": {"sector": .20, "mom12": .15, "mom3": .05, "long": .10, "rev": .15, "prof": .10, "news": .12, "events": .08, "size": .05},
+    "3y": {"sector": .22, "mom12": .12, "mom3": .03, "long": .12, "rev": .15, "prof": .10, "news": .10, "events": .08, "size": .08},
+    "5y": {"sector": .25, "mom12": .08, "mom3": .00, "long": .15, "rev": .17, "prof": .10, "news": .07, "events": .08, "size": .10},
+    "10y": {"sector": .28, "mom12": .05, "mom3": .00, "long": .15, "rev": .17, "prof": .10, "news": .05, "events": .08, "size": .12},
+}
 
 
 def clamp(x: float, lo: float = -1.0, hi: float = 1.0) -> float:
@@ -226,18 +237,19 @@ class SectorEngine:
                 self.log(f"News back-fill: {s} month searches, {n} new articles")
 
         reps = sorted({s for v in SECTORS.values() for s in v["reps"]})
+        allst = sorted({s for k in SECTORS for s in sector_stocks(k)})
         kw = {"fetch": self.price_fetch} if self.price_fetch else {}
-        px = get_monthly(reps + [NIFTY], self.cache, **kw)
+        px = get_monthly(allst + [NIFTY], self.cache, **kw)
         nifty = px.get(NIFTY) or {}
         idx = {k: basket([px[s] for s in v["reps"] if px.get(s)]) for k, v in SECTORS.items()}
 
-        growth = {}
+        growth, funds = {}, {}
         try:
             if self.fund_fetch:
-                funds = self.fund_fetch(reps)
+                funds = self.fund_fetch(allst)
             else:
                 from trader.data.fundamentals import get_fundamentals
-                funds = get_fundamentals(reps, self.cache)
+                funds = get_fundamentals(allst, self.cache)
             for k, v in SECTORS.items():
                 g = sorted(f["revenue_growth_pct"] for s in v["reps"]
                            if (f := funds.get(s)) and f.get("revenue_growth_pct") is not None)
@@ -274,11 +286,15 @@ class SectorEngine:
             row["monthly"] = self.monthly_table(k, idx[k], nifty, now)
             row["correlation"] = correlation(row["monthly"])
             sectors[k] = row
+        self.rank_stocks(sectors, px, nifty, funds, now)
 
         trend = self.trend(idx, nifty, now, growth)
         ranking = {h: sorted(sectors, key=lambda k: -sectors[k]["scores"][h]) for h in H}
         hold = {s: self.sector_of(s) for s in (holdings or [])}
+        top = {h: sorted((dict(st, sector=k, sector_name=sectors[k]["name"]) for k in sectors for st in sectors[k]["stocks"]),
+                         key=lambda x: -x["scores"][h])[:12] for h in H}
         result = {
+            "top_stocks": top,
             "generated": datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%a %d %b %Y, %I:%M %p IST"),
             "generated_ts": time.time(), "seconds": round(time.time() - t0),
             "sectors": sectors, "ranking": ranking,
@@ -292,6 +308,91 @@ class SectorEngine:
         }
         self.save(result)
         return result
+
+    # ---- best stocks inside each sector ---------------------------------------------
+    def _db(self):
+        if not hasattr(self, "_mdb"):
+            self._mdb = None
+            p = self.root / "data" / "market.db"
+            if p.exists():
+                try:
+                    from trader.graph.db import MarketDB
+                    self._mdb = MarketDB(p)
+                except Exception:
+                    pass
+        return self._mdb
+
+    def _orders(self) -> dict:
+        inst = self.cache.get("instruments_all") or []
+        out = {}
+        for i in inst:
+            if i.get("exch_seg") == "NSE" and str(i.get("symbol", "")).endswith("-EQ"):
+                t = float(i.get("tick_size") or 5) / 100
+                out[i["symbol"][:-3]] = {"kind": "holding", "symbol": i["symbol"], "token": str(i["token"]),
+                                         "exchange": "NSE", "lot": 1, "tick": t if t > 0 else 0.05, "side": "BUY"}
+        return out
+
+    def rank_stocks(self, sectors: dict, px: dict, nifty: dict, funds: dict, now: datetime) -> None:
+        orders, db = self._orders(), self._db()
+        since = now - timedelta(days=180)
+        for k, sec in sectors.items():
+            arts = self.archive.query(k, since, now)
+            rows = []
+            for sym in sector_stocks(k):
+                m = px.get(sym) or {}
+                f = funds.get(sym) or {}
+                raw, c = {"symbol": sym}, {}
+                if len(m) >= 2:
+                    raw["price"] = m[sorted(m)[-1]]
+                for n, key, scale in ((12, "mom12", 25), (3, "mom3", 12)):
+                    a, b = ret(m, n), ret(nifty, n)
+                    if a is not None and b is not None:
+                        raw[key] = round(a, 1); c[key] = math.tanh((a - b) / scale)
+                a, b = cagr(m, 3), cagr(nifty, 3)
+                if a is not None and b is not None:
+                    raw["cagr3"] = round(a, 1); c["long"] = math.tanh((a - b) / 12)
+                if f.get("revenue_growth_pct") is not None:
+                    raw["rev"] = f["revenue_growth_pct"]; c["rev"] = math.tanh((raw["rev"] - 10) / 20)
+                if f.get("profit_growth_pct") is not None:
+                    raw["prof"] = f["profit_growth_pct"]; c["prof"] = math.tanh((raw["prof"] - 10) / 30)
+                if f.get("market_cap"):
+                    raw["mcap_cr"] = round(f["market_cap"] / 1e7)
+                    c["size"] = math.tanh(math.log10(f["market_cap"] / 1e11))
+                name = STOCK_NAMES.get(sym, sym)
+                rx = re.compile(r"(?<![A-Za-z])" + re.escape(name) + r"(?![A-Za-z])", re.I if not name.isupper() else 0)
+                mine = [d for d in arts if rx.search(d["title"]) or sym in d.get("symbols", [])]
+                evs = []
+                if db is not None:
+                    try:
+                        evs = db.events_of(sym, 90)
+                    except Exception:
+                        evs = []
+                mood, n = NewsArchive.mood(mine)
+                raw["news"], raw["news_n"] = round(mood, 3), n
+                if n >= 2:
+                    c["news"] = clamp(mood * 3)
+                if evs:
+                    es = sum(e["severity"] for e in evs) / (len(evs) + 1)
+                    raw["events"] = [{"label": e["label"], "date": e["date"], "title": e["title"], "url": e["url"],
+                                      "severity": e["severity"]} for e in evs[:4]]
+                    c["events"] = clamp(es)
+                st = {"symbol": sym, "name": name, "raw": raw, "scores": {}, "labels": {}, "reasons": {},
+                      "order": orders.get(sym), "news": [{"title": d["title"], "url": d["url"], "source": d["source"],
+                                                          "date": d["published"][:10], "sentiment": d["sentiment"]}
+                                                         for d in sorted(mine, key=lambda d: d["published"], reverse=True)[:3]]}
+                for h in H:
+                    w = STOCK_W[h]
+                    parts = {"sector": sec["scores"][h]} | c
+                    tot = sum(w[x] for x in parts if w.get(x, 0) > 0)
+                    contrib = {x: w[x] * v / tot for x, v in parts.items() if w.get(x, 0) > 0}
+                    sc = round(clamp(sum(contrib.values())), 3)
+                    st["scores"][h], st["labels"][h] = sc, label(sc)
+                    st["reasons"][h] = [stock_words(x, raw, sec, h) for x in sorted(contrib, key=lambda x: -abs(contrib[x]))[:4]]
+                rows.append(st)
+            for h in H:
+                for i, st in enumerate(sorted(rows, key=lambda r: -r["scores"][h]), 1):
+                    st.setdefault("rank", {})[h] = i
+            sec["stocks"] = rows
 
     # ---- month-by-month table for one sector --------------------------------------
     def monthly_table(self, key: str, idx: dict, nifty: dict, now: datetime) -> list[dict]:
@@ -391,6 +492,29 @@ class SectorEngine:
                                                 if x in last["raw"].get(k, {}) and x in o["raw"].get(k, {})
                                                 and abs((last["raw"][k][x] or 0) - (o["raw"][k][x] or 0)) > 0]})
         return out
+
+
+def stock_words(x: str, raw: dict, sec: dict, h: str) -> str:
+    if x == "sector":
+        return f"Sector outlook ({h}): {sec['labels'][h]} ({sec['scores'][h]:+.2f})"
+    if x == "mom12":
+        return f"Price 1 year: {raw['mom12']:+.1f}%"
+    if x == "mom3":
+        return f"Price 3 months: {raw['mom3']:+.1f}%"
+    if x == "long":
+        return f"3-year growth: {raw['cagr3']:+.1f}% a year"
+    if x == "rev":
+        return f"Revenue growth: {raw['rev']:+.1f}%"
+    if x == "prof":
+        return f"Profit growth: {raw['prof']:+.1f}%"
+    if x == "news":
+        return f"News (6 months): {_mood_word(raw['news'])}, {raw['news_n']} articles"
+    if x == "events":
+        e = raw["events"][0]
+        return f"{e['label']} ({e['date']}): {e['title']}"
+    if x == "size":
+        return f"Company size: ₹{raw['mcap_cr']:,} Cr market value"
+    return x
 
 
 def driver_text(k: str, a: dict, b: dict) -> str:
