@@ -196,3 +196,39 @@ def test_kill_switch_exits_everything_and_broker_positions(tmp_path, monkeypatch
     assert p["state"] == "CLOSED" and rep["trades"] == 1 and rep["broker_positions"] == 1
     sq = [o for o in b.orders.values() if o["side"] == "BUY" and o["qty"] == 50]
     assert sq and sq[0]["price"] > 25000
+
+
+def test_live_news_breaking_triggers_claude_and_context(tmp_path, monkeypatch):
+    import time as _t
+    from datetime import datetime as _dt, timezone as _tz
+    from trader.news.base import Article
+    from trader.news.live import LiveNews
+    tm, b = make(tmp_path, monkeypatch, payload={"recommendations": {"all": [
+        {"key": "RELIANCE", "name": "Reliance", "action": "BUY", "why": {"news": [], "chart": ["1d: uptrend"]}}]},
+        "market_news": {"score": 0.1, "world": []}})
+    ai = FakeAI("HOLD")
+    tm.analyst = ai
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "key": "RELIANCE", "qty": 5, "price": 100, "ai_manage": True})
+    t["ai"] = {"decision": "HOLD", "at": 0}
+    news = {"n": 0}
+
+    def fetch(q):
+        news["n"] += 1
+        if "Reliance" in q and news["n"] > 3:
+            return [Article("Reliance shares plunge after SEBI probe, fraud alleged", "u", "Mint",
+                            _dt.now(_tz.utc), domain="livemint.com")]
+        return [Article(f"Markets steady {news['n']}", "u", "Reuters", _dt.now(_tz.utc), domain="reuters.com")]
+    live = LiveNews({}, lambda: tm.snapshot()["open"], lambda: {"RELIANCE": "Reliance"},
+                    on_breaking=tm.on_breaking, fetch=fetch, log=lambda m: None)
+    tm.live = live
+    live.run_once(first=True)
+    live.run_once()
+    for _ in range(50):
+        if ai.calls:
+            break
+        _t.sleep(0.02)
+    assert ai.calls == 1 and any("Breaking news" in l["msg"] for l in t["log"])
+    ctx = tm.context(t, "TEST", [])
+    assert set(ctx) >= {"market_trend", "chart", "crowd_pattern", "news", "world_now", "related_companies_and_legal"}
+    assert ctx["news"]["latest_live"] and ctx["world_now"]
+    assert tm._diagnose(t)[0] == "REAL BAD NEWS"

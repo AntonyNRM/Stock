@@ -210,9 +210,15 @@ class Analyst:
     # ---- 2. hold or exit a trade that is falling -----------------------------
     def watch(self, trade: dict, context: dict) -> dict | None:
         prompt = (
-            "A trade has moved against the trader. Decide HOLD or EXIT now. Hold through a likely shakeout or "
-            "manipulation when there's no real bad news, but exit on genuine negative news or a clear trend break.\n\n"
-            f"Trade: {json.dumps({k: trade.get(k) for k in ('symbol', 'side', 'entry_price', 'ltp', 'pnl_pct', 'max_loss_pct', 'soft_stop', 'target', 'category')}, default=str)}\n"
+            "Decide HOLD or EXIT for this open trade right now. why_asking says what triggered the check: "
+            "the price hit the stop-loss, a 15-minute review, or breaking news. Weigh, in this order: real trusted "
+            "news about the company and its related companies (suppliers, customers, parents, court cases), what is "
+            "happening in the world and the overall market trend, the chart across timeframes, and the crowd "
+            "(Reddit chatter; posts flagged as pump or fear campaigns are attempts to push people and are not real "
+            "news). Hold through a likely shakeout or manipulation when there's no real bad news. Exit on genuine "
+            "negative news, a clear trend break, or when a profitable trade's reason has gone and profit is at risk. "
+            "Give a short plain-English reason that names what drove the decision.\n\n"
+            f"Trade: {json.dumps({k: trade.get(k) for k in ('symbol', 'side', 'entry_price', 'ltp', 'pnl_pct', 'max_loss_pct', 'soft_stop', 'target', 'kind', 'product')}, default=str)}\n"
             f"Context: {json.dumps(context, default=str)}"
         )
         out = self._ask(prompt, WATCH_SCHEMA, max_tokens=4000)

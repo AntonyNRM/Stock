@@ -96,6 +96,8 @@ tr.det td{background:#f6efe3;padding:12px}tr.det{display:none}tr.det.open{displa
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:800px){.stats{grid-template-columns:1fr}}
 .box.ai{border-color:#dcc7b0;background:#f6eee4}
 .rc{display:grid;grid-template-columns:1fr 1fr;gap:3px 4px;margin-top:4px;font-size:11px;min-width:150px}.rc label{display:flex;gap:3px;align-items:center;white-space:nowrap;color:#4a3f35;cursor:pointer}
+.rc .pair{grid-column:1/-1;display:grid;grid-template-columns:34px 1fr 1fr;gap:3px;align-items:center}.rc .pair span{color:var(--mute)}
+.rc input:disabled{opacity:.45;background:#ece3d4}
 .rc input[type=text]{width:100%;padding:2px 5px;border:1px solid var(--line);border-radius:5px;font:inherit;font-size:11px;background:#faf5ec}
 .sw{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none}.sw input{display:none}.sw i{width:30px;height:17px;border-radius:9px;background:#d8cdbb;position:relative;transition:.15s}.sw i:after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:50%;background:#faf5ec;transition:.15s}
 .sw input:checked+i{background:#5a9a4a}.sw.red input:checked+i{background:#c0503a}.sw input:checked+i:after{left:15px}.sw input:disabled+i{opacity:.4}
@@ -226,19 +228,23 @@ function tradeBtns(r){if(!LIVE||!r.order)return '<span class="sub">–</span>';c
 const RC={};const rkey=r=>r.order.symbol;
 function rowCtl(r){const k=rkey(r),c=RC[k]||{};const ai=TR&&TR.account.ai&&TR.account.ai.enabled;
  return `<div class="rc" data-rk="${esc(k)}"><label title="When the price reaches your SL, Claude decides: hold (shakeout) or exit. Max loss % still exits for sure."><input type="checkbox" data-f="csl" ${c.csl?'checked':''}> Claude SL</label><label title="Claude reviews the open trade every 15 min and can exit any time (lock profit or cut loss) when 70%+ sure."><input type="checkbox" data-f="cex" ${c.cex?'checked':''}> Claude exit</label>
- <input type="text" data-f="sl" placeholder="SL ₹ or %" value="${esc(c.sl||'')}" title="Stop-loss: a price (e.g. 1450) or % from entry (e.g. 2%). Without Claude SL it exits as soon as this is hit."><input type="text" data-f="ex" placeholder="Exit ₹ or %" value="${esc(c.ex||'')}" title="Exit / target: a price or % profit from entry (e.g. 5%)."></div>${ai?'':(c.csl||c.cex?'<div class="sub flag" style="font-size:10px">Claude is off (top bar)</div>':'')}`}
-document.addEventListener('input',e=>{const el=e.target.closest('.rc [data-f]');if(!el)return;const k=el.closest('.rc').dataset.rk;RC[k]=RC[k]||{};RC[k][el.dataset.f]=el.type==='checkbox'?el.checked:el.value;
- document.querySelectorAll(`.rc[data-rk="${CSS.escape(k)}"] [data-f="${el.dataset.f}"]`).forEach(x=>{if(x!==el){if(x.type==='checkbox')x.checked=el.checked;else x.value=el.value}})});
-function lvl(v,entry,side,what){v=String(v||'').trim();if(!v)return null;const pc=v.endsWith('%');const n=parseFloat(v);if(isNaN(n)||!entry)return pc?null:(isNaN(n)?null:n);
- if(!pc)return n;const p=n/100,up=(what==='ex')===(side==='BUY');return entry*(up?1+p:1-p)}
+ <div class="pair"><span>SL</span><input type="text" inputmode="decimal" data-f="slp" placeholder="% loss" value="${esc(c.slp||'')}" ${c.slr?'disabled':''} title="Stop-loss as % from entry, e.g. 2"><input type="text" inputmode="decimal" data-f="slr" placeholder="price Rs" value="${esc(c.slr||'')}" ${c.slp?'disabled':''} title="Stop-loss as a price in rupees, e.g. 1450"></div>
+ <div class="pair"><span>Exit</span><input type="text" inputmode="decimal" data-f="exp" placeholder="% profit" value="${esc(c.exp||'')}" ${c.exr?'disabled':''} title="Exit / target as % profit from entry, e.g. 5"><input type="text" inputmode="decimal" data-f="exr" placeholder="price Rs" value="${esc(c.exr||'')}" ${c.exp?'disabled':''} title="Exit / target as a price in rupees, e.g. 2000"></div></div>${ai?'':(c.csl||c.cex?'<div class="sub flag" style="font-size:10px">Claude is off (top bar)</div>':'')}`}
+const PAIR={slp:'slr',slr:'slp',exp:'exr',exr:'exp'};
+document.addEventListener('input',e=>{const el=e.target.closest('.rc [data-f]');if(!el)return;const k=el.closest('.rc').dataset.rk,f=el.dataset.f;RC[k]=RC[k]||{};
+ if(el.type!=='checkbox')el.value=el.value.replace(/[^0-9.]/g,'');RC[k][f]=el.type==='checkbox'?el.checked:el.value;
+ document.querySelectorAll(`.rc[data-rk="${CSS.escape(k)}"]`).forEach(box=>{const x=box.querySelector(`[data-f="${f}"]`);if(x&&x!==el){if(x.type==='checkbox')x.checked=el.checked;else x.value=el.value}
+  if(PAIR[f]){const o=box.querySelector(`[data-f="${PAIR[f]}"]`);if(o)o.disabled=!!el.value}})});
+function lvl(pctV,rsV,entry,side,what){const r=parseFloat(rsV);if(!isNaN(r)&&r>0)return r;const n=parseFloat(pctV);if(isNaN(n)||n<=0||!entry)return null;
+ const p=n/100,up=(what==='ex')===(side==='BUY');return entry*(up?1+p:1-p)}
 function estCap(o,qty,price,product){const v=qty*price;if(o.kind==='option_buy'||product==='DELIVERY')return v;if(o.kind==='stock'||o.kind==='holding')return v/5;return v*(/NIFTY/.test(o.symbol)?0.12:0.2)}
 function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.account:{default_max_loss:{}};
  const fno=!(o.kind==='stock'||o.kind==='holding');const sameDir=(r.action===side)||(r.verdict&&((side==='SELL')===/SELL|BOOK/.test(r.verdict)));
  const entry=r.entry||r.ltp||r.price;let target=sameDir?(r.target||r.target_hint):null,stop=sameDir?(r.stop||r.stop_hint):null;
  if(!sameDir&&entry){const d=Math.abs((r.target_hint||entry*1.02)-entry)||entry*0.02;target=side==='BUY'?entry+d:entry-d;stop=side==='BUY'?entry-d/2:entry+d/2}
  const rc=RC[o.symbol]||{};const ai=A.ai&&A.ai.enabled;
- const sl2=lvl(rc.sl,entry,side,'sl'),ex2=lvl(rc.ex,entry,side,'ex');if(sl2)stop=sl2;if(ex2)target=ex2;
- const smode=rc.csl?'claude':(rc.sl?'hard':'smart');
+ const sl2=lvl(rc.slp,rc.slr,entry,side,'sl'),ex2=lvl(rc.exp,rc.exr,entry,side,'ex');if(sl2)stop=sl2;if(ex2)target=ex2;
+ const smode=rc.csl?'claude':(sl2?'hard':'smart');
  const ml=(A.default_max_loss||{})[o.kind]||5;const prod=o.kind==='holding'?'DELIVERY':'INTRADAY';
  const qty0=o.kind==='holding'&&side==='SELL'?(r.qty||1):(fno?1:Math.max(1,Math.floor((D.capital_per_trade||20000)/(entry||1))));
  const t=document.getElementById('ticket');
@@ -290,7 +296,7 @@ function drawTrades(){if(!TR)return;const A=TR.account,S=TR.stats;const el=docum
  <span>Today: paper <b class="${A.today_paper>=0?'up':'down'}">${inr(A.today_paper)}</b> · real <b class="${A.today_real>=0?'up':'down'}">${inr(A.today_real)}</b> (stop at -${inr(A.daily_max_loss)})</span>
  <label class="sw red" title="Real orders with real money"><input type="checkbox" ${A.allow_live?'checked':''} onchange="sw('allow_live',this.checked,this)"><i></i>Real trading <b>${A.allow_live?'ON':'off'}</b></label>
  <label class="sw" title="${A.ai&&A.ai.has_key?'Claude analysis, Claude SL and Claude exit':'Add ANTHROPIC_API_KEY to .env first'}"><input type="checkbox" ${A.ai&&A.ai.has_key&&!A.ai.paused?'checked':''} ${A.ai&&A.ai.has_key?'':'disabled'} onchange="sw('ai_on',this.checked,this)"><i></i>Claude <b>${A.ai&&A.ai.enabled?'ON':'off'}</b></label>${A.ai&&A.ai.enabled?' <span>~$'+A.ai.approx_cost_usd+' used</span>':''}${A.ai&&A.ai.last_error?` <span class="flag" title="${esc(A.ai.last_error)}">Claude error: ${esc(cut(A.ai.last_error,60))}</span>`:''}
- ${A.market_change!=null?`<span>Nifty ${pct(A.market_change)}</span>`:''}
+ ${A.market_change!=null?`<span>Nifty ${pct(A.market_change)}</span>`:''}${A.live_news&&A.live_news.last_run?`<span title="World news and news for your open trades are pulled every ${A.live_news.every_seconds}s">Live news: ${Math.round(Date.now()/1000-A.live_news.last_run)}s ago</span>`:''}
  <button class="btn kill ${A.kill_switch?'on':''}" onclick="kill(${!A.kill_switch})">${A.kill_switch?'KILL SWITCH ON (click to turn off)':'Kill switch'}</button>`;
  const pos=document.getElementById('pos');if(pos){const rows=TR.open;
   pos.innerHTML=`<h2>Open trades (${rows.length})</h2><p class="note">Checked every 15 seconds. The smart stop exits at your max loss %, and explains every drop.</p>`+(rows.length?`<table><thead><tr><th>Mode</th><th>Trade</th><th class="n">Entry</th><th class="n">Now</th><th class="n">P&L</th><th>Loss vs max</th><th class="n">Target</th><th class="n">Soft stop</th><th>Status · why</th><th></th></tr></thead><tbody>`+

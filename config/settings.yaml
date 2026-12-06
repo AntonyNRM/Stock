@@ -62,6 +62,7 @@ server:
 
 news:
   refresh_minutes: 15  # how often to re-read news and Reddit
+  live_seconds: 30            # world news + news for your open trades, checked this often
   scam_filter: rules   # built-in rule-based check; your own scam-filter app can replace it
   reddit: true         # read r/IndianStreetBets, r/IndianStockMarket, ... (counts only 15%)
   rss_feeds:

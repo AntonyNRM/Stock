@@ -234,6 +234,13 @@ def main() -> int:
     threading.Thread(target=loop, args=(state, settings, pipe, log), daemon=True).start()
     if not pipe.offline:
         threading.Thread(target=analysis_loop, args=(state, settings, eng, log), daemon=True).start()
+    if not pipe.offline:
+        from trader.news.live import LiveNews
+        names = lambda: {r["key"]: r.get("name") or r["key"]
+                         for r in ((state.payload or {}).get("recommendations") or {}).get("all", [])}
+        live = LiveNews(settings, lambda: tm.snapshot()["open"], names, db=pipe.db, on_breaking=tm.on_breaking, log=log)
+        tm.live = live
+        threading.Thread(target=live.loop, daemon=True).start()
     threading.Thread(target=monitor, args=(tm, settings, log), daemon=True).start()
     token = secrets.token_hex(16)
     allow_orders = host in ("127.0.0.1", "localhost") or bool((settings.get("trading") or {}).get("allow_remote_orders"))

@@ -52,6 +52,7 @@ class TradeManager:
         self.last_tick = None
         self.last_tick_error: str | None = None
         self._ai_busy: set[str] = set()
+        self.live = None                 # LiveNews (set by serve.py): world + open-trade news every 30 s
         if self.analyst is not None:
             self.analyst.paused = not self.state.get("ai_on", True)
 
@@ -139,6 +140,8 @@ class TradeManager:
             "last_tick": self.last_tick, "last_tick_error": self.last_tick_error,
             "market_change": self.market_change,
             "ai": self.analyst.status() if self.analyst else {"enabled": False},
+            "live_news": ({k: v for k, v in self.live.snapshot().items() if k in ("last_run", "every_seconds", "requests")}
+                          if self.live else None),
         }
 
     # ---- helpers ------------------------------------------------------------
@@ -628,6 +631,8 @@ class TradeManager:
         if mc is not None:
             reasons.append(f"Nifty today: {mc:+.2f}%")
         bad = [n for n in w.get("news", []) if n.get("sentiment", 0) < -0.2]
+        if self.live:
+            bad += [n for n in self.live.snapshot(t.get("key"))["symbol"] if n["trust"] >= 0.6 and n["sentiment"] < -0.2]
         if news <= -0.3 or bad:
             if bad:
                 reasons.append(f"Trusted negative news: {bad[0]['title']} ({bad[0]['source']})")
@@ -641,15 +646,51 @@ class TradeManager:
         reasons.append("No real news and the market is calm: looks like a normal pullback or a stop-hunt. Holding.")
         return "NO-NEWS PULLBACK", reasons
 
+    def on_breaking(self, key: str, item: dict) -> None:
+        """Strong trusted news just arrived for an open trade: let Claude re-check it now."""
+        with self.lock:
+            for t in self.state["trades"]:
+                if t.get("key") != key or t["state"] != "OPEN" or not self._ai_on():
+                    continue
+                if not (t.get("ai_manage") or t.get("stop_mode") == "claude"):
+                    continue
+                if time.time() - (t.get("ai") or {}).get("at", 0) < 180 or t["id"] in self._ai_busy:
+                    continue
+                self._note(t, f"Breaking news: {item['title']} ({item['source']}). Asking Claude.")
+                self._ai_busy.add(t["id"])
+                threading.Thread(target=self._ask_ai, args=(t["id"], "BREAKING NEWS", [item["title"]]), daemon=True).start()
+
+    def context(self, t: dict, verdict: str, reasons: list[str]) -> dict:
+        """Everything Claude sees about an open trade (also used to explain decisions)."""
+        from trader.graph.links import pack_for_claude
+        payload = self.get_payload() or {}
+        recs = payload.get("recommendations") or {}
+        row = next((r for r in recs.get("all", []) if r.get("key") == t.get("key")), {}) or {}
+        w = row.get("why") or {}
+        nifty = next((r for r in recs.get("all", []) if r.get("key") == "NIFTY"), {}) or {}
+        live = self.live.snapshot(t.get("key")) if self.live else {}
+        return {
+            "why_asking": verdict, "monitor_notes": reasons,
+            "market_trend": {"nifty_change_today_pct": self.market_change, "nifty_signal": nifty.get("action"),
+                             "nifty_chart_score": nifty.get("tech"), "market_news_mood": (payload.get("market_news") or {}).get("score"),
+                             "status": (payload.get("market") or {}).get("label")},
+            "chart": {"signal_now": row.get("action"), "score": row.get("score"), "per_timeframe": row.get("timeframes"),
+                      "reasons": w.get("chart", [])[:6]},
+            "crowd_pattern": {"reddit": [(n["title"], n.get("engagement"), n.get("sentiment")) for n in w.get("social", [])[:4]],
+                              "flagged_fake_or_pump": [(n["title"], n.get("flags")) for n in w.get("fake", [])[:3]],
+                              "warnings": w.get("fake_summary", [])},
+            "news": {"latest_live": [(n["title"], n["source"], n["sentiment"], n["published"][:16]) for n in live.get("symbol", [])[:6]],
+                     "trusted_recent": [(n["title"], n["source"], n["sentiment"]) for n in w.get("news", [])[:4]]},
+            "related_companies_and_legal": pack_for_claude(row) if row else {},
+            "world_now": [(n["title"], n["source"], n["sentiment"]) for n in live.get("world", [])[:8]]
+                         or [(n["title"], n.get("source"), n.get("sentiment")) for n in (payload.get("market_news") or {}).get("world", [])[:5]],
+            "trade_status": {"held_since": t.get("opened"), "peak_pnl_pct": t.get("peak_pct"), "stop_mode": t.get("stop_mode")},
+        }
+
     def _ask_ai(self, trade_id: str, verdict: str, reasons: list[str]) -> None:
         try:
             t = self._get(trade_id)
-            payload = self.get_payload() or {}
-            row = next((r for r in (payload.get("recommendations") or {}).get("all", []) if r.get("key") == t.get("key")), {})
-            ctx = {"diagnosis": verdict, "reasons": reasons, "market_change_pct": self.market_change,
-                   "chart": (row.get("why") or {}).get("chart", [])[:5],
-                   "news": [(n["title"], n["sentiment"]) for n in (row.get("why") or {}).get("news", [])[:4]],
-                   "flagged": [(n["title"], n.get("flags")) for n in (row.get("why") or {}).get("fake", [])[:3]]}
+            ctx = self.context(t, verdict, reasons)
             res = self.analyst.watch(t, ctx)
             if res:
                 with self.lock:
