@@ -91,6 +91,9 @@ def test_full_run(tmp_path):
     assert len(st) >= 5 and all(set(x["scores"]) == {"2y", "3y", "5y", "10y"} for x in st)
     assert sorted(x["rank"]["5y"] for x in st) == list(range(1, len(st) + 1))
     assert any(x["name"] == "NTPC" for x in st) and any(x["name"] == "Power Grid" for x in st)
+    ex = st[0]["expected"]["5y"]
+    assert ex["low"] < ex["mid"] < ex["high"] and ex["total_mid"] > 0 and ex["years"] == 5
+    assert res["sectors"]["POWER"]["expected"]["10y"]["mid"] > res["sectors"]["MEDIA"]["expected"]["10y"]["mid"]
     assert st[0]["reasons"]["2y"] and res["top_stocks"]["10y"][0]["sector"]
     assert isinstance(res["trend"]["changes"], list)
     # saved to disk: latest + one snapshot per day
@@ -115,3 +118,11 @@ def test_correlation_note():
             for i, (m, r) in enumerate([(.1, 2), (-.1, -3), (.2, 4), (-.2, -1), (.05, 1), (-.05, -2)])]
     c = correlation(rows)
     assert c["same_month"] > 0.4
+
+
+def test_expected_ranges():
+    from trader.sectors.engine import expected
+    a, b = expected(0.5, "2y", 20, 25, 30), expected(0.5, "10y", 20, 25, 30)
+    assert a["mid"] > b["mid"] > 11            # longer horizon pulled back toward the market average
+    assert (a["high"] - a["low"]) > (b["high"] - b["low"])   # range narrows over more years
+    assert expected(-0.6, "5y", -5, -8, 35)["mid"] < 11

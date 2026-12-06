@@ -37,6 +37,42 @@ WEIGHTS = {
 }
 AI_SHARE = 0.3
 
+# Expected-return estimate (rough, shown as a range)
+BASE_RETURN = 11.0          # Nifty 50's long-run average, % a year (roughly 11-12% over 20+ years)
+SHRINK = {"2y": 1.0, "3y": 0.9, "5y": 0.75, "10y": 0.6}   # longer = more pull back to the market average
+YEARS = {"2y": 2, "3y": 3, "5y": 5, "10y": 10}
+
+
+def expected(score: float, h: str, rev: float | None, cagr3: float | None, vol: float | None) -> dict:
+    """Estimated return % a year for horizon h, with a range (about 2 in 3 chance of landing inside).
+
+    middle = 11% market average + 8% x score, blended with recent revenue growth and 3-year price growth,
+             then pulled back toward 11% for longer horizons.
+    range  = middle +/- yearly volatility / sqrt(years)  (volatility from 5 years of monthly prices).
+    """
+    parts, w = [BASE_RETURN + 8 * score], [0.6]
+    if rev is not None:
+        parts.append(max(-5.0, min(25.0, rev))); w.append(0.25)
+    if cagr3 is not None:
+        parts.append(max(-10.0, min(30.0, cagr3))); w.append(0.15)
+    raw = sum(p * x for p, x in zip(parts, w)) / sum(w)
+    mid = max(-15.0, min(35.0, BASE_RETURN + (raw - BASE_RETURN) * SHRINK[h]))
+    n = YEARS[h]
+    band = (vol or 25.0) / math.sqrt(n)
+    lo, hi = mid - band, mid + band
+    tot = lambda r: round(((1 + r / 100) ** n - 1) * 100)
+    return {"low": round(lo, 1), "mid": round(mid, 1), "high": round(hi, 1), "years": n,
+            "total_low": tot(lo), "total_mid": tot(mid), "total_high": tot(hi)}
+
+
+def yearly_vol(m: dict) -> float | None:
+    r = list(monthly_returns(m).values())[-60:]
+    if len(r) < 12:
+        return None
+    mu = sum(r) / len(r)
+    return math.sqrt(sum((x - mu) ** 2 for x in r) / (len(r) - 1)) * math.sqrt(12)
+
+
 # Ranking stocks inside a sector, per horizon
 STOCK_W = {
     "2y": {"sector": .20, "mom12": .15, "mom3": .05, "long": .10, "rev": .15, "prof": .10, "news": .12, "events": .08, "size": .05},
@@ -279,6 +315,8 @@ class SectorEngine:
                 order = sorted(contrib, key=lambda x: -abs(contrib[x]))
                 row["reasons"][h] = [{"text": words(x, raw, v, h, a), "effect": round(contrib[x], 3)}
                                      for x in order if abs(contrib[x]) >= 0.005]
+            sv = yearly_vol(idx[k])
+            row["expected"] = {h: expected(row["scores"][h], h, growth.get(k), raw.get("long_abs"), sv) for h in H}
             row["news"] = [{"title": d["title"], "url": d["url"], "source": d["source"],
                             "date": d["published"][:10], "sentiment": d["sentiment"]}
                            for d in sorted(self.archive.query(k, now - timedelta(days=30), now),
@@ -344,6 +382,9 @@ class SectorEngine:
                 raw, c = {"symbol": sym}, {}
                 if len(m) >= 2:
                     raw["price"] = m[sorted(m)[-1]]
+                v = yearly_vol(m)
+                if v is not None:
+                    raw["vol"] = round(v, 1)
                 for n, key, scale in ((12, "mom12", 25), (3, "mom3", 12)):
                     a, b = ret(m, n), ret(nifty, n)
                     if a is not None and b is not None:
@@ -388,6 +429,7 @@ class SectorEngine:
                     sc = round(clamp(sum(contrib.values())), 3)
                     st["scores"][h], st["labels"][h] = sc, label(sc)
                     st["reasons"][h] = [stock_words(x, raw, sec, h) for x in sorted(contrib, key=lambda x: -abs(contrib[x]))[:4]]
+                    st.setdefault("expected", {})[h] = expected(sc, h, raw.get("rev"), raw.get("cagr3"), raw.get("vol"))
                 rows.append(st)
             for h in H:
                 for i, st in enumerate(sorted(rows, key=lambda r: -r["scores"][h]), 1):
