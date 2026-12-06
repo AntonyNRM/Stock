@@ -21,10 +21,11 @@ from pathlib import Path
 
 from trader.pipeline import IST, market_status, now_ist
 from trader.strategy import estimate
+from trader.trading import charges as CH
 
 DONE = {"CLOSED", "REJECTED", "CANCELLED"}
 JOURNAL_FIELDS = ["date", "time_in", "time_out", "mode", "category", "symbol", "side", "qty", "entry", "exit",
-                  "pnl", "pnl_pct", "exit_reason", "signal", "signal_score", "signal_confidence", "held_min", "id"]
+                  "pnl", "pnl_pct", "charges", "net_pnl", "exit_reason", "signal", "signal_score", "signal_confidence", "held_min", "id"]
 DEFAULT_MAX_LOSS = {"stock": 5, "holding": 8, "future": 3, "commodity": 3, "option_buy": 30, "option_sell": 50}
 
 
@@ -38,6 +39,8 @@ def round_tick(price: float, tick: float, up: bool | None = None) -> float:
 class TradeManager:
     def __init__(self, settings: dict, data_dir: Path, get_client, get_payload, analyst=None, log=print):
         self.cfg = settings.get("trading", {}) or {}
+        self.charge_cfg = settings.get("charges") or {}
+        self.tax_cfg = settings.get("tax") or {}
         self.dir = Path(data_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.file = self.dir / "trades.json"
@@ -86,7 +89,8 @@ class TradeManager:
     def rules(self) -> dict:
         r = {"max_trades_per_day": int(self.cfg.get("max_trades_per_day", 3)),
              "daily_profit_target_inr": float(self.cfg.get("daily_profit_target_inr", 10000)),
-             "exit_on_target": bool(self.cfg.get("exit_on_target", False))}
+             "exit_on_target": bool(self.cfg.get("exit_on_target", False)),
+             "target_basis": self.cfg.get("daily_target_basis", "after_tax")}
         r.update(self.state.get("rules") or {})
         return r
 
@@ -97,7 +101,7 @@ class TradeManager:
 
     def target_hit(self, mode: str) -> bool:
         tgt = self.rules()["daily_profit_target_inr"]
-        return bool(tgt) and self.today_pnl(mode) >= tgt
+        return bool(tgt) and self.today_target_pnl(mode) >= tgt
 
     def _check_target(self) -> None:
         today = now_ist().strftime("%Y-%m-%d")
@@ -105,7 +109,7 @@ class TradeManager:
         for mode in ("paper", "real"):
             if self.target_hit(mode) and done.get(mode) != today:
                 done[mode] = today
-                self.log(f"Daily profit target reached in {mode}: ₹{self.today_pnl(mode):,.0f}. No new {mode} trades today.")
+                self.log(f"Daily profit target reached in {mode}: ₹{self.today_target_pnl(mode):,.0f} {self._basis_word()}. No new {mode} trades today.")
                 if self.rules()["exit_on_target"]:
                     for t in self.state["trades"]:
                         if t["mode"] == mode and t["state"] in ("OPEN", "PENDING"):
@@ -125,7 +129,8 @@ class TradeManager:
                 self.log(f"Real trading switched {'ON' if self.state['allow_live'] else 'OFF'} from the dashboard")
             if "rules" in fields:
                 cur = self.state.setdefault("rules", {})
-                for k, cast in (("max_trades_per_day", int), ("daily_profit_target_inr", float), ("exit_on_target", bool)):
+                for k, cast in (("max_trades_per_day", int), ("daily_profit_target_inr", float), ("exit_on_target", bool),
+                                ("target_basis", str)):
                     if k in fields["rules"] and fields["rules"][k] not in (None, ""):
                         cur[k] = cast(fields["rules"][k])
                 self.log(f"Daily rules: {self.rules()}")
@@ -169,11 +174,85 @@ class TradeManager:
                 tot += t.get("pnl") or 0
         return round(tot, 2)
 
+    # ---- charges, taxes, net profit -------------------------------------------------
+    def _costs(self, t: dict, price: float | None) -> None:
+        """Charges for the round trip at this price (live price while open, exit price once closed)."""
+        e = t.get("entry_price")
+        if not e or not price:
+            return
+        c = CH.compute(t["kind"], t.get("product"), t.get("exchange"), t["side"], t["qty"], e, price, self.charge_cfg)
+        t["charges"] = c
+        t["net_pnl"] = round((t.get("pnl") or 0) - c["total"], 2)
+        t["income_tax_est"] = CH.income_tax(t["net_pnl"], self.tax_cfg)
+
+    def _today_trades(self, mode: str) -> list[dict]:
+        today = now_ist().strftime("%Y-%m-%d")
+        return [t for t in self.state["trades"] if t["mode"] == mode and str(t.get("created", "")).startswith(today)
+                and t["state"] in ("OPEN", "EXITING", "CLOSED")]
+
+    def today_net(self, mode: str) -> float:
+        """Today's profit after brokerage, STT, exchange fees, SEBI fee, stamp duty and GST."""
+        return round(sum(t.get("net_pnl", t.get("pnl") or 0) for t in self._today_trades(mode)), 2)
+
+    def today_after_tax(self, mode: str) -> float:
+        n = self.today_net(mode)
+        return round(n - CH.income_tax(n, self.tax_cfg), 2)
+
+    def _basis(self) -> str:
+        return (self.state.get("rules") or {}).get("target_basis") or self.cfg.get("daily_target_basis", "after_tax")
+
+    def _basis_word(self) -> str:
+        return {"after_tax": "after charges and estimated income tax", "after_charges": "after charges",
+                "gross": "before charges"}.get(self._basis(), "")
+
+    def today_target_pnl(self, mode: str) -> float:
+        b = self._basis()
+        return self.today_after_tax(mode) if b == "after_tax" else self.today_net(mode) if b == "after_charges" \
+            else self.today_pnl(mode)
+
+    def daily(self) -> list[dict]:
+        """One row per day: trades, gross profit, every charge, net, estimated income tax, take-home; paper and real."""
+        days: dict[str, dict] = {}
+        for t in self.state["trades"]:
+            if t["state"] not in ("OPEN", "EXITING", "CLOSED") or not t.get("entry_price"):
+                continue
+            d = days.setdefault(str(t.get("created", ""))[:10], {})
+            m = d.setdefault(t["mode"], {"trades": 0, "open": 0, "wins": 0, "gross": 0.0, "charges": 0.0,
+                                         "parts": {k: 0.0 for k in CH.NAMES}})
+            m["trades"] += 1
+            m["open"] += t["state"] != "CLOSED"
+            m["wins"] += t["state"] == "CLOSED" and (t.get("net_pnl", t.get("pnl")) or 0) > 0
+            m["gross"] += t.get("pnl") or 0
+            c = t.get("charges") or {}
+            m["charges"] += c.get("total") or 0
+            for k in CH.NAMES:
+                m["parts"][k] += c.get(k) or 0
+        out = []
+        for day in sorted(days, reverse=True):
+            row = {"date": day}
+            for mode in ("paper", "real"):
+                m = days[day].get(mode)
+                if not m:
+                    row[mode] = None
+                    continue
+                net = m["gross"] - m["charges"]
+                tax = CH.income_tax(net, self.tax_cfg)
+                row[mode] = {"trades": m["trades"], "open": m["open"], "wins": m["wins"], "gross": round(m["gross"], 2),
+                             "charges": round(m["charges"], 2), "parts": {k: round(v, 2) for k, v in m["parts"].items()},
+                             "net": round(net, 2), "income_tax": tax, "take_home": round(net - tax, 2)}
+            out.append(row)
+        return out
+
     def account(self) -> dict:
         return {
             "allow_live": self.allow_live, "kill_switch": self.state.get("kill_switch", False),
             "funds": self.funds(), "paper_balance": self.paper_balance(),
             "today_real": self.today_pnl("real"), "today_paper": self.today_pnl("paper"),
+            "today_net": {m: self.today_net(m) for m in ("paper", "real")},
+            "today_after_tax": {m: self.today_after_tax(m) for m in ("paper", "real")},
+            "today_target_pnl": {m: self.today_target_pnl(m) for m in ("paper", "real")},
+            "target_basis": self._basis(), "target_basis_words": self._basis_word(),
+            "tax_rate": self.tax_cfg.get("income_tax_pct", 30),
             "daily_max_loss": float(self.cfg.get("daily_max_loss_inr", 500)),
             "max_open": int(self.cfg.get("max_open_trades", 3)),
             "default_max_loss": DEFAULT_MAX_LOSS | (self.cfg.get("default_max_loss_pct") or {}),
@@ -252,7 +331,7 @@ class TradeManager:
                     raise ValueError("Real orders need your confirmation")
                 if self.state.get("kill_switch"):
                     raise ValueError("Kill switch is ON. Turn it off to place real orders.")
-                if self.today_pnl("real") <= -abs(float(self.cfg.get("daily_max_loss_inr", 500))):
+                if self.today_net("real") <= -abs(float(self.cfg.get("daily_max_loss_inr", 500))):
                     raise ValueError("Daily loss limit reached. No more real orders today.")
             rules = self.rules()
             if rules["max_trades_per_day"] and self.trades_today(mode) >= rules["max_trades_per_day"]:
@@ -260,7 +339,7 @@ class TradeManager:
                                  "Change it under 'Day rules' at the top if you really want more.")
             if self.target_hit(mode):
                 raise ValueError(f"Daily profit target of ₹{rules['daily_profit_target_inr']:,.0f} reached "
-                                 f"(today ₹{self.today_pnl(mode):,.0f}). Done for the day.")
+                                 f"(today ₹{self.today_target_pnl(mode):,.0f} {self._basis_word()}). Done for the day.")
             open_n = sum(1 for t in self.state["trades"] if t["mode"] == mode and t["state"] not in DONE)
             if mode == "real" and open_n >= int(self.cfg.get("max_open_trades", 3)):
                 raise ValueError(f"Already {open_n} open real trades (limit {self.cfg.get('max_open_trades', 3)}).")
@@ -456,14 +535,21 @@ class TradeManager:
     def _close(self, t: dict, price: float, reason: str) -> None:
         t["exit_price"] = round(price, 2)
         t["pnl"], t["pnl_pct"] = self._pnl(t, price)
+        self._costs(t, price)
         t["state"] = "CLOSED"
         t["exit_reason"] = reason
         t["closed"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
         t["watch"] = {"status": "closed", "reasons": []}
-        self._note(t, f"Closed @ {price:.2f} ({reason}). P&L ₹{t['pnl']:,.2f} ({t['pnl_pct']:+.2f}%)")
+        self._note(t, f"Closed @ {price:.2f} ({reason}). P&L ₹{t['pnl']:,.2f} ({t['pnl_pct']:+.2f}%), "
+                      f"charges ₹{(t.get('charges') or {}).get('total', 0):,.2f}, net ₹{t.get('net_pnl', t['pnl']):,.2f}")
         self._journal(t)
 
     def _journal(self, t: dict) -> None:
+        if self.journal.exists():
+            with open(self.journal) as f:
+                head = f.readline().strip().split(",")
+            if head != JOURNAL_FIELDS:              # older journal without charge columns: keep it aside
+                self.journal.rename(self.journal.with_name(f"journal_before_{now_ist():%Y%m%d%H%M%S}.csv"))
         new = not self.journal.exists()
         try:
             t_in = datetime.strptime(t["created"], "%Y-%m-%d %H:%M:%S")
@@ -479,7 +565,8 @@ class TradeManager:
             w.writerow({"date": t["created"][:10], "time_in": t["created"][11:], "time_out": t.get("closed", "")[11:],
                         "mode": t["mode"], "category": t["kind"], "symbol": t["symbol"], "side": t["side"],
                         "qty": t["qty"], "entry": t.get("entry_price"), "exit": t.get("exit_price"),
-                        "pnl": t.get("pnl"), "pnl_pct": t.get("pnl_pct"), "exit_reason": t.get("exit_reason"),
+                        "pnl": t.get("pnl"), "pnl_pct": t.get("pnl_pct"),
+                        "charges": (t.get("charges") or {}).get("total"), "net_pnl": t.get("net_pnl"), "exit_reason": t.get("exit_reason"),
                         "signal": sig.get("action"), "signal_score": sig.get("score"),
                         "signal_confidence": sig.get("confidence"), "held_min": held, "id": t["id"]})
 
@@ -519,7 +606,7 @@ class TradeManager:
                 except Exception as e:
                     self._note(t, f"monitor error: {e}")
             cap = -abs(float(self.cfg.get("daily_max_loss_inr", 500)))
-            if not self.state.get("kill_switch") and self.today_pnl("real") <= cap:
+            if not self.state.get("kill_switch") and self.today_net("real") <= cap:
                 self.log("Daily real loss limit hit: kill switch ON")
                 self.set_kill(True)
             self._check_target()
@@ -575,6 +662,7 @@ class TradeManager:
         if t["state"] != "OPEN" or not ltp:
             return
         t["pnl"], t["pnl_pct"] = self._pnl(t, ltp)
+        self._costs(t, ltp)
         t["peak_pct"] = max(t.get("peak_pct", 0), t["pnl_pct"])
         self._estimate(t)
         if t.get("pending_exit") and self._exchange_open(t["exchange"]):
@@ -871,6 +959,8 @@ class TradeManager:
                 "trades": len(closed), "wins": len(wins), "losses": len(losses),
                 "win_rate": round(100 * len(wins) / len(closed), 1) if closed else None,
                 "total_pnl": round(sum(t.get("pnl") or 0 for t in closed), 2),
+                "total_charges": round(sum((t.get("charges") or {}).get("total") or 0 for t in closed), 2),
+                "total_net": round(sum(t.get("net_pnl", t.get("pnl")) or 0 for t in closed), 2),
                 "avg_win": round(sum(t["pnl"] for t in wins) / len(wins), 2) if wins else None,
                 "avg_loss": round(sum(t["pnl"] for t in losses) / len(losses), 2) if losses else None,
                 "unrealized": round(sum(t.get("pnl") or 0 for t in open_), 2),
@@ -882,6 +972,6 @@ class TradeManager:
     def snapshot(self) -> dict:
         with self.lock:
             trades = sorted(self.state["trades"], key=lambda t: t["created"], reverse=True)
-            return {"account": self.account(), "stats": self.stats(),
+            return {"account": self.account(), "stats": self.stats(), "daily": self.daily(),
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}

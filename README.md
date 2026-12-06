@@ -153,3 +153,25 @@ data/, logs/           created at runtime, git-ignored
    - Everything is saved in `data/market.db` (SQLite). Tables: companies, relations, news, news_links, events, signals.
    - `MarketDB.export_json()` dumps all tables to JSON, for moving to another database later.
    - Claude gets the same structured block for each signal.
+
+## Daily P&L, charges and tax
+
+1. **Daily P&L tab**: one row per day, paper and real side by side. Shows trades, gross profit, charges, net profit, estimated income tax and take-home.
+2. **Charges** (`trader/trading/charges.py`) at Angel One and Dec 2026 rates:
+   - brokerage, STT/CTT (F&O rates raised from 1 Apr 2026), exchange fees, SEBI fee, stamp duty and 18% GST
+   - you can override any rate under `charges:` in `config/settings.yaml`
+3. **Income tax** is an estimate at `tax.income_tax_pct` (default 30%) plus 4% cess. Real tax is worked out for the whole year.
+4. **Open trades** show charges, net profit and take-home live.
+5. **The day profit target** counts take-home by default (`trading.daily_target_basis: after_tax`). You can change it under Day rules.
+
+## Estimated profit per lot
+
+Every signal shows the expected profit or loss for 1 lot. It is built from:
+
+- India VIX
+- Nifty trend and market breadth
+- volume compared with the 20-day average, and open interest
+- buy quantity against sell quantity
+- news
+
+It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/estimate.py`.

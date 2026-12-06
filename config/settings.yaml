@@ -27,6 +27,7 @@ trading:
   max_trades_per_day: 3       # no more new trades after this many in a day (paper and real counted separately)
   daily_profit_target_inr: 10000  # stop for the day once today's profit reaches this
   exit_on_target: false       # true = also close open trades when the target is reached
+  daily_target_basis: after_tax  # after_tax = profit after charges AND estimated income tax | after_charges | gross
   max_order_value_inr: 200000 # refuse any single real order bigger than this
   limit_buffer_pct: 0.3       # limit price = live price +/- this % (SEBI bans market orders for API)
   monitor_seconds: 15         # how often open trades are checked
@@ -38,6 +39,12 @@ trading:
     option_buy: 30            # option premiums swing a lot; 5% would exit on noise
     option_sell: 50
   allow_remote_orders: false  # keep false: no orders from phone/other devices
+
+tax:                          # estimated income tax on trading profit (intraday = speculative, F&O/MCX = business income)
+  income_tax_pct: 30          # your slab rate; change to 20 / 10 etc.
+  cess_pct: 4                 # health & education cess on the tax
+
+charges: {}                   # override any rate in trader/trading/charges.py, e.g. {options: {stt_sell: 0.15}}
 
 analysis:                     # Analysis tab: best / worst sectors for 2, 3, 5, 10 years
   refresh_hours: 6            # sectors move slowly; re-analyse every 6 hours

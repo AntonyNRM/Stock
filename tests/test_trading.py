@@ -237,18 +237,44 @@ def test_live_news_breaking_triggers_claude_and_context(tmp_path, monkeypatch):
 
 def test_day_rules_max_trades_and_profit_target(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch)
-    tm.set_switches({"rules": {"max_trades_per_day": 2, "daily_profit_target_inr": 50, "exit_on_target": True}})
-    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100})
-    c = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100})
+    tm.set_switches({"rules": {"max_trades_per_day": 2, "daily_profit_target_inr": 4500, "exit_on_target": True}})
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1000, "price": 100})
+    c = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1000, "price": 100})
     with pytest.raises(ValueError, match="Daily limit"):
         tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1, "price": 100})
     tm.set_switches({"rules": {"max_trades_per_day": 5}})
-    b.price = 103                                   # +30 each = +60 >= 50 target
+    b.price = 103                                   # gross about +5,700 but after charges and 31.2% tax under 4,500
+    tm.tick()
+    acc = tm.account()
+    assert acc["today_paper"] > 4500 and acc["today_after_tax"]["paper"] < 4500
+    assert a["state"] == "OPEN" and a["charges"]["total"] > 0 and a["net_pnl"] < a["pnl"]
+    b.price = 104                                   # now the take-home crosses 4,500
     tm.tick()
     assert a["state"] == "CLOSED" and c["state"] == "CLOSED" and "target" in a["exit_reason"]
     with pytest.raises(ValueError, match="profit target"):
-        tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1, "price": 103})
+        tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1, "price": 104})
     assert tm.account()["target_hit"]["paper"] and not tm.account()["target_hit"]["real"]
+    day = tm.daily()[0]
+    p = day["paper"]
+    assert day["real"] is None and p["trades"] == 2 and p["charges"] > 0
+    assert p["net"] == round(p["gross"] - p["charges"], 2) and p["take_home"] < p["net"] and p["income_tax"] > 0
+    assert p["parts"]["stt"] > 0 and p["parts"]["gst"] > 0
+
+
+def test_charges_match_published_rates():
+    from trader.trading.charges import compute, income_tax
+    # intraday equity: buy 100 @ 1000, sell @ 1010
+    c = compute("stock", "INTRADAY", "NSE", "BUY", 100, 1000, 1010)
+    assert c["brokerage"] == 40 and c["stt"] == round(101000 * 0.00025, 2) and c["stamp"] == round(100000 * 0.00003, 2)
+    # option buy: 75 qty premium 100 -> 120; STT 0.15% on sell premium (Budget 2026, from 1 Apr 2026)
+    o = compute("option_buy", "CARRYFORWARD", "NFO", "BUY", 75, 100, 120)
+    assert o["segment"] == "options" and o["stt"] == round(9000 * 0.0015, 2) and o["brokerage"] == 40
+    assert o["gst"] == round((40 + o["exchange"] + o["sebi"]) * 0.18, 2)
+    f = compute("future", "CARRYFORWARD", "NFO", "SELL", 50, 2000, 1990)
+    assert f["stt"] == round(100000 * 0.0005, 2)        # futures STT 0.05% on the sell side
+    m = compute("commodity", "CARRYFORWARD", "MCX", "BUY", 10, 7000, 7050)
+    assert m["segment"] == "mcx_futures" and m["stt"] == round(70500 * 0.0001, 2)
+    assert income_tax(10000) == 3120 and income_tax(-500) == 0
 
 
 def test_claude_budget_modes(tmp_path):

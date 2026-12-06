@@ -54,11 +54,10 @@ def flow_from_quote(q: dict | None, avg_volume: float | None) -> dict:
 
 
 def charges(kind: str, entry: float, units: float) -> float:
-    """Rough round-trip brokerage + taxes + exchange fees."""
-    turnover = 2 * entry * units
-    rate = {"stock": 0.0006, "commodity": 0.0004, "future": 0.0004, "option_buy": 0.0015,
-            "option_sell": 0.0015}.get(kind, 0.0006)
-    return round(40 + turnover * rate, 0)
+    """Round-trip brokerage + STT + exchange + SEBI + stamp + GST at today's rates (trader/trading/charges.py)."""
+    from trader.trading.charges import compute
+    ex = "MCX" if kind == "commodity" else "NSE"
+    return round(compute(kind, "INTRADAY", ex, "BUY", units, entry, entry)["total"], 0)
 
 
 def estimate(row: dict, s, mkt: dict, flow: dict | None) -> dict | None:
