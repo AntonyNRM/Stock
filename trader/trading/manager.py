@@ -24,6 +24,8 @@ from trader.strategy import estimate
 from trader.trading import charges as CH
 
 DONE = {"CLOSED", "REJECTED", "CANCELLED", "FIRED", "EXPIRED"}
+ENTRY_EVERY = 60          # Claude buy: entry re-check every minute (quick model)
+QUICK_REVIEW = 120        # Claude buy trades: Claude reviews the open trade every 2 minutes (quick model)
 URGENT = ("BREAKING NEWS", "NEWS AGAINST A FRESH ENTRY", "ESTIMATE TURNED AGAINST THE TRADE")
 JOURNAL_FIELDS = ["date", "time_in", "time_out", "mode", "category", "symbol", "side", "qty", "entry", "exit",
                   "pnl", "pnl_pct", "charges", "net_pnl", "exit_reason", "signal", "signal_score", "signal_confidence", "held_min", "id"]
@@ -135,6 +137,16 @@ class TradeManager:
                     if k in fields["rules"] and fields["rules"][k] not in (None, ""):
                         cur[k] = cast(fields["rules"][k])
                 self.log(f"Daily rules: {self.rules()}")
+            if "claude" in fields:
+                c = self.state.setdefault("claude_cfg", {})
+                f = fields["claude"] or {}
+                if f.get("capital") not in (None, ""):
+                    c["capital"] = max(0.0, float(f["capital"]))
+                if f.get("mode") in ("paper", "real"):
+                    if f["mode"] == "real" and not self.allow_live:
+                        raise ValueError("Turn on the Real trading switch first.")
+                    c["mode"] = f["mode"]
+                self.log(f"Claude trading: {self.claude_cfg()}")
             if "ai_on" in fields:
                 self.state["ai_on"] = bool(fields["ai_on"])
                 if self.analyst is not None:
@@ -260,6 +272,7 @@ class TradeManager:
             "last_tick": self.last_tick, "last_tick_error": self.last_tick_error,
             "market_change": self.market_change,
             "ai": self.analyst.status() if self.analyst else {"enabled": False},
+            "claude": self.claude_cfg(),
             "rules": self.rules(), "trades_today": {m: self.trades_today(m) for m in ("paper", "real")},
             "target_hit": {m: self.target_hit(m) for m in ("paper", "real")},
             "live_news": ({k: v for k, v in self.live.snapshot().items() if k in ("last_run", "every_seconds", "requests")}
@@ -381,6 +394,7 @@ class TradeManager:
                 "exit_on_bad_news": bool(req.get("exit_on_bad_news", True)),
                 "stop_mode": stop_mode, "ai_exit": stop_mode == "claude" or bool(req.get("ai_exit", False)),
                 "ai_manage": bool(req.get("ai_manage", False)), "typed_stop": bool(req.get("typed_stop", False)),
+                "claude_full": bool(req.get("claude_full", False)),
                 "signal": req.get("signal") or {}, "state": "PENDING", "ltp": ltp, "pnl": 0.0, "pnl_pct": 0.0,
                 "peak_pct": 0.0, "watch": {"status": "waiting for fill", "reasons": []}, "log": [],
             }
@@ -414,6 +428,10 @@ class TradeManager:
     # ---- auto entry: Auto buy / Auto sell (rules) and Claude buy / Claude sell -----------------
     def arm(self, req: dict) -> dict:
         """Park an order that fires by itself at the right moment. Same checks as a normal order when it fires."""
+        if req.get("claude_full"):
+            cc = self.claude_cfg()
+            req = dict(req, mode=cc["mode"], confirm=cc["mode"] == "real", ai_manage=True, stop_mode="claude",
+                       entry_mode="claude")
         with self.lock:
             mode = "real" if req.get("mode") == "real" else "paper"
             o = req.get("order") or {}
@@ -440,7 +458,7 @@ class TradeManager:
                  "token": str(o["token"]), "exchange": o.get("exchange", "NSE"), "side": side, "lot": int(o.get("lot") or 1),
                  "qty": int(float(req.get("lots") or req.get("qty") or 1)) * (int(o.get("lot") or 1) if o.get("kind") not in ("stock", "holding") else 1),
                  "product": self._product(o.get("kind", "stock"), req.get("product"), o.get("exchange", "NSE")),
-                 "state": "ARMED", "entry_mode": how, "max_loss_pct": float(req.get("max_loss_pct") or 5), "want_price": want, "arm_req": fire_req, "armed_ts": time.time(),
+                 "state": "ARMED", "entry_mode": how, "claude_full": bool(req.get("claude_full")), "max_loss_pct": float(req.get("max_loss_pct") or 5), "want_price": want, "arm_req": fire_req, "armed_ts": time.time(),
                  "target": req.get("target"), "soft_stop": req.get("stop"), "signal": req.get("signal") or {},
                  "ltp": None, "pnl": 0.0, "pnl_pct": 0.0, "log": [],
                  "watch": {"status": "waiting for the right moment", "reasons": []}}
@@ -452,6 +470,22 @@ class TradeManager:
             self.state["trades"].append(t)
             self._save()
             return t
+
+    def claude_cfg(self) -> dict:
+        c = {"capital": float(self.cfg.get("claude_capital_inr", 100000)), "mode": "paper"}
+        c.update(self.state.get("claude_cfg") or {})
+        if c["mode"] == "real" and not self.allow_live:
+            c["mode"] = "paper"
+        return c
+
+    def _claude_share(self, t: dict) -> float:
+        """Capital for this Claude trade: what is left of your Claude capital, split over the Claude orders still waiting."""
+        cap = self.claude_cfg()["capital"]
+        used = sum((x.get("entry_limit") or 0) * x["qty"] if x["kind"] in ("stock", "holding", "option_buy") else (x.get("capital") or 0)
+                   for x in self.state["trades"]
+                   if x.get("claude_full") and x["state"] in ("PENDING", "OPEN", "EXITING") and x["mode"] == t["mode"])
+        waiting = sum(1 for x in self.state["trades"] if x.get("claude_full") and x["state"] == "ARMED" and x["mode"] == t["mode"])
+        return max(0.0, cap - used) / max(1, waiting)
 
     def _row_for(self, t: dict) -> dict:
         recs = (self.get_payload() or {}).get("recommendations") or {}
@@ -482,15 +516,15 @@ class TradeManager:
         if t["entry_mode"] == "claude" and self._ai_on():
             ai = t.get("ai") or {}
             t["watch"] = {"status": "Claude is watching for the entry", "reasons": [ai.get("reason", "first check coming")]}
-            if ai.get("decision") == "ENTER_NOW" and (ai.get("confidence") or 0) >= 65 and time.time() - ai.get("at", 0) < 300:
+            if ai.get("decision") == "ENTER_NOW" and (ai.get("confidence") or 0) >= 65 and time.time() - ai.get("at", 0) < 120:
                 lim = ai.get("limit_price") or ltp
                 if abs(lim - ltp) / ltp > 0.005:
                     lim = ltp
                 self._fire(t, lim, f"Claude: {ai.get('reason', '')}")
                 return
-            if ai.get("decision") == "CANCEL" and (ai.get("confidence") or 0) >= 70 and time.time() - ai.get("at", 0) < 300:
+            if ai.get("decision") == "CANCEL" and (ai.get("confidence") or 0) >= 70 and time.time() - ai.get("at", 0) < 120:
                 t["state"] = "CANCELLED"; self._note(t, f"Claude cancelled the auto order: {ai.get('reason', '')}"); return
-            if time.time() - ai.get("at", 0) > 300 and t["id"] not in self._ai_busy:
+            if time.time() - ai.get("at", 0) > ENTRY_EVERY and t["id"] not in self._ai_busy:
                 self._ai_busy.add(t["id"])
                 threading.Thread(target=self._ask_entry, args=(t["id"],), daemon=True).start()
             return
@@ -521,6 +555,33 @@ class TradeManager:
 
     def _fire(self, t: dict, price: float, why: str) -> None:
         req = dict(t["arm_req"])
+        ai = t.get("ai") or {}
+        if t.get("claude_full"):
+            kind = (req.get("order") or {}).get("kind", "stock")
+            cap = float((DEFAULT_MAX_LOSS | (self.cfg.get("default_max_loss_pct") or {})).get(kind, 5))
+            sp, tp, ml = ai.get("stop_price"), ai.get("target_price"), ai.get("max_loss_pct")
+            sgn = 1 if t["side"] == "BUY" else -1
+            if sp and (price - sp) * sgn > 0:
+                req["stop"] = sp
+            if tp and (tp - price) * sgn > 0:
+                req["target"] = tp
+            req["max_loss_pct"] = min(cap, float(ml)) if ml and float(ml) > 0 else cap
+            req |= {"stop_mode": "hard", "typed_stop": True, "ai_manage": True, "auto_target": False,
+                    "smart_stop": True, "claude_full": True}
+            o = req.get("order") or {}
+            share = self._claude_share(t)
+            lot = int(o.get("lot") or 1)
+            unit = 1 if kind in ("stock", "holding") else lot
+            probe = {"mode": "paper", "qty": unit, "kind": kind, "product": t.get("product") or "INTRADAY",
+                     "symbol": o.get("symbol", ""), "exchange": o.get("exchange"), "token": o.get("token"), "side": t["side"]}
+            per = price * unit if kind in ("stock", "holding", "option_buy") else (self._required(probe, price) or price * unit)
+            n = int(share // per) if per else 0
+            if n < 1:
+                t["state"] = "CANCELLED"
+                self._note(t, f"Not enough Claude capital left: ₹{share:,.0f} available, 1 {'share' if unit == 1 else 'lot'} needs ₹{per:,.0f}")
+                return
+            req["qty"] = req["lots"] = n
+            t["qty"] = n * unit
         tick = float((req.get("order") or {}).get("tick") or 0.05)
         req["price"] = round_tick(price * (1 + 0.001 if t["side"] == "BUY" else 1 - 0.001), tick, up=(t["side"] == "BUY"))
         try:
@@ -878,16 +939,24 @@ class TradeManager:
 
         # 5c) Claude exit: Claude reviews the open trade every 15 minutes and may close it (profit or loss)
         if t.get("ai_manage") and self._ai_on():
-            if time.time() - t.get("ai_review_at", 0) > 900 and t["id"] not in self._ai_busy:
+            every = QUICK_REVIEW if t.get("claude_full") else 900
+            if time.time() - t.get("ai_review_at", 0) > every and t["id"] not in self._ai_busy:
                 t["ai_review_at"] = time.time()
                 self._ai_busy.add(t["id"])
                 threading.Thread(target=self._ask_ai, args=(
                     t["id"], "PERIODIC REVIEW", [f"P&L now {t['pnl_pct']:+.2f}%. Target {t.get('target')}, "
-                                                 f"stop {t.get('soft_stop')}. Exit now if profit is at risk or the reason for the trade is gone."]),
-                                 daemon=True).start()
+                                                 f"stop {t.get('soft_stop')}. Exit now if profit is at risk or the reason for the trade is gone."],
+                    bool(t.get("claude_full"))), daemon=True).start()
             ai = t.get("ai") or {}
             if ai.get("decision") == "EXIT" and (ai.get("confidence") or 0) >= 70 and time.time() - (ai.get("at") or 0) < 900:
                 self._exit(t, f"Claude exit: {ai.get('reason', '')}" + (f" ({ai['estimate_view']})" if ai.get("estimate_view") else ""), ltp)
+                return
+
+        # 5b2) DANGER: exit at once by rule, no waiting for Claude (Claude-managed trades)
+        if t.get("ai_manage") or t.get("stop_mode") == "claude" or t.get("claude_full"):
+            why = self._danger(t, ltp)
+            if why:
+                self._exit(t, f"instant exit: {why}", ltp)
                 return
 
         # 5c2) news turned against a fresh entry (first 45 min) with Claude SL / Claude exit on: act now
@@ -1001,6 +1070,36 @@ class TradeManager:
         return {"vix": self.vix, "nifty_change": self.market_change, "rows": out,
                 "at": now_ist().strftime("%H:%M:%S")}
 
+    def _danger(self, t: dict, ltp: float) -> str | None:
+        """Signs of manipulation or a big loss coming: returns the reason to exit now, or None."""
+        now = time.time()
+        sgn = self._sign(t)
+        hist = [p for p in t.get("px", []) if now - p[0] <= 180] + [[now, ltp]]
+        t["px"] = hist[-20:]
+        # 1) abnormal spike against the trade within 2 minutes
+        lim = {"option_buy": 12.0, "option_sell": 12.0, "future": 0.8, "commodity": 1.0}.get(t["kind"], 1.2)
+        if t["kind"] == "future" and any(x in str(t["symbol"]) for x in ("NIFTY", "SENSEX", "BANKEX")):
+            lim = 0.6
+        recent = [p[1] for p in hist if now - p[0] <= 120]
+        if recent:
+            ref = max(recent) if sgn > 0 else min(recent)
+            move = (ltp - ref) / ref * 100 * sgn if ref else 0
+            if move <= -lim:
+                return f"abnormal {abs(move):.1f}% move against the trade within 2 minutes (limit {lim}%)"
+        # 2) pump / fear campaign flagged on this name while the trade is losing
+        if (t.get("pnl_pct") or 0) < 0:
+            row = self._row_for(t)
+            flags = " ".join((row.get("flags") or []) + ((row.get("why") or {}).get("fake_summary") or []))
+            if "POSSIBLE PUMP" in flags or "POSSIBLE FEAR" in flags:
+                return "manipulation flagged (pump / fear posts with no trusted news) and the trade is losing"
+        # 3) a big loss is coming: already 60% of the max loss and the odds from here are poor
+        est = t.get("est") or {}
+        loss = -(t.get("pnl_pct") or 0)
+        if t.get("max_loss_pct") and loss >= 0.6 * t["max_loss_pct"] and est and est.get("win_prob", 50) <= 30:
+            return (f"loss {loss:.1f}% is {loss / t['max_loss_pct'] * 100:.0f}% of the max loss and the win chance "
+                    f"from here is only {est['win_prob']}%")
+        return None
+
     def _opened(self, t: dict) -> None:
         t["state"] = "OPEN"
         t["opened"] = now_ist().strftime("%H:%M:%S")
@@ -1102,11 +1201,14 @@ class TradeManager:
             },
         }
 
-    def _ask_ai(self, trade_id: str, verdict: str, reasons: list[str]) -> None:
+    def _ask_ai(self, trade_id: str, verdict: str, reasons: list[str], fast: bool = False) -> None:
         try:
             t = self._get(trade_id)
             ctx = self.context(t, verdict, reasons)
-            res = self.analyst.watch(t, ctx)
+            try:
+                res = self.analyst.watch(t, ctx, fast=fast)
+            except TypeError:                      # older analyst without the quick path
+                res = self.analyst.watch(t, ctx)
             if res:
                 res["trigger"] = verdict
                 with self.lock:

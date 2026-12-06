@@ -203,3 +203,14 @@ It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/
    - LIMIT orders only
    - the order is cancelled at the end of the day
 5. **Fast exit**: with Claude SL or Claude exit on, if trusted news turns against a trade in its first 45 minutes, Claude is asked immediately. If Claude is unavailable, the trade exits by rule.
+
+### Claude buy / Claude sell (tick boxes)
+
+1. Tick **Claude buy** or **Claude sell** on any row. You can tick several rows.
+2. Claude decides everything for that trade: when to enter, the price, how many (from your **Claude money** in the top bar, split over the ticked rows), the stop-loss, the target, the max loss, and the exit.
+3. Claude uses the quick model (`ai.fast_model`, Haiku 5.5): it checks the entry every minute and reviews open trades every 2 minutes.
+4. The trade exits instantly by rule, without waiting for Claude, if:
+   - the price makes an abnormal move against the trade within 2 minutes
+   - a pump or fear campaign is flagged while the trade is losing
+   - the loss reaches 60% of the max loss and the win chance from here is 30% or lower
+5. The **Claude trades** panel on the right shows each trade live: entry, LTP, points, %, ₹ P&L and net.

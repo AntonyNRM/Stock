@@ -63,10 +63,13 @@ ENTRY_SCHEMA = {
     "properties": {
         "decision": {"type": "string", "enum": ["ENTER_NOW", "WAIT", "CANCEL"]},
         "limit_price": {"type": "number"},
+        "stop_price": {"type": "number"},
+        "target_price": {"type": "number"},
+        "max_loss_pct": {"type": "number"},
         "confidence": {"type": "integer"},
         "reason": {"type": "string"},
     },
-    "required": ["decision", "limit_price", "confidence", "reason"],
+    "required": ["decision", "limit_price", "stop_price", "target_price", "max_loss_pct", "confidence", "reason"],
     "additionalProperties": False,
 }
 
@@ -121,7 +124,7 @@ RELATIONS_SCHEMA = {
 
 TOPUP_URL = "https://console.anthropic.com/settings/billing"
 # USD per million tokens (input, output). Check the pricing page; override in settings ai.price_in / ai.price_out.
-PRICES = {"claude-opus-5-5": (4.0, 20.0)}
+PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-haiku-5-5": (0.10, 0.50)}
 
 
 def _today() -> str:
@@ -153,6 +156,8 @@ class Analyst:
         self._client = None
         self.has_key = self.enabled
         self.paused = False          # switched from the dashboard's top bar
+        # quick model for routine, time-critical checks (Claude buy entry, minute-by-minute trade reviews)
+        self.fast_model = cfg.get("fast_model", "claude-haiku-5-5")
         pin, pout = PRICES.get(self.model, (4.0, 20.0))
         self.price_in = float(cfg.get("price_in", pin))
         self.price_out = float(cfg.get("price_out", pout))
@@ -202,8 +207,11 @@ class Analyst:
             return "saver"
         return "normal"
 
-    def _record(self, tin: int, tout: int) -> None:
-        cost = tin / 1e6 * self.price_in + tout / 1e6 * self.price_out
+    def _record(self, tin: int, tout: int, model: str | None = None) -> None:
+        if model and model != self.model and model in PRICES:
+            cost = tin / 1e6 * PRICES[model][0] + tout / 1e6 * PRICES[model][1]
+        else:
+            cost = tin / 1e6 * self.price_in + tout / 1e6 * self.price_out
         d = self.usage["days"].setdefault(_today(), {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0})
         d["calls"] += 1; d["tokens_in"] += tin; d["tokens_out"] += tout; d["cost_usd"] = round(d["cost_usd"] + cost, 4)
         self.usage["spent_since_balance"] = round(self.usage.get("spent_since_balance", 0.0) + cost, 4)
@@ -215,13 +223,14 @@ class Analyst:
 
     def status(self) -> dict:
         t = self.today_usage()
-        return {"enabled": self.active, "has_key": self.has_key, "paused": self.paused, "model": self.model,
+        return {"enabled": self.active, "has_key": self.has_key, "paused": self.paused, "model": self.model, "fast_model": self.fast_model,
                 "calls": self.calls, "approx_cost_usd": round(t["cost_usd"], 3),
                 "today": t, "balance_usd": self.usage.get("balance_usd"), "balance_left_usd": self.balance_left(),
                 "daily_budget_usd": self.daily_budget, "mode": self.budget_mode(), "topup_url": TOPUP_URL,
                 "last_error": self.last_error}
 
-    def _ask(self, prompt: str, schema: dict, max_tokens: int = 8000, priority: str = "normal") -> dict | None:
+    def _ask(self, prompt: str, schema: dict, max_tokens: int = 8000, priority: str = "normal",
+             fast: bool = False) -> dict | None:
         """priority 'trade' = protecting an open trade (still allowed in saver mode)."""
         if not self.active:
             return None
@@ -234,16 +243,27 @@ class Analyst:
 
         if self._client is None:
             self._client = anthropic.Anthropic()
+        model = self.fast_model if fast and self.fast_model else self.model
         try:
-            resp = self._client.beta.messages.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                system=SYSTEM,
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-                output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
-                messages=[{"role": "user", "content": prompt}],
-            )
+            if model == self.model and not fast:
+                resp = self._client.beta.messages.create(
+                    model=model,
+                    max_tokens=max_tokens,
+                    system=SYSTEM,
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                    output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
+                    messages=[{"role": "user", "content": prompt}],
+                )
+            else:   # quick path: small model, no thinking, low effort -> answers in a few seconds
+                resp = self._client.messages.create(
+                    model=model,
+                    max_tokens=min(max_tokens, 1500),
+                    system=SYSTEM,
+                    thinking={"type": "disabled"},
+                    output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
+                    messages=[{"role": "user", "content": prompt}],
+                )
         except anthropic.AuthenticationError:
             self.last_error = "Claude API key is invalid"
             self.enabled = False
@@ -269,7 +289,7 @@ class Analyst:
             self.calls += 1
             self.tokens_in += tin
             self.tokens_out += tout
-            self._record(tin, tout)
+            self._record(tin, tout, model)
         if resp.stop_reason in ("refusal", "max_tokens"):
             self.last_error = f"Claude stopped: {resp.stop_reason}"
             return None
@@ -313,7 +333,7 @@ class Analyst:
         return res
 
     # ---- 2. hold or exit a trade that is falling -----------------------------
-    def watch(self, trade: dict, context: dict) -> dict | None:
+    def watch(self, trade: dict, context: dict, fast: bool = False) -> dict | None:
         prompt = (
             "Decide HOLD or EXIT for this open trade right now. why_asking says what triggered the check: "
             "the price hit the stop-loss, the price reached the trader's target (take profit or hold for more), a 15-minute review, or breaking news. Weigh, in this order: real trusted "
@@ -331,7 +351,7 @@ class Analyst:
             f"Trade: {json.dumps({k: trade.get(k) for k in ('symbol', 'side', 'entry_price', 'ltp', 'pnl_pct', 'max_loss_pct', 'soft_stop', 'target', 'kind', 'product')}, default=str)}\n"
             f"Context: {json.dumps(context, default=str)}"
         )
-        out = self._ask(prompt, WATCH_SCHEMA, max_tokens=4000, priority="trade")
+        out = self._ask(prompt, WATCH_SCHEMA, max_tokens=4000, priority="trade", fast=fast)
         return out | {"at": time.time()} if out else None
 
     def entry(self, trade: dict, context: dict) -> dict | None:
@@ -343,11 +363,15 @@ class Analyst:
             "good level (a pullback towards support for a buy, a bounce towards resistance for a sell, not a spike), the "
             "market trend agrees, India VIX is not spiking, and there is no fresh trusted news against the trade. Pump or "
             "fear posts are not news. Use the 'estimate' and signal_row (win chance, per-lot profit/loss) as one input. "
-            "If the trader gave a wanted price, prefer entering at or better than it. Reason: one or two plain sentences.\n\n"
+            "If the trader gave a wanted price, prefer entering at or better than it. You also set the exit plan: "
+            "stop_price (where the trade idea is wrong), target_price (realistic for today), and max_loss_pct (the most "
+            "this trade may lose in %, a hard backstop; tight for stocks/futures ~1-3, wider for option premiums ~15-30). "
+            "Treat signs of manipulation (pump or fear posts, abnormal spikes without trusted news) as a reason to WAIT or "
+            "CANCEL. Reason: one or two plain sentences.\n\n"
             f"Trade: {json.dumps({k: trade.get(k) for k in ('symbol', 'side', 'kind', 'qty', 'want_price', 'target', 'soft_stop', 'mode')}, default=str)}\n"
             f"Context: {json.dumps(context, default=str)}"
         )
-        out = self._ask(prompt, ENTRY_SCHEMA, max_tokens=3000, priority="trade")
+        out = self._ask(prompt, ENTRY_SCHEMA, max_tokens=3000, priority="trade", fast=True)
         return out | {"at": time.time()} if out else None
 
     # ---- 3. long-term sector outlook (Analysis tab) ---------------------------

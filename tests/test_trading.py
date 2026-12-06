@@ -152,7 +152,8 @@ class FakeAI:
     def entry(self, trade, ctx):
         import time as _t
         self.entry_calls += 1
-        return {"decision": self.entry_decision, "limit_price": 99.5, "confidence": 80, "reason": "pullback done", "at": _t.time()}
+        return {"decision": self.entry_decision, "limit_price": 99.5, "stop_price": 98.0, "target_price": 104.0,
+                "max_loss_pct": 2.0, "confidence": 80, "reason": "pullback done", "at": _t.time()}
 
 
 def test_top_bar_switches(tmp_path, monkeypatch):
@@ -320,6 +321,7 @@ def test_claude_exit_beats_typed_target_and_falls_back(tmp_path, monkeypatch):
     tm.tick()
     assert ai.calls == 1 and t["state"] == "OPEN"    # Claude said HOLD, typed target ignored
     b.price = 97.5                                   # below typed SL, Claude SL decides (HOLD)
+    t["px"] = []                                     # slow drift, not a sudden spike
     t["ai"]["at"] = _t.time()
     tm.tick()
     assert t["state"] == "OPEN"
@@ -468,3 +470,84 @@ def test_news_against_fresh_entry_exits_when_claude_off(tmp_path, monkeypatch):
                                                                      "published": datetime.now(timezone.utc).isoformat()}], "world": []}})()
     tm.tick()
     assert t["state"] == "CLOSED" and "right after entry" in t["exit_reason"]
+
+
+def test_one_click_claude_buy_sets_its_own_plan(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch)
+    ai = FakeAI("HOLD"); ai.entry_decision = "ENTER_NOW"; tm.analyst = ai
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "entry_mode": "claude", "claude_full": True,
+                  "ai_manage": True, "stop_mode": "claude"})
+    tm.tick()                                            # first Claude check starts at once
+    for _ in range(50):
+        if a.get("ai"):
+            break
+        _t.sleep(0.02)
+    tm.tick()
+    assert a["state"] == "FIRED"
+    t = next(x for x in tm.state["trades"] if x["id"] == a["fired_id"])
+    assert t["soft_stop"] == 98.0 and t["target"] == 104.0 and t["max_loss_pct"] == 2.0
+    assert t["stop_mode"] == "hard" and t["ai_manage"] and t["claude_full"]
+    b.price = 99.5                                       # Claude's limit 99.6 fills
+    tm.tick()
+    assert t["state"] == "OPEN"
+    b.price = 97.9                                       # Claude's own SL: exits at once, no second thoughts
+    t["px"] = []
+    tm.tick()
+    assert t["state"] == "CLOSED" and "stop-loss" in t["exit_reason"]
+
+
+def test_instant_exit_on_abnormal_spike(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100, "stop": 90,
+                  "ai_manage": True, "stop_mode": "claude", "max_loss_pct": 10})
+    tm.tick()
+    b.price = 98.5                                       # -1.5% inside 2 minutes
+    tm.tick()
+    assert t["state"] == "CLOSED" and "abnormal" in t["exit_reason"]
+
+
+def test_instant_exit_on_pump_flag_while_losing(tmp_path, monkeypatch):
+    row = {"key": "RELIANCE", "order": {"token": ORDER["token"]}, "flags": ["POSSIBLE PUMP: lots of hype ..."]}
+    tm, b = make(tmp_path, monkeypatch, payload={"recommendations": {"all": [row]}})
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100, "stop": 90,
+                  "ai_manage": True, "max_loss_pct": 10})
+    b.price = 99.6
+    tm.tick()
+    assert t["state"] == "CLOSED" and "manipulation" in t["exit_reason"]
+
+
+def test_instant_exit_when_big_loss_is_coming(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100, "stop": 96.5, "target": 110,
+                  "ai_manage": True, "max_loss_pct": 5, "signal": {"est": {"base_prob": 40}}})
+    for p in (99.5, 99.0, 98.5, 98.0, 97.5, 97.0):        # slow slide, no spike
+        b.price = p
+        t["px"] = []
+        tm.tick()
+    assert t["state"] == "CLOSED" and "max loss" in t["exit_reason"] and "win chance" in t["exit_reason"]
+
+
+def test_claude_tick_boxes_split_capital(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch)
+    ai = FakeAI("HOLD"); ai.entry_decision = "ENTER_NOW"; tm.analyst = ai
+    tm.set_switches({"claude": {"capital": 100000, "mode": "paper"}})
+    o2 = dict(ORDER, token="2", symbol="TCS-EQ")
+    a = tm.place({"side": "BUY", "order": ORDER, "entry_mode": "claude", "claude_full": True})
+    c = tm.place({"side": "BUY", "order": o2, "entry_mode": "claude", "claude_full": True})
+    assert a["mode"] == "paper" and a["claude_full"] and a["arm_req"]["ai_manage"]
+    tm.tick()
+    for _ in range(100):
+        if a.get("ai") and c.get("ai"):
+            break
+        _t.sleep(0.02)
+    tm.tick()
+    assert a["state"] == "FIRED" and c["state"] == "FIRED"
+    t1 = next(x for x in tm.state["trades"] if x["id"] == a["fired_id"])
+    t2 = next(x for x in tm.state["trades"] if x["id"] == c["fired_id"])
+    v1, v2 = t1["entry_limit"] * t1["qty"], t2["entry_limit"] * t2["qty"]
+    assert 45000 <= v1 <= 50000 and 45000 <= v2 <= 50000 and v1 + v2 <= 100000
+    assert tm.account()["claude"] == {"capital": 100000.0, "mode": "paper"}
+    with pytest.raises(ValueError):
+        tm.set_switches({"claude": {"mode": "real"}})          # real switch is off
