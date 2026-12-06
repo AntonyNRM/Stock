@@ -11,6 +11,7 @@ POSITIVE = {
     "bags order": 1, "wins order": 1, "contract": 0.3, "expansion": 0.5, "approval": 0.6, "approves": 0.4,
     "dividend": 0.4, "buyback": 0.8, "bullish": 0.8, "positive": 0.4, "recovers": 0.5, "rebound": 0.6,
     "rate cut": 0.6, "inflows": 0.5, "stake buy": 0.6, "acquires": 0.4, "partnership": 0.4, "growth": 0.4,
+    "raises guidance": 1, "raises outlook": 1, "beats": 0.8, "order inflow": 0.6,
 }
 NEGATIVE = {
     "fall": 0.5, "falls": 0.5, "drop": 0.5, "drops": 0.5, "slump": 1, "slumps": 1, "plunge": 1, "plunges": 1,
@@ -21,6 +22,8 @@ NEGATIVE = {
     "weak": 0.5, "outflows": 0.5, "rate hike": 0.6, "war": 0.6, "tariff": 0.5, "sanctions": 0.6,
     "recession": 0.8, "selloff": 0.9, "sell-off": 0.9, "pledge": 0.5, "stake sale": 0.5, "block deal": 0.2,
     "sebi notice": 1, "show cause": 0.8, "insolvency": 1,
+    "cuts outlook": 1, "cuts guidance": 1, "lowers guidance": 1, "weak guidance": 0.8, "slash": 0.6,
+    "lawsuit": 0.7, "sued": 0.7, "court": 0.2, "warning letter": 1, "import alert": 1, "recall": 0.6,
 }
 
 

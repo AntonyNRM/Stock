@@ -13,6 +13,7 @@ import time
 from dotenv import load_dotenv
 
 from trader.config import ROOT
+from trader.graph.links import pack_for_claude
 
 SYSTEM = (
     "You are a careful Indian-markets trading analyst helping one retail trader. "
@@ -71,6 +72,34 @@ SECTOR_SCHEMA = {
         }},
     },
     "required": ["market_summary", "sectors"],
+    "additionalProperties": False,
+}
+
+RELATIONS_SCHEMA = {
+    "type": "object",
+    "properties": {"companies": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string"},
+            "links": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "other_name": {"type": "string"},
+                    "other_symbol": {"type": "string"},
+                    "is_global": {"type": "boolean"},
+                    "type": {"type": "string", "enum": ["customer", "supplier", "parent", "subsidiary", "peer",
+                                                         "partner", "input_cost", "regulator"]},
+                    "strength": {"type": "number"},
+                    "note": {"type": "string"},
+                },
+                "required": ["other_name", "other_symbol", "is_global", "type", "strength", "note"],
+                "additionalProperties": False,
+            }},
+        },
+        "required": ["symbol", "links"],
+        "additionalProperties": False,
+    }}},
+    "required": ["companies"],
     "additionalProperties": False,
 }
 
@@ -154,10 +183,15 @@ class Analyst:
                 "fake_or_flagged": [f"{n['title']} [{'; '.join(n.get('flags', []))}]" for n in w.get("fake", [])[:3]] + w.get("fake_summary", []),
                 "reddit": [f"{n['title']} ({n['engagement']} votes)" for n in w.get("social", [])[:3]],
                 "financials": w.get("fundamentals"), "position": w.get("position"),
+                "related_companies_and_legal": pack_for_claude(r),
             }
         prompt = (
             "Review these trade signals for an Indian intraday trader. For each item say whether you agree, "
-            "your own action, confidence 0-100, a one-to-two sentence summary in plain English, and the main risk.\n\n"
+            "your own action, confidence 0-100, a one-to-two sentence summary in plain English, and the main risk. "
+            "Each item has related_companies_and_legal: suppliers, customers, parent companies, peers and raw "
+            "materials with their latest news, plus court cases, regulator action, disputes and orders. Use these "
+            "links in your reasoning and name the company chain when it matters (e.g. 'Maruti's weak sales hurt "
+            "its wiring supplier').\n\n"
             f"Market: {json.dumps(market, default=str)}\n\nSignals:\n{json.dumps([brief(r) for r in rows], default=str)}"
         )
         out = self._ask(prompt, REVIEW_SCHEMA)
@@ -190,3 +224,17 @@ class Analyst:
             f"Sectors:\n{json.dumps(sectors, default=str)}"
         )
         return self._ask(prompt, SECTOR_SCHEMA, max_tokens=12000)
+
+    # ---- 4. supplier / customer / parent links for stocks with none on file -------
+    def relations(self, stocks: list[dict]) -> dict | None:
+        prompt = (
+            "For each Indian listed company below, list its most important business links (3 to 6): major "
+            "customers, key suppliers, parent or subsidiary companies, partners, close peers, the raw material "
+            "that drives its costs, and its main regulator if relevant. Use NSE symbols for Indian listed "
+            "companies (other_symbol, is_global false) and plain names for foreign or unlisted ones "
+            "(other_symbol empty, is_global true). strength 0.1-1 = how much the other side's news moves this "
+            "company. type is from this company's point of view (customer = the other buys from this company). "
+            "Only include links you are confident are real; note = one short reason.\n\n"
+            f"Companies: {json.dumps(stocks)}"
+        )
+        return self._ask(prompt, RELATIONS_SCHEMA, max_tokens=12000)

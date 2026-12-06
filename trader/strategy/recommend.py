@@ -38,11 +38,16 @@ class Scored:
     reasons: list | None = None
     world: list | None = None          # world / market headlines (dicts)
     fund: dict | None = None           # annual revenue / profit
+    links: dict | None = None          # related companies + court cases / events (trader/graph/links.py)
+    news_part: float = 0.0
+
+
+LINK_W, EVENT_W = 0.12, 0.10       # related-company news and own events adjust the score
 
 
 def score(u: Underlying, tech: TechSummary, news: SymbolNews, market_news: float, price: float,
-          world: list | None = None, fund: dict | None = None) -> Scored:
-    s = Scored(u, tech, news, market_news, price, world=world or [], fund=fund)
+          world: list | None = None, fund: dict | None = None, links: dict | None = None) -> Scored:
+    s = Scored(u, tech, news, market_news, price, world=world or [], fund=fund, links=links)
     reasons: list[str] = []
     news_part = news.news_score
     if u.category == "stock":
@@ -63,11 +68,18 @@ def score(u: Underlying, tech: TechSummary, news: SymbolNews, market_news: float
     if news_part >= NEWS_VETO and final < 0:
         final = max(final, -0.1); reasons.append("Positive news overrides the bearish chart")
 
+    if links:
+        adj = LINK_W * links.get("score", 0) + EVENT_W * links.get("events_score", 0)
+        if abs(adj) >= 0.01:
+            final = max(-1.0, min(1.0, final + adj))
+            reasons.append(f"Related companies / events {'add' if adj > 0 else 'subtract'} {abs(adj):.2f}")
+
     trend = "bullish" if tech.score > 0.1 else "bearish" if tech.score < -0.1 else "sideways"
     reasons.append(f"Chart {trend} on {round(tech.alignment * 100)}% of timeframes")
     reasons += tech.key_notes[:2]
     reasons += [f for f in news.flags if f.startswith("POSSIBLE")]
 
+    s.news_part = news_part
     s.final = round(final, 3)
     s.action = "BUY" if final >= BUY_T else "SELL" if final <= SELL_T else "WAIT"
     agree = news.trusted_count and (news_part * tech.score > 0)
@@ -166,7 +178,32 @@ def explain(s: Scored) -> dict:
         "world": (s.world or [])[:4],
         "fundamentals": fund_summary(s.fund) if s.u.category == "stock" else None,
         "verdict": verdict,
+        "links": s.links,
+        "flow": flow(s),
     }
+
+
+def flow(s: Scored) -> dict:
+    """Small diagram data: what pushes this signal up or down -> the instrument -> the action."""
+    n, l = s.news, s.links or {}
+    has_news = n.trusted_count > 0
+    w_chart = 0.40 if has_news else 0.85
+    ins = [{"label": "Chart (10 timeframes)", "sub": f"{_trend_word(s.tech.score)} on {round(s.tech.alignment * 100)}% of timeframes",
+            "effect": round(w_chart * s.tech.score, 3), "kind": "chart"}]
+    top = n.headlines[0]["title"] if n.headlines else "no trusted news"
+    ins.append({"label": f"Own news ({n.trusted_count})", "sub": top, "effect": round(0.45 * s.news_part if has_news else 0, 3),
+                "kind": "news"})
+    if n.social_count:
+        ins.append({"label": f"Reddit ({n.social_count})", "sub": "discussions", "effect": round(0.15 * n.social_score, 3), "kind": "social"})
+    for it in l.get("items", [])[:5]:
+        h = it.get("headline") or {}
+        ins.append({"label": f"{it['name']} · {it['relation']}", "sub": h.get("title") or it["note"],
+                    "effect": round(LINK_W * it["effect"], 3), "kind": "link", "url": h.get("url")})
+    for e in [e for e in l.get("events", []) if e.get("about")][:3]:
+        ins.append({"label": f"{e['label']} · {e['about']}", "sub": f"{e['date']}: {e['title']}",
+                    "effect": round(EVENT_W * e.get("effect", e["severity"]), 3), "kind": "event", "url": e.get("url")})
+    fixed, rest = ins[:2], sorted(ins[2:], key=lambda x: -abs(x["effect"]))
+    return {"inputs": fixed + rest[:6], "center": s.u.display, "score": s.final, "action": s.action}
 
 
 def _base_row(s: Scored) -> dict:

@@ -136,3 +136,20 @@ data/, logs/           created at runtime, git-ignored
 3. **History**
    - A daily snapshot is saved in `data/analysis/sector_history.jsonl`, so you can compare against 7 and 30 days ago.
    - Settings: `config/settings.yaml` → `analysis`.
+
+## Related companies, court cases and the database
+
+1. **Related companies**
+   - Each signal looks at the company's suppliers, customers, parent companies, partners, peers and raw materials, including global ones such as Microsoft, Suzuki, JLR, the US FDA and the China economy.
+   - Their news moves the score a little (up to ±0.12).
+   - Built-in links live in `trader/graph/relations.py`. With Claude on, links for other stocks are added automatically.
+2. **Events**
+   - Court cases, lawsuits, regulator action (SEBI, CCI, raids, tax), fraud, disputes, plant problems, management exits, order wins, deals, results and rating changes are picked out of trusted news.
+   - These events move the score by up to ±0.10.
+   - A daily search per stock covers the last 30 days.
+3. **Flow diagram**
+   - Every signal shows "How it connects": chart, own news, related companies and events → the stock → BUY / SELL / WAIT.
+4. **Database**
+   - Everything is saved in `data/market.db` (SQLite). Tables: companies, relations, news, news_links, events, signals.
+   - `MarketDB.export_json()` dumps all tables to JSON, for moving to another database later.
+   - Claude gets the same structured block for each signal.

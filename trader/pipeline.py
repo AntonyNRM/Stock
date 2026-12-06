@@ -17,7 +17,11 @@ from trader.data.fundamentals import get_fundamentals
 from trader.data.instruments import load_instruments
 from trader.news.aggregate import compile_matchers, fetch_all, item, score_symbols, tag_symbols
 from trader.news.base import Article
+from trader.graph.db import MarketDB
+from trader.graph.events import detect
+from trader.graph.links import LinkAnalyzer
 from trader.news.credibility import RuleBasedFilter
+from trader.news.sentiment import score_text
 from trader.news.rss import GoogleNewsSource, RssSource
 from trader.news.social import SUBREDDITS, RedditSource
 from trader.strategy.recommend import build, holding_advice, score
@@ -88,6 +92,10 @@ class Pipeline:
         self.need_login = True
         self.last_news_at = 0.0
         self.archive = None          # NewsArchive, set by serve.py: keeps every article read
+        db_path = (settings.get("database") or {}).get("path", "data/market.db")
+        self.db = MarketDB(db_path if str(db_path).startswith("/") else ROOT / db_path)
+        self.links = LinkAnalyzer(self.db, analyst, log)
+        self.last_legal_at = 0.0
 
     # ---- session ------------------------------------------------------------
     def ensure_login(self) -> None:
@@ -135,6 +143,11 @@ class Pipeline:
             g = GoogleNewsSource(q); g.tag = "WORLD"; srcs.append(g)
         if ns.get("reddit", True):
             srcs += [RedditSource(s) for s in SUBREDDITS]
+        srcs += self.links.entity_sources()          # suppliers, customers, parents abroad, drivers
+        # court cases, regulator action, disputes and orders for each stock: once a day, last 30 days
+        if time.time() - self.last_legal_at > 20 * 3600:
+            srcs += self.links.legal_sources(universe)
+            self.last_legal_at = time.time()
         return srcs
 
     def get_news(self, universe) -> tuple[list[Article], list[str]]:
@@ -232,9 +245,21 @@ class Pipeline:
                 warnings.append(f"No price data for: {', '.join(missing)}")
 
             articles, errors = self.get_news(universe)
-            keys = [u.key for u in universe] + ["WORLD"]
-            tag_symbols(articles, compile_matchers({u.key: u.aliases for u in universe}))
-            sym_news, trusted, flagged = score_symbols(articles, RuleBasedFilter(), keys)
+            ent_alias = self.links.aliases()
+            keys = [u.key for u in universe] + ["WORLD"] + list(ent_alias)
+            tag_symbols(articles, compile_matchers({u.key: u.aliases for u in universe} | ent_alias))
+            flt = RuleBasedFilter()
+            sym_news, trusted, flagged = score_symbols(articles, flt, keys)
+            for a in articles:                        # older items skipped by scoring still go to the DB
+                if a.trust_score is None:
+                    a.trust_score = flt.score(a)
+                    a.sentiment = score_text(f"{a.title} {a.summary[:300]}")
+            try:
+                self.db.upsert_companies([(u.key, u.display, u.category, None) for u in universe])
+                self.db.add_news(articles, detect)
+            except Exception as e:
+                warnings.append(f"Database: {e}")
+            links = self.links.analyse([u.key for u in universe], sym_news, {u.key: u.display for u in universe})
             if self.archive is not None:
                 try:
                     self.archive.add(articles)
@@ -254,7 +279,7 @@ class Pipeline:
                 get_fundamentals(stock_keys, self.cache)
 
             scored = [score(u, techs[u.key], sym_news[u.key], market_news, prices[u.token],
-                            world=world, fund=funds.get(u.key))
+                            world=world, fund=funds.get(u.key), links=links.get(u.key))
                       for u in universe if prices.get(u.token)]
             recs = build(scored, instruments, today, self.quote_fn if self.client else None,
                          self.settings["risk"]["max_capital_per_trade_inr"])
@@ -267,6 +292,17 @@ class Pipeline:
                     hold_rows.append(holding_advice(by_key[sym], h))
             recs["holdings"] = hold_rows
 
+            try:
+                self.db.add_signals(recs["all"] + recs["holdings"])
+            except Exception as e:
+                warnings.append(f"Database: {e}")
+            if self.analyst and self.analyst.enabled:
+                try:
+                    picks = recs["stocks"][:6] + recs["holdings"]
+                    self.links.fill_missing([{"symbol": r["key"], "name": r.get("name"), "sector": None}
+                                             for r in picks], self.cache)
+                except Exception as e:
+                    warnings.append(f"Claude links: {e}")
             ai_info = self.ai_review(recs, status, market_news, world)
 
             def art(a):
@@ -288,6 +324,7 @@ class Pipeline:
                 "news": {"trusted": [art(a) for a in trusted], "flagged": [art(a) for a in flagged],
                          "errors": errors},
                 "cycle_seconds": round(time.time() - t0),
+                "database": self.db.stats(),
                 "ai": ai_info,
             }
             counts = {k: len(v) for k, v in recs.items() if k != "all"}
