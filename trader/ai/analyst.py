@@ -10,6 +10,8 @@ import os
 import threading
 import time
 
+from pathlib import Path
+
 from dotenv import load_dotenv
 
 from trader.config import ROOT
@@ -104,8 +106,25 @@ RELATIONS_SCHEMA = {
 }
 
 
+TOPUP_URL = "https://console.anthropic.com/settings/billing"
+# USD per million tokens (input, output). Check the pricing page; override in settings ai.price_in / ai.price_out.
+PRICES = {"claude-opus-5-5": (4.0, 20.0)}
+
+
+def _today() -> str:
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+
+
 class Analyst:
-    def __init__(self, settings: dict, log=print):
+    """Budget rules (settings ai.daily_budget_usd, and the balance you enter on the dashboard):
+      normal  - everything runs (signal reviews, sector outlook, company links, trade watching)
+      saver   - today's budget used up OR estimated balance under $1: only Claude SL / Claude exit on open trades
+      stopped - estimated balance under $0.20 or Anthropic says the credit is too low: no calls
+    The API can't report the credit balance with a normal key, so the app counts what it spends
+    since you last typed in your balance (Anthropic console -> Plans & Billing)."""
+
+    def __init__(self, settings: dict, log=print, usage_file=None):
         load_dotenv(ROOT / ".env")
         cfg = settings.get("ai", {}) or {}
         self.model = cfg.get("model", "claude-opus-5-5")
@@ -121,18 +140,82 @@ class Analyst:
         self._client = None
         self.has_key = self.enabled
         self.paused = False          # switched from the dashboard's top bar
+        pin, pout = PRICES.get(self.model, (4.0, 20.0))
+        self.price_in = float(cfg.get("price_in", pin))
+        self.price_out = float(cfg.get("price_out", pout))
+        self.daily_budget = float(cfg.get("daily_budget_usd", 2.0))
+        self.usage_file = Path(usage_file) if usage_file else ROOT / "data" / "ai_usage.json"
+        self.usage = self._load_usage()
+        if self.usage.get("daily_budget_usd") is not None:
+            self.daily_budget = float(self.usage["daily_budget_usd"])
+
+    # ---- spend tracking ------------------------------------------------------
+    def _load_usage(self) -> dict:
+        try:
+            return json.loads(self.usage_file.read_text())
+        except Exception:
+            return {"days": {}, "balance_usd": None, "spent_since_balance": 0.0, "credit_error_at": 0}
+
+    def _save_usage(self) -> None:
+        self.usage_file.parent.mkdir(parents=True, exist_ok=True)
+        self.usage_file.write_text(json.dumps(self.usage, indent=1))
+
+    def set_balance(self, usd: float | None = None, daily_budget: float | None = None) -> dict:
+        with self.lock:
+            if usd is not None:
+                self.usage["balance_usd"] = float(usd)
+                self.usage["spent_since_balance"] = 0.0
+                self.usage["credit_error_at"] = 0
+            if daily_budget is not None:
+                self.daily_budget = float(daily_budget)
+                self.usage["daily_budget_usd"] = self.daily_budget
+            self._save_usage()
+        return self.status()
+
+    def today_usage(self) -> dict:
+        return self.usage["days"].get(_today(), {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0})
+
+    def balance_left(self) -> float | None:
+        b = self.usage.get("balance_usd")
+        return None if b is None else round(b - self.usage.get("spent_since_balance", 0.0), 3)
+
+    def budget_mode(self) -> str:
+        if time.time() - self.usage.get("credit_error_at", 0) < 3600:
+            return "stopped"
+        left = self.balance_left()
+        if left is not None and left < 0.2:
+            return "stopped"
+        if (left is not None and left < 1.0) or self.today_usage()["cost_usd"] >= self.daily_budget:
+            return "saver"
+        return "normal"
+
+    def _record(self, tin: int, tout: int) -> None:
+        cost = tin / 1e6 * self.price_in + tout / 1e6 * self.price_out
+        d = self.usage["days"].setdefault(_today(), {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0})
+        d["calls"] += 1; d["tokens_in"] += tin; d["tokens_out"] += tout; d["cost_usd"] = round(d["cost_usd"] + cost, 4)
+        self.usage["spent_since_balance"] = round(self.usage.get("spent_since_balance", 0.0) + cost, 4)
+        self._save_usage()
 
     @property
     def active(self) -> bool:
         return self.enabled and not self.paused
 
     def status(self) -> dict:
-        cost = self.tokens_in / 1e6 * 4 + self.tokens_out / 1e6 * 20   # Opus 5.5 list price, USD
-        return {"enabled": self.active, "has_key": self.has_key, "paused": self.paused, "model": self.model, "calls": self.calls,
-                "approx_cost_usd": round(cost, 3), "last_error": self.last_error}
+        t = self.today_usage()
+        return {"enabled": self.active, "has_key": self.has_key, "paused": self.paused, "model": self.model,
+                "calls": self.calls, "approx_cost_usd": round(t["cost_usd"], 3),
+                "today": t, "balance_usd": self.usage.get("balance_usd"), "balance_left_usd": self.balance_left(),
+                "daily_budget_usd": self.daily_budget, "mode": self.budget_mode(), "topup_url": TOPUP_URL,
+                "last_error": self.last_error}
 
-    def _ask(self, prompt: str, schema: dict, max_tokens: int = 8000) -> dict | None:
+    def _ask(self, prompt: str, schema: dict, max_tokens: int = 8000, priority: str = "normal") -> dict | None:
+        """priority 'trade' = protecting an open trade (still allowed in saver mode)."""
         if not self.active:
+            return None
+        mode = self.budget_mode()
+        if mode == "stopped" or (mode == "saver" and priority != "trade"):
+            self.last_error = ("Claude paused: credit too low. Top up, then enter the new balance." if mode == "stopped"
+                               else "Saver mode: daily budget or balance low, Claude only watches open trades.")
             return None
         import anthropic
 
@@ -157,14 +240,23 @@ class Analyst:
             return None
         except anthropic.APIStatusError as e:
             self.last_error = f"Claude API error {e.status_code}: {e.message}"
+            if "credit balance" in str(e.message).lower():
+                self.usage["credit_error_at"] = time.time()
+                self.usage["balance_usd"] = None        # unknown until you enter it; retried every hour
+                self.usage["spent_since_balance"] = 0.0
+                self._save_usage()
+                self.last_error = "Anthropic credit balance is too low. Top up, then enter the new balance."
             return None
         except anthropic.APIConnectionError:
             self.last_error = "Cannot reach Claude API (network)"
             return None
         with self.lock:
+            tin = getattr(resp.usage, "input_tokens", 0) or 0
+            tout = getattr(resp.usage, "output_tokens", 0) or 0
             self.calls += 1
-            self.tokens_in += getattr(resp.usage, "input_tokens", 0) or 0
-            self.tokens_out += getattr(resp.usage, "output_tokens", 0) or 0
+            self.tokens_in += tin
+            self.tokens_out += tout
+            self._record(tin, tout)
         if resp.stop_reason in ("refusal", "max_tokens"):
             self.last_error = f"Claude stopped: {resp.stop_reason}"
             return None
@@ -211,7 +303,7 @@ class Analyst:
     def watch(self, trade: dict, context: dict) -> dict | None:
         prompt = (
             "Decide HOLD or EXIT for this open trade right now. why_asking says what triggered the check: "
-            "the price hit the stop-loss, a 15-minute review, or breaking news. Weigh, in this order: real trusted "
+            "the price hit the stop-loss, the price reached the trader's target (take profit or hold for more), a 15-minute review, or breaking news. Weigh, in this order: real trusted "
             "news about the company and its related companies (suppliers, customers, parents, court cases), what is "
             "happening in the world and the overall market trend, the chart across timeframes, and the crowd "
             "(Reddit chatter; posts flagged as pump or fear campaigns are attempts to push people and are not real "
@@ -221,7 +313,7 @@ class Analyst:
             f"Trade: {json.dumps({k: trade.get(k) for k in ('symbol', 'side', 'entry_price', 'ltp', 'pnl_pct', 'max_loss_pct', 'soft_stop', 'target', 'kind', 'product')}, default=str)}\n"
             f"Context: {json.dumps(context, default=str)}"
         )
-        out = self._ask(prompt, WATCH_SCHEMA, max_tokens=4000)
+        out = self._ask(prompt, WATCH_SCHEMA, max_tokens=4000, priority="trade")
         return out | {"at": time.time()} if out else None
 
     # ---- 3. long-term sector outlook (Analysis tab) ---------------------------

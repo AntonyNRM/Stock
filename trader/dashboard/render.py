@@ -229,12 +229,12 @@ const RC={};const rkey=r=>r.order.symbol;
 function rowCtl(r){const k=rkey(r),c=RC[k]||{};const ai=TR&&TR.account.ai&&TR.account.ai.enabled;
  return `<div class="rc" data-rk="${esc(k)}"><label title="When the price reaches your SL, Claude decides: hold (shakeout) or exit. Max loss % still exits for sure."><input type="checkbox" data-f="csl" ${c.csl?'checked':''}> Claude SL</label><label title="Claude reviews the open trade every 15 min and can exit any time (lock profit or cut loss) when 70%+ sure."><input type="checkbox" data-f="cex" ${c.cex?'checked':''}> Claude exit</label>
  <div class="pair"><span>SL</span><input type="text" inputmode="decimal" data-f="slp" placeholder="% loss" value="${esc(c.slp||'')}" ${c.slr?'disabled':''} title="Stop-loss as % from entry, e.g. 2"><input type="text" inputmode="decimal" data-f="slr" placeholder="price Rs" value="${esc(c.slr||'')}" ${c.slp?'disabled':''} title="Stop-loss as a price in rupees, e.g. 1450"></div>
- <div class="pair"><span>Exit</span><input type="text" inputmode="decimal" data-f="exp" placeholder="% profit" value="${esc(c.exp||'')}" ${c.exr?'disabled':''} title="Exit / target as % profit from entry, e.g. 5"><input type="text" inputmode="decimal" data-f="exr" placeholder="price Rs" value="${esc(c.exr||'')}" ${c.exp?'disabled':''} title="Exit / target as a price in rupees, e.g. 2000"></div></div>${ai?'':(c.csl||c.cex?'<div class="sub flag" style="font-size:10px">Claude is off (top bar)</div>':'')}`}
+ <div class="pair"><span>Exit</span><input type="text" inputmode="decimal" data-f="exp" placeholder="% profit" value="${esc(c.exp||'')}" ${c.exr?'disabled':''} title="Exit / target as % profit from entry, e.g. 5"><input type="text" inputmode="decimal" data-f="exr" placeholder="price Rs" value="${esc(c.exr||'')}" ${c.exp?'disabled':''} title="Exit / target as a price in rupees, e.g. 2000"></div></div>${c.csl||c.cex?`<div class="sub" style="font-size:10px;margin-top:2px">${c.csl&&c.cex?'Claude decides SL and exit':c.csl?'Claude decides at the SL':'Claude decides the exit'}; your values are check points. Max loss % always exits.${ai?'':' <span class="flag">Claude off: your values apply.</span>'}</div>`:''}`}
 const PAIR={slp:'slr',slr:'slp',exp:'exr',exr:'exp'};
 document.addEventListener('input',e=>{const el=e.target.closest('.rc [data-f]');if(!el)return;const k=el.closest('.rc').dataset.rk,f=el.dataset.f;RC[k]=RC[k]||{};
  if(el.type!=='checkbox')el.value=el.value.replace(/[^0-9.]/g,'');RC[k][f]=el.type==='checkbox'?el.checked:el.value;
  document.querySelectorAll(`.rc[data-rk="${CSS.escape(k)}"]`).forEach(box=>{const x=box.querySelector(`[data-f="${f}"]`);if(x&&x!==el){if(x.type==='checkbox')x.checked=el.checked;else x.value=el.value}
-  if(PAIR[f]){const o=box.querySelector(`[data-f="${PAIR[f]}"]`);if(o)o.disabled=!!el.value}})});
+  if(PAIR[f]){const o=box.querySelector(`[data-f="${PAIR[f]}"]`);if(o)o.disabled=!!el.value}});if(el.type==='checkbox')draw()});
 function lvl(pctV,rsV,entry,side,what){const r=parseFloat(rsV);if(!isNaN(r)&&r>0)return r;const n=parseFloat(pctV);if(isNaN(n)||n<=0||!entry)return null;
  const p=n/100,up=(what==='ex')===(side==='BUY');return entry*(up?1+p:1-p)}
 function estCap(o,qty,price,product){const v=qty*price;if(o.kind==='option_buy'||product==='DELIVERY')return v;if(o.kind==='stock'||o.kind==='holding')return v/5;return v*(/NIFTY/.test(o.symbol)?0.12:0.2)}
@@ -252,8 +252,8 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
  <div class="full sub">${esc(r.what||'')} ${r.action?'· dashboard signal: <b>'+esc(r.verdict||r.action)+'</b>':''}</div>
  <div><label>${fno?'Lots (1 lot = '+o.lot+')':'Quantity'}</label><input type="number" id="t_q" min="1" value="${qty0}"></div>
  <div><label>Limit price (live ± 0.3% if blank)</label><input type="number" id="t_p" step="${o.tick}" value="${entry?Number(entry).toFixed(2):''}"></div>
- <div><label>Target (sell point)</label><input type="number" id="t_t" step="${o.tick}" value="${target?Number(target).toFixed(2):''}"></div>
- <div><label>Stop-loss price</label><input type="number" id="t_s" step="${o.tick}" value="${stop?Number(stop).toFixed(2):''}"></div>
+ <div><label id="t_tl">Target (sell point)</label><input type="number" id="t_t" step="${o.tick}" value="${target?Number(target).toFixed(2):''}"></div>
+ <div><label id="t_sl">Stop-loss price</label><input type="number" id="t_s" step="${o.tick}" value="${stop?Number(stop).toFixed(2):''}"></div>
  <div><label>Max loss % (exit for sure here)</label><input type="number" id="t_m" step="0.5" value="${ml}"></div>
  <div><label>Product</label><select id="t_pr">${(fno?['INTRADAY','CARRYFORWARD']:['INTRADAY','DELIVERY']).map(x=>`<option ${x===prod?'selected':''}>${x}</option>`).join('')}</select></div>
  <label class="chk full"><input type="checkbox" id="t_at" checked> Place the target order right after the entry fills</label>
@@ -262,7 +262,8 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
   <option value="claude" ${smode==='claude'?'selected':''}>Claude SL: Claude decides hold or exit (max loss % still exits)</option>
   <option value="hard" ${smode==='hard'?'selected':''}>Hard SL: exit as soon as the stop-loss price is hit</option></select></div>
  <label class="chk full"><input type="checkbox" id="t_cx" ${rc.cex?'checked':''}> Claude exit: Claude reviews this trade every 15 min and can close it any time (profit or loss) when 70%+ sure</label>
- ${ai?'':'<div class="full sub flag">Claude is switched off or has no credit. Claude SL / Claude exit will start working when you switch Claude on at the top.</div>'}
+ <div class="full sub">When Claude SL / Claude exit is ticked, <b>Claude's decision comes first</b>: your stop-loss and target become check points where Claude is asked. If Claude is off or out of credit, your values are used instead. <b>Max loss % always exits</b>, whatever Claude says.</div>
+ ${ai?'':'<div class="full sub flag">Claude is switched off or has no credit right now, so your stop-loss and target values will be used.</div>'}
  <label class="chk full"><input type="checkbox" id="t_ss" checked> Watch the trade and exit for sure at max loss %</label>
  <label class="chk full"><input type="checkbox" id="t_bn" checked> Exit early if real (trusted) negative news appears</label>
  <div class="full sum" id="t_sum"></div>
@@ -272,13 +273,17 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
   const cap=estCap(o,qty,p,pr),avail=mode==='real'?(A.funds&&A.funds.available):A.paper_balance;const sg=side==='BUY'?1:-1;
   document.getElementById('t_sum').innerHTML=`Order value ${inr(qty*p)} · capital needed ≈ <b>${inr(cap)}</b> · available ${avail!=null?inr(avail):'–'} ${avail!=null&&cap>avail?'<span class="flag">(not enough)</span>':''}<br>
   At target: <span class="up">${tg?inr((tg-p)*qty*sg):'–'}</span> · At max loss ${m}%: <span class="down">${inr(-p*qty*m/100)}</span>`};
- t.querySelectorAll('input,select').forEach(x=>x.addEventListener('input',upd));upd();
+ const lab=()=>{const cx=document.getElementById('t_cx').checked,cs=document.getElementById('t_sm').value==='claude';
+  document.getElementById('t_tl').innerHTML=cx?'Target <b style="color:var(--accent)">(check point: Claude decides)</b>':'Target (sell point)';
+  document.getElementById('t_sl').innerHTML=cs?'Stop-loss <b style="color:var(--accent)">(check point: Claude decides)</b>':'Stop-loss price';
+  document.getElementById('t_at').disabled=cx;if(cx)document.getElementById('t_at').checked=false};
+ t.querySelectorAll('input,select').forEach(x=>x.addEventListener('input',()=>{upd();lab()}));upd();lab();
  document.getElementById('t_go').onclick=async()=>{const err=document.getElementById('t_err');err.textContent='';
   if(mode==='real'&&!document.getElementById('t_ok').checked){err.textContent='Tick the confirmation box first.';return}
   const q=+document.getElementById('t_q').value||1;
   const body={mode,side,key:r.key,order:o,lots:q,qty:q,price:+document.getElementById('t_p').value||null,target:+document.getElementById('t_t').value||null,stop:+document.getElementById('t_s').value||null,
    max_loss_pct:+document.getElementById('t_m').value||null,product:document.getElementById('t_pr').value,auto_target:document.getElementById('t_at').checked,smart_stop:document.getElementById('t_ss').checked,
-   exit_on_bad_news:document.getElementById('t_bn').checked,stop_mode:document.getElementById('t_sm').value,ai_manage:document.getElementById('t_cx').checked,confirm:mode==='real',signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence}};
+   exit_on_bad_news:document.getElementById('t_bn').checked,typed_stop:!!sl2||document.getElementById('t_sm').value!=='smart',stop_mode:document.getElementById('t_sm').value,ai_manage:document.getElementById('t_cx').checked,confirm:mode==='real',signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence}};
   document.getElementById('t_go').disabled=true;
   try{await api('/api/order',body);closeT();await pollTrades();showTab('positions')}catch(e){err.textContent=e.message;document.getElementById('t_go').disabled=false}};
  document.getElementById('modal').classList.add('on')}
@@ -288,6 +293,20 @@ async function editTrade(id){const t=TR.open.find(x=>x.id===id);const tg=prompt(
  try{await api('/api/trade/update',{id,fields:{target:tg,max_loss_pct:ml}});pollTrades()}catch(e){alert(e.message)}}
 async function kill(on){if(on&&!confirm('KILL SWITCH: exit EVERY open trade (paper and real), square off every open position in your Angel account (intraday, F&O, MCX, today\'s buys) and block new real orders.\n\nLong-term holdings from earlier days are NOT sold.\n\nContinue?'))return;
  try{const r=await api('/api/kill',{on});pollTrades();if(on&&r.report){const x=r.report;alert(`Kill switch ON.\nApp trades exiting: ${x.trades}\nAngel positions squared off: ${x.broker_positions}${x.errors.length?'\nProblems: '+x.errors.join('; '):''}`)}}catch(e){alert(e.message)}}
+function claudeBar(a){if(!a||!a.has_key)return '';const t=a.today||{};const tok=(t.tokens_in||0)+(t.tokens_out||0);
+ const mode={normal:'',saver:' <b class="flag">SAVER</b>',stopped:' <b class="down">PAUSED</b>'}[a.mode]||'';
+ return `<span title="Today: ${t.calls||0} Claude calls, ${num(t.tokens_in,0)} tokens in, ${num(t.tokens_out,0)} out. Daily budget $${a.daily_budget_usd}. Saver mode above the budget: Claude only watches open trades.">Today <b>$${Number(t.cost_usd||0).toFixed(2)}</b> · ${tok>=1000?num(tok/1000,1)+'k':tok} tokens · ${t.calls||0} calls${mode}</span>
+ <span title="Anthropic does not share the balance through the API, so the app counts what it spends since you last entered your balance.">Balance ≈ <b>${a.balance_left_usd==null?'not set':'$'+Number(a.balance_left_usd).toFixed(2)}</b></span>
+ <button class="btn" onclick="setBal()">Set balance / budget</button><a class="btn" style="text-decoration:none;color:inherit" href="${esc(a.topup_url)}" target="_blank" rel="noopener">Top up ↗</a>`}
+function rulesBar(A){const r=A.rules||{},n=A.trades_today||{},h=A.target_hit||{};
+ return `<span class="rules" title="Your day rules. Paper and real are counted separately.">Trades today: paper <b>${n.paper||0}/${r.max_trades_per_day}</b> · real <b>${n.real||0}/${r.max_trades_per_day}</b> · stop at profit <b>${inr(r.daily_profit_target_inr)}</b>${r.exit_on_target?' (and exit all)':''}${h.paper||h.real?' <b class="up">TARGET HIT: done for today</b>':''}</span><button class="btn" onclick="editRules()">Day rules</button>`}
+async function setBal(){const a=TR.account.ai;const b=prompt('Your Anthropic credit balance in USD (see console.anthropic.com → Plans & Billing). Leave blank to keep.',a.balance_left_usd??'');if(b===null)return;
+ const d=prompt('Daily Claude budget in USD (above this, Claude only watches open trades):',a.daily_budget_usd);if(d===null)return;
+ try{await api('/api/ai/balance',{balance_usd:b===''?null:+b,daily_budget_usd:d===''?null:+d});pollTrades()}catch(e){alert(e.message)}}
+async function editRules(){const r=TR.account.rules;const m=prompt('Max trades per day (paper and real counted separately):',r.max_trades_per_day);if(m===null)return;
+ const t=prompt('Stop for the day when today\'s profit reaches (₹):',r.daily_profit_target_inr);if(t===null)return;
+ const x=confirm('When the profit target is reached, also EXIT all open trades?\nOK = exit them, Cancel = just stop new trades.');
+ try{await api('/api/switches',{rules:{max_trades_per_day:+m,daily_profit_target_inr:+t,exit_on_target:x}});pollTrades()}catch(e){alert(e.message)}}
 async function sw(field,on,el){if(field==='allow_live'&&on&&!confirm('Turn ON real trading?\n\nBuy / Sell buttons will send REAL orders with real money (each one still asks you to confirm). Limits stay on: daily loss cap, max open trades, max order value.'))return el.checked=false;
  try{await api('/api/switches',{[field]:on});await pollTrades();draw()}catch(e){alert(e.message);el.checked=!on}}
 async function pollTrades(){if(!LIVE)return;try{const prev=TR&&TR.account.allow_live;TR=await (await fetch('/api/trades',{cache:'no-store'})).json();if(D&&prev!==TR.account.allow_live)draw();else drawTrades()}catch(e){}}
@@ -295,7 +314,7 @@ function drawTrades(){if(!TR)return;const A=TR.account,S=TR.stats;const el=docum
  el.innerHTML=`<span>Paper balance <b>${inr(A.paper_balance)}</b></span><span>Real funds <b>${A.funds&&A.funds.available!=null?inr(A.funds.available):'–'}</b></span>
  <span>Today: paper <b class="${A.today_paper>=0?'up':'down'}">${inr(A.today_paper)}</b> · real <b class="${A.today_real>=0?'up':'down'}">${inr(A.today_real)}</b> (stop at -${inr(A.daily_max_loss)})</span>
  <label class="sw red" title="Real orders with real money"><input type="checkbox" ${A.allow_live?'checked':''} onchange="sw('allow_live',this.checked,this)"><i></i>Real trading <b>${A.allow_live?'ON':'off'}</b></label>
- <label class="sw" title="${A.ai&&A.ai.has_key?'Claude analysis, Claude SL and Claude exit':'Add ANTHROPIC_API_KEY to .env first'}"><input type="checkbox" ${A.ai&&A.ai.has_key&&!A.ai.paused?'checked':''} ${A.ai&&A.ai.has_key?'':'disabled'} onchange="sw('ai_on',this.checked,this)"><i></i>Claude <b>${A.ai&&A.ai.enabled?'ON':'off'}</b></label>${A.ai&&A.ai.enabled?' <span>~$'+A.ai.approx_cost_usd+' used</span>':''}${A.ai&&A.ai.last_error?` <span class="flag" title="${esc(A.ai.last_error)}">Claude error: ${esc(cut(A.ai.last_error,60))}</span>`:''}
+ <label class="sw" title="${A.ai&&A.ai.has_key?'Claude analysis, Claude SL and Claude exit':'Add ANTHROPIC_API_KEY to .env first'}"><input type="checkbox" ${A.ai&&A.ai.has_key&&!A.ai.paused?'checked':''} ${A.ai&&A.ai.has_key?'':'disabled'} onchange="sw('ai_on',this.checked,this)"><i></i>Claude <b>${A.ai&&A.ai.enabled?'ON':'off'}</b></label>${claudeBar(A.ai)}${rulesBar(A)}${A.ai&&A.ai.last_error?` <span class="flag" title="${esc(A.ai.last_error)}">Claude error: ${esc(cut(A.ai.last_error,60))}</span>`:''}
  ${A.market_change!=null?`<span>Nifty ${pct(A.market_change)}</span>`:''}${A.live_news&&A.live_news.last_run?`<span title="World news and news for your open trades are pulled every ${A.live_news.every_seconds}s">Live news: ${Math.round(Date.now()/1000-A.live_news.last_run)}s ago</span>`:''}
  <button class="btn kill ${A.kill_switch?'on':''}" onclick="kill(${!A.kill_switch})">${A.kill_switch?'KILL SWITCH ON (click to turn off)':'Kill switch'}</button>`;
  const pos=document.getElementById('pos');if(pos){const rows=TR.open;

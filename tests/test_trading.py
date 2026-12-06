@@ -232,3 +232,76 @@ def test_live_news_breaking_triggers_claude_and_context(tmp_path, monkeypatch):
     assert set(ctx) >= {"market_trend", "chart", "crowd_pattern", "news", "world_now", "related_companies_and_legal"}
     assert ctx["news"]["latest_live"] and ctx["world_now"]
     assert tm._diagnose(t)[0] == "REAL BAD NEWS"
+
+
+def test_day_rules_max_trades_and_profit_target(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    tm.set_switches({"rules": {"max_trades_per_day": 2, "daily_profit_target_inr": 50, "exit_on_target": True}})
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100})
+    c = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100})
+    with pytest.raises(ValueError, match="Daily limit"):
+        tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1, "price": 100})
+    tm.set_switches({"rules": {"max_trades_per_day": 5}})
+    b.price = 103                                   # +30 each = +60 >= 50 target
+    tm.tick()
+    assert a["state"] == "CLOSED" and c["state"] == "CLOSED" and "target" in a["exit_reason"]
+    with pytest.raises(ValueError, match="profit target"):
+        tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1, "price": 103})
+    assert tm.account()["target_hit"]["paper"] and not tm.account()["target_hit"]["real"]
+
+
+def test_claude_budget_modes(tmp_path):
+    from trader.ai.analyst import Analyst
+    an = Analyst({"ai": {"daily_budget_usd": 0.05}}, log=lambda m: None, usage_file=tmp_path / "u.json")
+    an.enabled = an.has_key = True
+    assert an.budget_mode() == "normal"
+    an._record(10000, 1000)                         # 0.04 + 0.02 = $0.06 > budget
+    assert round(an.today_usage()["cost_usd"], 2) == 0.06 and an.budget_mode() == "saver"
+    an.set_balance(10.0, daily_budget=5)
+    assert an.balance_left() == 10.0 and an.budget_mode() == "normal"
+    an._record(2_000_000, 0)                         # $8 spent
+    assert an.balance_left() == 2.0
+    an._record(0, 95_000)                            # $1.9 -> $0.10 left
+    assert an.budget_mode() == "stopped"
+    assert an._ask("x", {}) is None and "credit" in an.last_error
+    st = Analyst({"ai": {}}, log=lambda m: None, usage_file=tmp_path / "u.json").status()
+    assert st["daily_budget_usd"] == 5 and st["today"]["calls"] == 3      # saved to disk
+
+
+def test_claude_exit_beats_typed_target_and_falls_back(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch)
+    ai = FakeAI("HOLD")
+    tm.analyst = ai
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100, "target": 103,
+                  "ai_manage": True, "stop": 98, "stop_mode": "claude", "typed_stop": True, "max_loss_pct": 10})
+    t["ai_review_at"] = _t.time()                    # skip the 15-min review for this test
+    b.price = 104                                    # past the typed target
+    tm.tick()
+    for _ in range(50):
+        if ai.calls:
+            break
+        _t.sleep(0.02)
+    tm.tick()
+    assert ai.calls == 1 and t["state"] == "OPEN"    # Claude said HOLD, typed target ignored
+    b.price = 97.5                                   # below typed SL, Claude SL decides (HOLD)
+    t["ai"]["at"] = _t.time()
+    tm.tick()
+    assert t["state"] == "OPEN"
+    tm.set_switches({"ai_on": False})                # Claude off -> your values apply
+    tm.analyst.paused = True
+    tm.tick()
+    assert t["state"] == "CLOSED" and "Claude unavailable" in t["exit_reason"]
+
+
+def test_max_loss_always_exits_even_with_claude(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch)
+    tm.analyst = FakeAI("HOLD")
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 100, "stop": 98,
+                  "stop_mode": "claude", "ai_manage": True, "max_loss_pct": 5})
+    t["ai"] = {"decision": "HOLD", "confidence": 90, "at": _t.time()}
+    t["ai_review_at"] = _t.time()
+    b.price = 94.5
+    tm.tick()
+    assert t["state"] == "CLOSED" and "max loss" in t["exit_reason"]

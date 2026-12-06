@@ -197,7 +197,11 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 elif self.path.startswith("/api/kill"):
                     res = {"ok": True, "report": tm.set_kill(bool(body.get("on")))}
                 elif self.path.startswith("/api/switches"):
-                    res = tm.set_switches({k: body[k] for k in ("allow_live", "ai_on") if k in body})
+                    res = tm.set_switches({k: body[k] for k in ("allow_live", "ai_on", "rules") if k in body})
+                elif self.path.startswith("/api/ai/balance"):
+                    if not tm.analyst:
+                        raise ValueError("Claude analyst not available")
+                    res = tm.analyst.set_balance(body.get("balance_usd"), body.get("daily_budget_usd"))
                 else:
                     return self._send(404, b"not found", "text/plain")
                 self._send(200, json.dumps(res, default=str).encode(), "application/json")

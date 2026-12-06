@@ -80,6 +80,38 @@ class TradeManager:
         v = self.state.get("allow_live")
         return bool(self.cfg.get("allow_live", False)) if v is None else bool(v)
 
+    # ---- your daily rules: max trades a day, stop for the day at a profit target -----------
+    def rules(self) -> dict:
+        r = {"max_trades_per_day": int(self.cfg.get("max_trades_per_day", 3)),
+             "daily_profit_target_inr": float(self.cfg.get("daily_profit_target_inr", 10000)),
+             "exit_on_target": bool(self.cfg.get("exit_on_target", False))}
+        r.update(self.state.get("rules") or {})
+        return r
+
+    def trades_today(self, mode: str) -> int:
+        today = now_ist().strftime("%Y-%m-%d")
+        return sum(1 for t in self.state["trades"] if t["mode"] == mode and str(t.get("created", "")).startswith(today)
+                   and t["state"] not in ("REJECTED", "CANCELLED"))
+
+    def target_hit(self, mode: str) -> bool:
+        tgt = self.rules()["daily_profit_target_inr"]
+        return bool(tgt) and self.today_pnl(mode) >= tgt
+
+    def _check_target(self) -> None:
+        today = now_ist().strftime("%Y-%m-%d")
+        done = self.state.setdefault("target_done", {})
+        for mode in ("paper", "real"):
+            if self.target_hit(mode) and done.get(mode) != today:
+                done[mode] = today
+                self.log(f"Daily profit target reached in {mode}: ₹{self.today_pnl(mode):,.0f}. No new {mode} trades today.")
+                if self.rules()["exit_on_target"]:
+                    for t in self.state["trades"]:
+                        if t["mode"] == mode and t["state"] in ("OPEN", "PENDING"):
+                            if t["state"] == "PENDING":
+                                self._cancel_entry(t, "daily profit target reached")
+                            else:
+                                self._exit(t, "daily profit target reached", t.get("ltp"))
+
     def _ai_on(self) -> bool:
         a = self.analyst
         return bool(a and getattr(a, "active", a.enabled))
@@ -89,6 +121,12 @@ class TradeManager:
             if "allow_live" in fields:
                 self.state["allow_live"] = bool(fields["allow_live"])
                 self.log(f"Real trading switched {'ON' if self.state['allow_live'] else 'OFF'} from the dashboard")
+            if "rules" in fields:
+                cur = self.state.setdefault("rules", {})
+                for k, cast in (("max_trades_per_day", int), ("daily_profit_target_inr", float), ("exit_on_target", bool)):
+                    if k in fields["rules"] and fields["rules"][k] not in (None, ""):
+                        cur[k] = cast(fields["rules"][k])
+                self.log(f"Daily rules: {self.rules()}")
             if "ai_on" in fields:
                 self.state["ai_on"] = bool(fields["ai_on"])
                 if self.analyst is not None:
@@ -140,6 +178,8 @@ class TradeManager:
             "last_tick": self.last_tick, "last_tick_error": self.last_tick_error,
             "market_change": self.market_change,
             "ai": self.analyst.status() if self.analyst else {"enabled": False},
+            "rules": self.rules(), "trades_today": {m: self.trades_today(m) for m in ("paper", "real")},
+            "target_hit": {m: self.target_hit(m) for m in ("paper", "real")},
             "live_news": ({k: v for k, v in self.live.snapshot().items() if k in ("last_run", "every_seconds", "requests")}
                           if self.live else None),
         }
@@ -212,6 +252,13 @@ class TradeManager:
                     raise ValueError("Kill switch is ON. Turn it off to place real orders.")
                 if self.today_pnl("real") <= -abs(float(self.cfg.get("daily_max_loss_inr", 500))):
                     raise ValueError("Daily loss limit reached. No more real orders today.")
+            rules = self.rules()
+            if rules["max_trades_per_day"] and self.trades_today(mode) >= rules["max_trades_per_day"]:
+                raise ValueError(f"Daily limit reached: {rules['max_trades_per_day']} {mode} trades today. "
+                                 "Change it under 'Day rules' at the top if you really want more.")
+            if self.target_hit(mode):
+                raise ValueError(f"Daily profit target of ₹{rules['daily_profit_target_inr']:,.0f} reached "
+                                 f"(today ₹{self.today_pnl(mode):,.0f}). Done for the day.")
             open_n = sum(1 for t in self.state["trades"] if t["mode"] == mode and t["state"] not in DONE)
             if mode == "real" and open_n >= int(self.cfg.get("max_open_trades", 3)):
                 raise ValueError(f"Already {open_n} open real trades (limit {self.cfg.get('max_open_trades', 3)}).")
@@ -249,7 +296,7 @@ class TradeManager:
                 "auto_target": bool(req.get("auto_target", True)), "smart_stop": bool(req.get("smart_stop", True)),
                 "exit_on_bad_news": bool(req.get("exit_on_bad_news", True)),
                 "stop_mode": stop_mode, "ai_exit": stop_mode == "claude" or bool(req.get("ai_exit", False)),
-                "ai_manage": bool(req.get("ai_manage", False)),
+                "ai_manage": bool(req.get("ai_manage", False)), "typed_stop": bool(req.get("typed_stop", False)),
                 "signal": req.get("signal") or {}, "state": "PENDING", "ltp": ltp, "pnl": 0.0, "pnl_pct": 0.0,
                 "peak_pct": 0.0, "watch": {"status": "waiting for fill", "reasons": []}, "log": [],
             }
@@ -466,6 +513,7 @@ class TradeManager:
             if not self.state.get("kill_switch") and self.today_pnl("real") <= cap:
                 self.log("Daily real loss limit hit: kill switch ON")
                 self.set_kill(True)
+            self._check_target()
             self.last_tick = now_ist().strftime("%H:%M:%S")
             self._save()
 
@@ -524,7 +572,23 @@ class TradeManager:
             return
 
         # 3) target
-        if t.get("target"):
+        if t.get("target") and t.get("ai_manage") and self._ai_on():
+            # Claude exit is ticked: your target is only a check point, Claude decides
+            if (ltp >= t["target"] if sgn > 0 else ltp <= t["target"]):
+                ai = t.get("ai") or {}
+                if time.time() - (ai.get("at") or 0) > 120 and t["id"] not in self._ai_busy:
+                    if not t.get("target_asked"):
+                        self._note(t, f"Target {t['target']} reached. Claude exit is on, so asking Claude: take profit or hold for more?")
+                    t["target_asked"] = True
+                    self._ai_busy.add(t["id"])
+                    threading.Thread(target=self._ask_ai, args=(t["id"], "TARGET REACHED", [
+                        f"Price {ltp} is past the target {t['target']}. Take the profit now or hold for more?"]), daemon=True).start()
+        elif t.get("target") and t.get("ai_manage") and t.get("target_order_id") is None:
+            # Claude is off / out of credit: fall back to your exit value
+            if (ltp >= t["target"] if sgn > 0 else ltp <= t["target"]):
+                self._exit(t, f"target {t['target']} hit (Claude unavailable, used your exit value)", ltp)
+                return
+        elif t.get("target"):
             if t["mode"] == "paper":
                 if t.get("auto_target") and (ltp >= t["target"] if sgn > 0 else ltp <= t["target"]):
                     self._close(t, t["target"], "target hit")
@@ -555,10 +619,14 @@ class TradeManager:
                 t["be_moved"] = True
                 self._note(t, "Moved soft stop to entry (break-even) after a 1R move")
 
-        # 5b) hard stop-loss you typed (exit as soon as it is crossed)
-        if t.get("stop_mode") == "hard" and t.get("soft_stop") and \
-                ((ltp <= t["soft_stop"]) if sgn > 0 else (ltp >= t["soft_stop"])):
+        # 5b) hard stop-loss you typed (exit as soon as it is crossed).
+        #     With Claude SL ticked Claude decides instead; if Claude is off or out of credit, your SL is used.
+        crossed = t.get("soft_stop") and ((ltp <= t["soft_stop"]) if sgn > 0 else (ltp >= t["soft_stop"]))
+        if crossed and t.get("stop_mode") == "hard":
             self._exit(t, f"stop-loss {t['soft_stop']} hit", ltp)
+            return
+        if crossed and t.get("stop_mode") == "claude" and not self._ai_on() and t.get("typed_stop"):
+            self._exit(t, f"stop-loss {t['soft_stop']} hit (Claude unavailable, used your SL)", ltp)
             return
 
         # 5c) Claude exit: Claude reviews the open trade every 15 minutes and may close it (profit or loss)
@@ -605,6 +673,9 @@ class TradeManager:
         t["state"] = "OPEN"
         t["opened"] = now_ist().strftime("%H:%M:%S")
         self._note(t, f"Entry filled @ {t['entry_price']}")
+        if t.get("ai_manage") and t.get("target"):
+            self._note(t, f"Claude exit is on: no fixed target order. At {t['target']} Claude decides to take profit or hold.")
+            return
         if t.get("auto_target") and t.get("target"):
             if t["mode"] == "paper":
                 self._note(t, f"Paper target {t['target']} active")
