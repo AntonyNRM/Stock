@@ -1,0 +1,71 @@
+# Main settings. Safe to commit (no secrets here).
+
+mode: paper            # paper = no real orders. Live trading is not built yet.
+
+watchlist:
+  # exchange, trading symbol as in Angel One's instrument list
+  - {exchange: NSE, symbol: RELIANCE-EQ}
+  - {exchange: NSE, symbol: TCS-EQ}
+  - {exchange: NSE, symbol: HDFCBANK-EQ}
+  - {exchange: NSE, symbol: Nifty 50}
+  - {exchange: NSE, symbol: Nifty Bank}
+
+segments:              # which parts of the instrument list to cache
+  equity: [NSE]
+  futures_options: [NFO]
+  commodities: [MCX]
+
+cache:
+  dir: data/cache
+  instruments_max_age_hours: 20   # instrument list is refreshed once a day
+
+trading:
+  allow_live: false           # REAL orders stay blocked until YOU change this to true
+  paper_capital_inr: 100000   # virtual money for paper trades
+  daily_max_loss_inr: 500     # real trading stops for the day (kill switch) after this loss
+  max_open_trades: 3          # max open real trades at once
+  max_order_value_inr: 200000 # refuse any single real order bigger than this
+  limit_buffer_pct: 0.3       # limit price = live price +/- this % (SEBI bans market orders for API)
+  monitor_seconds: 15         # how often open trades are checked
+  default_max_loss_pct:       # smart stop: exit when loss reaches this % (editable per trade)
+    stock: 5
+    holding: 8
+    future: 3
+    commodity: 3
+    option_buy: 30            # option premiums swing a lot; 5% would exit on noise
+    option_sell: 50
+  allow_remote_orders: false  # keep false: no orders from phone/other devices
+
+analysis:                     # Analysis tab: best / worst sectors for 2, 3, 5, 10 years
+  refresh_hours: 6            # sectors move slowly; re-analyse every 6 hours
+  backfill_months: 12         # read and keep the last 12 months of sector news (done once, then cached)
+  backfill_per_run: 80        # month-searches per run until the back-fill is complete (every 10 min)
+  ai_hours: 24                # Claude sector outlook at most once a day (when the analyst is on)
+
+ai:
+  enabled: true               # used only if ANTHROPIC_API_KEY is in .env
+  model: claude-opus-5-5      # best quality. Cheaper option: claude-haiku-5-5 (about 40x cheaper)
+  effort: low
+  review_minutes_open: 15     # how often Claude re-reviews the top signals while markets are open
+  review_minutes_closed: 120
+
+risk:                  # used from step 6 onwards
+  max_loss_per_day_inr: 2000
+  max_capital_per_trade_inr: 20000
+  max_open_positions: 3
+
+server:
+  host: 127.0.0.1      # use 0.0.0.0 to open the dashboard from your phone on the same Wi-Fi
+  port: 8000
+  refresh_minutes_open: 5      # how often to re-analyse while markets are open
+  refresh_minutes_closed: 30   # and when they're closed
+
+news:
+  refresh_minutes: 15  # how often to re-read news and Reddit
+  scam_filter: rules   # built-in rule-based check; your own scam-filter app can replace it
+  reddit: true         # read r/IndianStreetBets, r/IndianStockMarket, ... (counts only 15%)
+  rss_feeds:
+    - https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms
+    - https://www.moneycontrol.com/rss/marketreports.xml
+    - https://www.livemint.com/rss/markets
+    - https://www.business-standard.com/rss/markets-106.rss

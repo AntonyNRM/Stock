@@ -1,0 +1,10 @@
+smartapi-python==1.5.5
+pyotp>=2.9
+logzero>=1.7
+websocket-client>=1.6
+requests>=2.31
+python-dotenv>=1.0
+PyYAML>=6.0
+pytest>=8.0
+yfinance>=0.2.50
+anthropic>=2.0

@@ -1,3 +1,155 @@
-# Stock
+# Stock – intraday trading toolkit (Angel One SmartAPI)
 
-Auto-created by GitHub Sync.
+Automated, news-aware intraday trading. **Paper mode only for now** (no real orders).
+
+## Roadmap
+
+| Step | What | Status |
+|---|---|---|
+| 1 | Project setup, SmartAPI login (TOTP), instrument list + JSON cache, news interface | ✅ this version |
+| 2 | Candles for 10 timeframes (5m → 1 month), JSON cache | ✅ |
+| 3 | Storage: JSON only for now (no database) | ✅ |
+| 4 | News + Reddit, credibility / pump / fear check, sentiment | ✅ (rule-based filter; your scam app can replace it) |
+| 5 | Signals + dashboard: stocks, commodities, futures, option buying, option selling | ✅ |
+| 6 | Risk limits + kill switch | ⏳ |
+| 7 | Paper trading for 2–4 weeks | ⏳ |
+| 8 | Pipeline on a GCP Mumbai VM with static IP | ⏳ |
+
+## Setup on your Mac (one time)
+
+1. Open Terminal and go to the project folder:
+   ```bash
+   cd "/Users/ace/Coding/Claude Stock Trading"
+   ```
+2. Create a Python environment (Python 3.10+):
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+3. Create your secrets file:
+   ```bash
+   cp .env.example .env
+   open -e .env
+   ```
+4. Fill in `.env`:
+   - `ANGEL_API_KEY` – from smartapi.angelone.in → My Apps
+   - `ANGEL_CLIENT_CODE` – your Angel One login ID
+   - `ANGEL_MPIN` – your 4-digit MPIN
+   - `ANGEL_TOTP_SECRET` – the text secret shown when you enable TOTP (not the 6-digit code)
+   - `ANGEL_PUBLIC_IP` – the same IP you entered as Primary Static IP on the app
+
+## Live dashboard (runs continuously)
+
+1. Start it:  `./start.sh`  then open **http://localhost:8000**
+2. It re-analyses every 5 minutes while markets are open (every 30 minutes when closed) and re-reads news every 15 minutes. The page updates by itself.
+3. To start it automatically on every login, and restart it if it crashes:  `./scripts/install_autostart.sh`
+   (remove with `./scripts/install_autostart.sh --remove`). Logs: `logs/server.log`.
+4. To open it from your phone on the same Wi-Fi: set `server.host: 0.0.0.0` in `config/settings.yaml`, then open `http://<your-mac-ip>:8000`.
+5. It runs only while your Mac is awake. For 24/7 it will move to the GCP server later.
+
+Tabs: Overview, My holdings (hold / sell / buy more / average down), Stocks, Commodities, Futures, Options (buying and selling), News, All data.
+Every signal has 6 reason boxes: chart, trusted news, fake or manipulative news found, Reddit discussions, world events, and the verdict.
+
+## Trading from the dashboard
+
+1. Every signal and holding has 4 buttons: **Buy**, **Sell** (real money), **Paper Buy**, **Paper Sell** (simulated with live prices).
+2. The order ticket pre-fills quantity, limit price, target and stop. Tick:
+   - place the target order right after the entry fills
+   - smart stop: watch the drop, explain why (real news / whole market / likely manipulation), exit at your max loss %
+   - exit early on real (trusted) negative news
+   - let Claude exit if it advises EXIT (only if the Claude analyst is on)
+3. **Positions** tab: open trades, live P&L, loss vs your max loss, status and reasons, Exit / Edit buttons.
+4. **Journal** tab: paper and real results kept separate (win rate, total P&L, accuracy when following the signal). Download as CSV.
+5. Real orders are **off** until you set `trading.allow_live: true` in `config/settings.yaml`. Then each real order needs a confirm tick.
+   Guards: daily loss limit (kill switch turns on by itself), max open trades, max order value, funds/margin check, price must be within 5% of live.
+6. Only LIMIT orders are sent (SEBI's April 2026 rules ban market orders for API trading). Orders must come from your registered static IP.
+
+## Claude analyst (optional)
+
+1. Get an API key at console.anthropic.com and add `ANTHROPIC_API_KEY=...` to `.env`. Then run `./update.sh` or restart the service.
+2. It reviews the top signals every 15 minutes during market hours (every 2 hours when closed), and advises HOLD/EXIT when a trade falls below its soft stop.
+3. Cost with the default `claude-opus-5-5`: about $1 to $3 per market day. `claude-haiku-5-5` in settings is roughly 40x cheaper.
+
+## Updating
+
+`./update.sh` downloads the latest code, installs packages, runs tests and restarts the dashboard.
+
+## One-off run (static file)
+
+```bash
+source .venv/bin/activate
+python scripts/run_analysis.py --open     # fresh data, then opens the dashboard
+python scripts/run_analysis.py --offline  # no login, uses cached data
+```
+
+How a signal is made:
+1. Candles for 5m, 10m, 20m, 30m, 1h, 2h, 3h, 4h, 1 day, 1 month are analysed (trend, RSI, MACD, Supertrend, breakouts, higher highs/lows, candle patterns).
+2. News from trusted outlets + Google News + Reddit is collected.
+3. Each article gets a trust score. Pump language, fear/rumour language, clickbait and unknown sites lower it. Low-trust items are ignored and listed as flagged.
+4. Social hype or panic with no trusted news behind it is marked as a possible pump or fear campaign and ignored.
+5. Overall score = 45% news + 40% chart + 15% social (chart only if there is no news). Strong news overrides the chart.
+6. Score ≥ 0.20 → BUY, ≤ −0.20 → SELL, otherwise WAIT. Stop = 1.5 × ATR(30m), target = 2 × risk.
+
+## Step 1 checks
+
+```bash
+source .venv/bin/activate
+python scripts/update_instruments.py   # downloads instrument list -> data/cache/*.json
+python scripts/check_login.py          # logs in, shows funds + live prices, logs out
+python scripts/check_news.py           # pulls RSS news through the (placeholder) scam filter
+pytest -q                              # offline tests
+```
+
+## Folder layout
+
+```
+config/settings.yaml   watchlist, segments, risk limits, news feeds (no secrets)
+trader/config.py       loads .env + settings
+trader/broker/angel.py SmartAPI login, funds, LTP, quotes, candles
+trader/data/           JSON cache + instrument list (stocks / F&O / MCX)
+trader/news/           news interfaces (Article, NewsSource, ScamFilter) + RSS source
+scripts/               runnable checks
+tests/                 offline tests
+data/, logs/           created at runtime, git-ignored
+```
+
+## Safety notes
+
+- `.env`, `data/` and `logs/` are git-ignored. Never commit them.
+- The SmartAPI library writes error logs (which include your API key) into `logs/`. Don't share that folder.
+- A home internet IP can change. If login or orders start failing, check your current IP
+  (`curl -4 ifconfig.me`, use the IPv4 address) against the one on your SmartAPI app.
+
+## Analysis tab (best / worst sectors)
+
+1. **What it shows**
+   - The best and worst sectors for the next 2, 3, 5 and 10 years, with the reasons for each.
+   - Your holdings grouped by sector, with an advice line (SELL / REDUCE / SWITCH / HOLD) and Sell / Paper Sell buttons.
+   - All 22 sectors: their scores, latest news, and a month-by-month news vs price table showing whether news predicted price for that sector.
+   - A trend heat-map and a "Why ratings changed" table: the month, what moved the rating, and the news from that month.
+2. **Where the data comes from**
+   - Every article the app reads is saved permanently in `data/news_archive/` (one file per month).
+   - The first run also reads the last 12 months of news for each sector (about 250 searches, spread over the first hour), then only adds new news.
+   - Sector prices are 5-stock baskets compared with the Nifty 50 (Yahoo, cached for a day). Company revenue growth also comes from Yahoo.
+   - Claude's view is added once a day when the analyst is on.
+3. **History**
+   - A daily snapshot is saved in `data/analysis/sector_history.jsonl`, so you can compare against 7 and 30 days ago.
+   - Settings: `config/settings.yaml` → `analysis`.
+
+## Related companies, court cases and the database
+
+1. **Related companies**
+   - Each signal looks at the company's suppliers, customers, parent companies, partners, peers and raw materials, including global ones such as Microsoft, Suzuki, JLR, the US FDA and the China economy.
+   - Their news moves the score a little (up to ±0.12).
+   - Built-in links live in `trader/graph/relations.py`. With Claude on, links for other stocks are added automatically.
+2. **Events**
+   - Court cases, lawsuits, regulator action (SEBI, CCI, raids, tax), fraud, disputes, plant problems, management exits, order wins, deals, results and rating changes are picked out of trusted news.
+   - These events move the score by up to ±0.10.
+   - A daily search per stock covers the last 30 days.
+3. **Flow diagram**
+   - Every signal shows "How it connects": chart, own news, related companies and events → the stock → BUY / SELL / WAIT.
+4. **Database**
+   - Everything is saved in `data/market.db` (SQLite). Tables: companies, relations, news, news_links, events, signals.
+   - `MarketDB.export_json()` dumps all tables to JSON, for moving to another database later.
+   - Claude gets the same structured block for each signal.

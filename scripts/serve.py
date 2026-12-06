@@ -1,0 +1,249 @@
+"""Live dashboard: keeps analysing in the background and serves the page.
+
+Start:  python scripts/serve.py            then open http://localhost:8000
+Options: --port 8000  --host 0.0.0.0 (to open from your phone on the same Wi-Fi)  --offline
+
+The loop runs every 5 minutes while markets are open and every 30 minutes when closed
+(change in config/settings.yaml -> server). News refreshes every 15 minutes.
+PAPER MODE: never places orders.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import secrets
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from trader.ai.analyst import Analyst  # noqa: E402
+from trader.config import ROOT, load_settings  # noqa: E402
+from trader.dashboard.render import page  # noqa: E402
+from trader.pipeline import Pipeline, market_status, now_ist  # noqa: E402
+from trader.sectors.engine import SectorEngine  # noqa: E402
+from trader.trading.manager import TradeManager  # noqa: E402
+
+OUT = ROOT / "data" / "output"
+LOGS = ROOT / "logs"
+
+
+def arg(name: str, default: str) -> str:
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.payload: dict | None = None
+        self.payload_json = b"{}"
+        self.status = {"state": "starting", "last_update": None, "last_update_ts": None,
+                       "next_update_ts": None, "last_error": None, "market": market_status()}
+        self.wake = threading.Event()
+        self.analysis_json = b"null"
+        self.analysis_status = {"state": "starting", "last_error": None, "next_ts": None}
+        self.analysis_wake = threading.Event()
+        al = ROOT / "data" / "analysis" / "sectors_latest.json"
+        if al.exists():
+            self.analysis_json = al.read_bytes()
+        latest = OUT / "signals_latest.json"
+        if latest.exists():                      # show the last result immediately after a restart
+            try:
+                self.set_payload(json.loads(latest.read_text()))
+            except Exception:
+                pass
+
+    def set_payload(self, p: dict) -> None:
+        data = json.dumps(p, default=str).encode()
+        with self.lock:
+            self.payload, self.payload_json = p, data
+            self.status["last_update"] = p.get("generated")
+            self.status["last_update_ts"] = p.get("generated_ts")
+
+
+def loop(state: State, settings: dict, pipe: Pipeline, log) -> None:
+    srv = settings.get("server", {})
+    failures = 0
+    while True:
+        state.status["state"] = "updating"
+        try:
+            payload = pipe.run_cycle()
+            OUT.mkdir(parents=True, exist_ok=True)
+            (OUT / "signals_latest.json").write_text(json.dumps(payload, default=str))
+            state.set_payload(payload)
+            state.status["last_error"] = None
+            state.status["state"] = "live"
+            failures = 0
+        except Exception as e:
+            failures += 1
+            state.status["last_error"] = f"{now_ist():%I:%M %p}: {e}"
+            state.status["state"] = "error"
+            log(f"Cycle failed: {e}\n{traceback.format_exc()}")
+        mk = market_status()
+        state.status["market"] = mk
+        minutes = float(srv.get("refresh_minutes_open", 5) if mk["any_open"] else srv.get("refresh_minutes_closed", 30))
+        if failures:
+            minutes = min(minutes, 2 * failures)      # retry sooner after an error
+        state.status["next_update_ts"] = time.time() + minutes * 60
+        state.wake.wait(minutes * 60)
+        state.wake.clear()
+
+
+def analysis_loop(state: State, settings: dict, eng: SectorEngine, log) -> None:
+    """Sector analysis (Analysis tab). Slow-moving, so it runs every few hours."""
+    cfg = settings.get("analysis", {}) or {}
+    time.sleep(20)                                   # let the first trading cycle start first
+    while True:
+        state.analysis_status["state"] = "updating"
+        try:
+            p = state.payload or {}
+            held = [h["key"] for h in (p.get("recommendations") or {}).get("holdings", [])]
+            if not held:
+                held = [str(h.get("tradingsymbol", "")).replace("-EQ", "").replace("-BE", "")
+                        for h in (eng.cache.get("holdings_latest") or [])]
+            res = eng.run(holdings=[h for h in held if h])
+            data = json.dumps(res, default=str).encode()
+            with state.lock:
+                state.analysis_json = data
+            state.analysis_status.update(state="live", last_error=None)
+            log(f"Sector analysis done in {res['seconds']}s (news archive: {res['archive'].get('articles', 0)} articles)")
+            left = res["archive"].get("backfill_left", 0)
+        except Exception as e:
+            left = 0
+            state.analysis_status.update(state="error", last_error=f"{now_ist():%I:%M %p}: {e}")
+            log(f"Sector analysis failed: {e}\n{traceback.format_exc()}")
+        wait = 600 if left else 3600 * float(cfg.get("refresh_hours", 6))
+        state.analysis_status["next_ts"] = time.time() + wait
+        state.analysis_wake.wait(wait)
+        state.analysis_wake.clear()
+
+
+def monitor(tm: TradeManager, settings: dict, log) -> None:
+    every = float((settings.get("trading") or {}).get("monitor_seconds", 15))
+    while True:
+        try:
+            tm.tick()
+        except Exception as e:
+            tm.last_tick_error = str(e)
+            log(f"Monitor error: {e}")
+        time.sleep(every)
+
+
+def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool):
+    html = page(token=token).encode()
+
+    class H(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: bytes, ctype: str):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                self._send(200, html, "text/html; charset=utf-8")
+            elif self.path.startswith("/api/signals"):
+                with state.lock:
+                    body = state.payload_json
+                self._send(200, body, "application/json")
+            elif self.path.startswith("/api/analysis"):
+                with state.lock:
+                    body = state.analysis_json
+                self._send(200, b'{"status":' + json.dumps(state.analysis_status).encode() + b',"data":' + body + b'}',
+                           "application/json")
+            elif self.path.startswith("/api/status"):
+                self._send(200, json.dumps(state.status, default=str).encode(), "application/json")
+            elif self.path.startswith("/api/trades"):
+                self._send(200, json.dumps(tm.snapshot(), default=str).encode(), "application/json")
+            elif self.path.startswith("/api/journal.csv"):
+                body = tm.journal.read_bytes() if tm.journal.exists() else b"no trades yet\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv")
+                self.send_header("Content-Disposition", "attachment; filename=trade_journal.csv")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            # Custom header + random token: blocks other websites from sending orders via your browser.
+            if self.headers.get("X-Token") != token:
+                return self._send(403, b'{"error":"bad token - reload the page"}', "application/json")
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except Exception:
+                return self._send(400, b'{"error":"bad request"}', "application/json")
+            try:
+                if self.path.startswith("/api/refresh"):
+                    state.wake.set()
+                    res = {"ok": True}
+                elif self.path.startswith("/api/analysis/refresh"):
+                    state.analysis_wake.set()
+                    res = {"ok": True}
+                elif not allow_orders:
+                    raise ValueError("Orders are disabled when the dashboard is opened from another device")
+                elif self.path.startswith("/api/order"):
+                    res = tm.place(body)
+                elif self.path.startswith("/api/trade/exit"):
+                    res = tm.exit(body["id"], body.get("reason") or "manual exit")
+                elif self.path.startswith("/api/trade/update"):
+                    res = tm.update(body["id"], body.get("fields") or {})
+                elif self.path.startswith("/api/kill"):
+                    tm.set_kill(bool(body.get("on")))
+                    res = {"ok": True}
+                else:
+                    return self._send(404, b"not found", "text/plain")
+                self._send(200, json.dumps(res, default=str).encode(), "application/json")
+            except Exception as e:
+                self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
+
+        def log_message(self, *a):   # keep the console quiet
+            pass
+
+    return H
+
+
+def main() -> int:
+    settings = load_settings()
+    srv = settings.get("server", {})
+    host = arg("--host", srv.get("host", "127.0.0.1"))
+    port = int(arg("--port", str(srv.get("port", 8000))))
+    LOGS.mkdir(exist_ok=True)
+    logging.basicConfig(filename=LOGS / "server.log", level=logging.INFO,
+                        format="%(asctime)s %(message)s")
+
+    def log(msg: str) -> None:
+        line = f"[{now_ist():%H:%M:%S}] {msg}"
+        print(line, flush=True)
+        logging.info(msg)
+
+    state = State()
+    analyst = Analyst(settings, log=log)
+    log(f"Claude analyst: {'ON (' + analyst.model + ')' if analyst.enabled else 'off (no ANTHROPIC_API_KEY)'}")
+    pipe = Pipeline(settings, offline="--offline" in sys.argv, log=log, analyst=analyst)
+    eng = SectorEngine(settings, ROOT, pipe.cache, analyst=analyst, log=log)
+    pipe.archive = eng.archive                   # every article the dashboard reads is archived
+    tm = TradeManager(settings, ROOT / "data" / "trades", lambda: pipe.client, lambda: state.payload, analyst, log)
+    threading.Thread(target=loop, args=(state, settings, pipe, log), daemon=True).start()
+    if not pipe.offline:
+        threading.Thread(target=analysis_loop, args=(state, settings, eng, log), daemon=True).start()
+    threading.Thread(target=monitor, args=(tm, settings, log), daemon=True).start()
+    token = secrets.token_hex(16)
+    allow_orders = host in ("127.0.0.1", "localhost") or bool((settings.get("trading") or {}).get("allow_remote_orders"))
+    server = ThreadingHTTPServer((host, port), make_handler(state, tm, token, allow_orders))
+    log(f"Dashboard running at http://{'localhost' if host == '127.0.0.1' else host}:{port}  (Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("Stopped.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

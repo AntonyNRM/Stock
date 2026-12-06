@@ -1,0 +1,605 @@
+"""Order engine + smart-stop monitor + trade journal. Paper and real trades, side by side.
+
+Real orders only go out when ALL of these hold:
+  1. config/settings.yaml has trading.allow_live: true (you set it yourself)
+  2. you clicked a REAL button and confirmed in the dashboard
+  3. kill switch is off and today's real loss is under trading.daily_max_loss_inr
+  4. the market for that exchange is open, the price is within 5% of the live price,
+     and Angel One says you have enough funds/margin
+Everything else is paper (simulated with live prices).
+"""
+from __future__ import annotations
+
+import csv
+import json
+import math
+import threading
+import time
+import uuid
+from datetime import datetime, time as dtime
+from pathlib import Path
+
+from trader.pipeline import IST, market_status, now_ist
+
+DONE = {"CLOSED", "REJECTED", "CANCELLED"}
+JOURNAL_FIELDS = ["date", "time_in", "time_out", "mode", "category", "symbol", "side", "qty", "entry", "exit",
+                  "pnl", "pnl_pct", "exit_reason", "signal", "signal_score", "signal_confidence", "held_min", "id"]
+DEFAULT_MAX_LOSS = {"stock": 5, "holding": 8, "future": 3, "commodity": 3, "option_buy": 30, "option_sell": 50}
+
+
+def round_tick(price: float, tick: float, up: bool | None = None) -> float:
+    tick = tick or 0.05
+    n = price / tick
+    n = math.ceil(n) if up is True else math.floor(n) if up is False else round(n)
+    return round(n * tick, 2)
+
+
+class TradeManager:
+    def __init__(self, settings: dict, data_dir: Path, get_client, get_payload, analyst=None, log=print):
+        self.cfg = settings.get("trading", {}) or {}
+        self.dir = Path(data_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.file = self.dir / "trades.json"
+        self.journal = self.dir / "journal.csv"
+        self.get_client = get_client
+        self.get_payload = get_payload
+        self.analyst = analyst
+        self.log = log
+        self.lock = threading.RLock()
+        self.state = self._load()
+        self.funds_cache: tuple[float, dict] = (0.0, {})
+        self.market_change: float | None = None
+        self.last_tick = None
+        self.last_tick_error: str | None = None
+        self._ai_busy: set[str] = set()
+
+    # ---- persistence -----------------------------------------------------------
+    def _load(self) -> dict:
+        if self.file.exists():
+            try:
+                return json.loads(self.file.read_text())
+            except Exception:
+                pass
+        return {"trades": [], "kill_switch": False}
+
+    def _save(self) -> None:
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, default=str, indent=1))
+        tmp.replace(self.file)
+
+    def _note(self, t: dict, msg: str) -> None:
+        t.setdefault("log", []).append({"t": now_ist().strftime("%d %b %H:%M:%S"), "msg": msg})
+        self.log(f"[{t['mode'].upper()}] {t['symbol']}: {msg}")
+
+    @property
+    def allow_live(self) -> bool:
+        return bool(self.cfg.get("allow_live", False))
+
+    # ---- account ------------------------------------------------------------
+    def funds(self) -> dict:
+        ts, data = self.funds_cache
+        if time.time() - ts < 60:
+            return data
+        c = self.get_client()
+        data = {}
+        if c:
+            try:
+                f = c.funds()
+                data = {"available": float(f.get("availablecash") or f.get("net") or 0), "raw_net": f.get("net")}
+            except Exception as e:
+                data = {"error": str(e)}
+        self.funds_cache = (time.time(), data)
+        return data
+
+    def paper_balance(self) -> float:
+        cap = float(self.cfg.get("paper_capital_inr", 100000))
+        realized = sum(t.get("pnl") or 0 for t in self.state["trades"] if t["mode"] == "paper" and t["state"] == "CLOSED")
+        blocked = sum(t.get("capital") or 0 for t in self.state["trades"] if t["mode"] == "paper" and t["state"] not in DONE)
+        return round(cap + realized - blocked, 2)
+
+    def today_pnl(self, mode: str) -> float:
+        today = now_ist().strftime("%Y-%m-%d")
+        tot = 0.0
+        for t in self.state["trades"]:
+            if t["mode"] != mode or not str(t.get("created", "")).startswith(today):
+                continue
+            if t["state"] in ("OPEN", "EXITING", "CLOSED"):
+                tot += t.get("pnl") or 0
+        return round(tot, 2)
+
+    def account(self) -> dict:
+        return {
+            "allow_live": self.allow_live, "kill_switch": self.state.get("kill_switch", False),
+            "funds": self.funds(), "paper_balance": self.paper_balance(),
+            "today_real": self.today_pnl("real"), "today_paper": self.today_pnl("paper"),
+            "daily_max_loss": float(self.cfg.get("daily_max_loss_inr", 500)),
+            "max_open": int(self.cfg.get("max_open_trades", 3)),
+            "default_max_loss": DEFAULT_MAX_LOSS | (self.cfg.get("default_max_loss_pct") or {}),
+            "last_tick": self.last_tick, "last_tick_error": self.last_tick_error,
+            "market_change": self.market_change,
+            "ai": self.analyst.status() if self.analyst else {"enabled": False},
+        }
+
+    # ---- helpers ------------------------------------------------------------
+    def _exchange_open(self, exchange: str) -> bool:
+        m = market_status()
+        return m["mcx_open"] if exchange == "MCX" else m["nse_open"]
+
+    def _ltp(self, exchange: str, token: str) -> float | None:
+        c = self.get_client()
+        if not c:
+            return None
+        try:
+            q = c.quotes({exchange: [str(token)]}, "LTP")
+            return float(q[0]["ltp"]) if q else None
+        except Exception:
+            return None
+
+    def _product(self, kind: str, product: str | None, exchange: str) -> str:
+        if product in {"INTRADAY", "DELIVERY", "CARRYFORWARD"}:
+            if exchange in {"NFO", "MCX"} and product == "DELIVERY":
+                return "CARRYFORWARD"
+            return product
+        return "DELIVERY" if kind == "holding" else "INTRADAY"
+
+    def _sign(self, t: dict) -> int:
+        return 1 if t["side"] == "BUY" else -1
+
+    def _pnl(self, t: dict, price: float) -> tuple[float, float]:
+        e = t.get("entry_price") or t["entry_limit"]
+        pnl = (price - e) * t["qty"] * self._sign(t)
+        pct = (price - e) / e * 100 * self._sign(t) if e else 0.0
+        return round(pnl, 2), round(pct, 2)
+
+    def _required(self, t: dict, price: float) -> float:
+        c = self.get_client()
+        if t["mode"] == "real" and c:
+            m = c.margin_required(t["exchange"], t["token"], t["qty"], price, t["product"], t["side"])
+            if m:
+                return m
+        value = price * t["qty"]
+        k = t["kind"]
+        if k in ("option_buy",) or t["product"] == "DELIVERY":
+            return value
+        if k == "stock":
+            return value / 5          # intraday leverage approx
+        return value * (0.12 if "NIFTY" in t["symbol"] else 0.2)
+
+    # ---- place --------------------------------------------------------------
+    def place(self, req: dict) -> dict:
+        with self.lock:
+            mode = "real" if req.get("mode") == "real" else "paper"
+            o = req.get("order") or {}
+            side = "SELL" if req.get("side") == "SELL" else "BUY"
+            kind = o.get("kind", "stock")
+            lots = max(1, int(float(req.get("lots") or req.get("qty") or 1)))
+            lot = int(o.get("lot") or 1)
+            qty = lots * lot if kind not in ("stock", "holding") else int(float(req.get("qty") or 1))
+            tick = float(o.get("tick") or 0.05)
+            if not o.get("symbol") or not o.get("token"):
+                raise ValueError("Missing instrument")
+
+            if mode == "real":
+                if not self.allow_live:
+                    raise ValueError("Real trading is off. Set trading.allow_live: true in config/settings.yaml first.")
+                if not req.get("confirm"):
+                    raise ValueError("Real orders need your confirmation")
+                if self.state.get("kill_switch"):
+                    raise ValueError("Kill switch is ON. Turn it off to place real orders.")
+                if self.today_pnl("real") <= -abs(float(self.cfg.get("daily_max_loss_inr", 500))):
+                    raise ValueError("Daily loss limit reached. No more real orders today.")
+            open_n = sum(1 for t in self.state["trades"] if t["mode"] == mode and t["state"] not in DONE)
+            if mode == "real" and open_n >= int(self.cfg.get("max_open_trades", 3)):
+                raise ValueError(f"Already {open_n} open real trades (limit {self.cfg.get('max_open_trades', 3)}).")
+            if mode == "real" and not self._exchange_open(o.get("exchange", "NSE")):
+                raise ValueError("Market is closed for this exchange. Real orders only during market hours.")
+
+            ltp = self._ltp(o["exchange"], o["token"]) or float(req.get("price") or 0)
+            if not ltp:
+                raise ValueError("No live price available for this instrument")
+            buf = float(self.cfg.get("limit_buffer_pct", 0.3)) / 100
+            price = float(req.get("price") or 0) or ltp * (1 + buf if side == "BUY" else 1 - buf)
+            price = round_tick(price, tick, up=(side == "BUY"))
+            if abs(price - ltp) / ltp > 0.05:
+                raise ValueError(f"Limit price {price} is more than 5% away from live price {ltp}")
+            value = price * qty
+            if mode == "real" and value > float(self.cfg.get("max_order_value_inr", 200000)):
+                raise ValueError(f"Order value ₹{value:,.0f} is above your max order value setting")
+
+            target = float(req["target"]) if req.get("target") else None
+            stop = float(req["stop"]) if req.get("stop") else None
+            if target:
+                target = round_tick(target, tick)
+            max_loss = float(req.get("max_loss_pct") or (DEFAULT_MAX_LOSS | (self.cfg.get("default_max_loss_pct") or {})).get(kind, 5))
+            t = {
+                "id": uuid.uuid4().hex[:10], "created": now_ist().strftime("%Y-%m-%d %H:%M:%S"),
+                "mode": mode, "kind": kind, "key": req.get("key") or o["symbol"], "symbol": o["symbol"],
+                "token": str(o["token"]), "exchange": o["exchange"], "tick": tick, "lot": lot, "side": side,
+                "qty": qty, "product": self._product(kind, req.get("product"), o["exchange"]),
+                "entry_limit": price, "target": target, "soft_stop": stop, "max_loss_pct": max_loss,
+                "auto_target": bool(req.get("auto_target", True)), "smart_stop": bool(req.get("smart_stop", True)),
+                "exit_on_bad_news": bool(req.get("exit_on_bad_news", True)), "ai_exit": bool(req.get("ai_exit", False)),
+                "signal": req.get("signal") or {}, "state": "PENDING", "ltp": ltp, "pnl": 0.0, "pnl_pct": 0.0,
+                "peak_pct": 0.0, "watch": {"status": "waiting for fill", "reasons": []}, "log": [],
+            }
+            need = self._required(t, price)
+            t["capital"] = round(need, 2)
+            if mode == "real":
+                avail = self.funds().get("available")
+                if avail is not None and need > avail:
+                    raise ValueError(f"Not enough funds: needs about ₹{need:,.0f}, available ₹{avail:,.0f}")
+                c = self.get_client()
+                if not c:
+                    raise ValueError("Not logged in to Angel One")
+                oid, err = c.place_limit_order(t["symbol"], t["token"], t["exchange"], side, qty, price, t["product"])
+                if not oid:
+                    t["state"] = "REJECTED"
+                    self._note(t, f"Entry rejected: {err}")
+                    self.state["trades"].append(t); self._save()
+                    raise ValueError(f"Broker rejected the order: {err}")
+                t["entry_order_id"] = oid
+                self._note(t, f"Real LIMIT {side} {qty} @ {price} sent (order {oid})")
+            else:
+                if need > self.paper_balance():
+                    raise ValueError(f"Not enough paper balance: needs ₹{need:,.0f}, have ₹{self.paper_balance():,.0f}")
+                self._note(t, f"Paper LIMIT {side} {qty} @ {price} placed")
+            self.state["trades"].append(t)
+            self._save()
+            self._tick_trade(t, {t["token"]: ltp})       # paper fills right away if marketable
+            self._save()
+            return t
+
+    # ---- exit / update / kill -----------------------------------------------------
+    def exit(self, trade_id: str, reason: str = "manual exit") -> dict:
+        with self.lock:
+            t = self._get(trade_id)
+            if t["state"] == "PENDING":
+                self._cancel_entry(t, reason)
+            elif t["state"] in ("OPEN", "EXITING"):
+                self._exit(t, reason, t.get("ltp"))
+            self._save()
+            return t
+
+    def update(self, trade_id: str, fields: dict) -> dict:
+        with self.lock:
+            t = self._get(trade_id)
+            for k in ("target", "soft_stop", "max_loss_pct"):
+                if k in fields and fields[k] not in (None, ""):
+                    t[k] = float(fields[k])
+            for k in ("auto_target", "smart_stop", "exit_on_bad_news", "ai_exit"):
+                if k in fields:
+                    t[k] = bool(fields[k])
+            self._note(t, f"Settings changed: {', '.join(fields)}")
+            self._save()
+            return t
+
+    def set_kill(self, on: bool) -> None:
+        with self.lock:
+            self.state["kill_switch"] = bool(on)
+            self.log(f"Kill switch {'ON' if on else 'OFF'}")
+            if on:
+                for t in self.state["trades"]:
+                    if t["mode"] == "real" and t["state"] not in DONE:
+                        if t["state"] == "PENDING":
+                            self._cancel_entry(t, "kill switch")
+                        else:
+                            self._exit(t, "kill switch", t.get("ltp"))
+            self._save()
+
+    def _get(self, trade_id: str) -> dict:
+        for t in self.state["trades"]:
+            if t["id"] == trade_id:
+                return t
+        raise ValueError("Trade not found")
+
+    def _cancel_entry(self, t: dict, reason: str) -> None:
+        if t["mode"] == "real" and t.get("entry_order_id"):
+            try:
+                self.get_client().cancel_order(t["entry_order_id"])
+            except Exception as e:
+                self._note(t, f"Cancel failed: {e}")
+                return
+        t["state"] = "CANCELLED"
+        self._note(t, f"Entry cancelled ({reason})")
+
+    def _exit(self, t: dict, reason: str, ltp: float | None) -> None:
+        if not self._exchange_open(t["exchange"]):
+            t["watch"]["status"] = f"wants to exit ({reason}) - market closed, will act at open"
+            t["pending_exit"] = reason
+            return
+        ltp = ltp or self._ltp(t["exchange"], t["token"]) or t.get("ltp")
+        if t["mode"] == "paper":
+            self._close(t, ltp, reason)
+            return
+        c = self.get_client()
+        if t.get("target_order_id") and t.get("target_state") == "open":
+            try:
+                c.cancel_order(t["target_order_id"])
+                t["target_state"] = "cancelled"
+            except Exception as e:
+                self._note(t, f"Could not cancel target order: {e}")
+        buf = float(self.cfg.get("limit_buffer_pct", 0.3)) / 100
+        exit_side = "SELL" if t["side"] == "BUY" else "BUY"
+        price = round_tick(ltp * (1 - buf if exit_side == "SELL" else 1 + buf), t["tick"], up=(exit_side == "BUY"))
+        oid, err = c.place_limit_order(t["symbol"], t["token"], t["exchange"], exit_side, t["qty"], price, t["product"])
+        if oid:
+            t.update(state="EXITING", exit_order_id=oid, exit_sent_at=time.time(), exit_reason=reason)
+            self._note(t, f"Exit LIMIT {exit_side} @ {price} sent ({reason})")
+        else:
+            self._note(t, f"Exit order rejected: {err}. Will retry.")
+
+    def _close(self, t: dict, price: float, reason: str) -> None:
+        t["exit_price"] = round(price, 2)
+        t["pnl"], t["pnl_pct"] = self._pnl(t, price)
+        t["state"] = "CLOSED"
+        t["exit_reason"] = reason
+        t["closed"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
+        t["watch"] = {"status": "closed", "reasons": []}
+        self._note(t, f"Closed @ {price:.2f} ({reason}). P&L ₹{t['pnl']:,.2f} ({t['pnl_pct']:+.2f}%)")
+        self._journal(t)
+
+    def _journal(self, t: dict) -> None:
+        new = not self.journal.exists()
+        try:
+            t_in = datetime.strptime(t["created"], "%Y-%m-%d %H:%M:%S")
+            t_out = datetime.strptime(t["closed"], "%Y-%m-%d %H:%M:%S")
+            held = round((t_out - t_in).total_seconds() / 60)
+        except Exception:
+            held = ""
+        with open(self.journal, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=JOURNAL_FIELDS)
+            if new:
+                w.writeheader()
+            sig = t.get("signal") or {}
+            w.writerow({"date": t["created"][:10], "time_in": t["created"][11:], "time_out": t.get("closed", "")[11:],
+                        "mode": t["mode"], "category": t["kind"], "symbol": t["symbol"], "side": t["side"],
+                        "qty": t["qty"], "entry": t.get("entry_price"), "exit": t.get("exit_price"),
+                        "pnl": t.get("pnl"), "pnl_pct": t.get("pnl_pct"), "exit_reason": t.get("exit_reason"),
+                        "signal": sig.get("action"), "signal_score": sig.get("score"),
+                        "signal_confidence": sig.get("confidence"), "held_min": held, "id": t["id"]})
+
+    # ---- monitor ------------------------------------------------------------
+    def tick(self) -> None:
+        with self.lock:
+            active = [t for t in self.state["trades"] if t["state"] not in DONE]
+            c = self.get_client()
+            prices: dict[str, float] = {}
+            nifty_tok = "99926000"
+            if c:
+                by_ex: dict[str, list[str]] = {"NSE": [nifty_tok]}
+                for t in active:
+                    by_ex.setdefault(t["exchange"], []).append(t["token"])
+                try:
+                    for ex, toks in by_ex.items():
+                        for q in c.quotes({ex: sorted(set(toks))}, "FULL"):
+                            tok = str(q.get("symbolToken"))
+                            if q.get("ltp"):
+                                prices[tok] = float(q["ltp"])
+                            if tok == nifty_tok and q.get("percentChange") is not None:
+                                self.market_change = float(q["percentChange"])
+                    self.last_tick_error = None
+                except Exception as e:
+                    self.last_tick_error = f"price feed: {e}"
+            self.orders = {}
+            if c and any(t["mode"] == "real" for t in active):
+                try:
+                    self.orders = c.order_book()
+                except Exception as e:
+                    self.last_tick_error = f"order book: {e}"
+            for t in active:
+                try:
+                    self._tick_trade(t, prices)
+                except Exception as e:
+                    self._note(t, f"monitor error: {e}")
+            cap = -abs(float(self.cfg.get("daily_max_loss_inr", 500)))
+            if not self.state.get("kill_switch") and self.today_pnl("real") <= cap:
+                self.log("Daily real loss limit hit: kill switch ON")
+                self.set_kill(True)
+            self.last_tick = now_ist().strftime("%H:%M:%S")
+            self._save()
+
+    def _order(self, oid: str | None) -> dict:
+        return (getattr(self, "orders", {}) or {}).get(str(oid), {}) if oid else {}
+
+    def _tick_trade(self, t: dict, prices: dict) -> None:
+        ltp = prices.get(t["token"])
+        if ltp:
+            t["ltp"] = ltp
+        ltp = t.get("ltp")
+        sgn = self._sign(t)
+
+        # 1) waiting for entry fill
+        if t["state"] == "PENDING":
+            if t["mode"] == "paper":
+                if not self._exchange_open(t["exchange"]):
+                    t["watch"] = {"status": "market closed - paper order will fill at open if price allows", "reasons": []}
+                elif ltp and (ltp <= t["entry_limit"] if sgn > 0 else ltp >= t["entry_limit"]):
+                    t["entry_price"] = round(min(ltp, t["entry_limit"]) if sgn > 0 else max(ltp, t["entry_limit"]), 2)
+                    self._opened(t)
+            else:
+                o = self._order(t.get("entry_order_id"))
+                st = (o.get("status") or o.get("orderstatus") or "").lower()
+                if st == "complete":
+                    t["entry_price"] = float(o.get("averageprice") or t["entry_limit"])
+                    self._opened(t)
+                elif st in ("rejected", "cancelled"):
+                    t["state"] = "REJECTED" if st == "rejected" else "CANCELLED"
+                    self._note(t, f"Entry {st}: {o.get('text', '')}")
+            return
+
+        # 2) real exit order in progress
+        if t["state"] == "EXITING":
+            o = self._order(t.get("exit_order_id"))
+            st = (o.get("status") or o.get("orderstatus") or "").lower()
+            if st == "complete":
+                self._close(t, float(o.get("averageprice") or ltp), t.get("exit_reason", "exit"))
+            elif st in ("rejected", "cancelled") or (st == "open" and time.time() - t.get("exit_sent_at", 0) > 45):
+                if st == "open":
+                    try:
+                        self.get_client().cancel_order(t["exit_order_id"])
+                    except Exception:
+                        pass
+                self._note(t, f"Exit order {st or 'stuck'}, re-sending at new price")
+                t["state"] = "OPEN"
+                self._exit(t, t.get("exit_reason", "exit"), ltp)
+            return
+
+        if t["state"] != "OPEN" or not ltp:
+            return
+        t["pnl"], t["pnl_pct"] = self._pnl(t, ltp)
+        t["peak_pct"] = max(t.get("peak_pct", 0), t["pnl_pct"])
+        if t.get("pending_exit") and self._exchange_open(t["exchange"]):
+            self._exit(t, t.pop("pending_exit"), ltp)
+            return
+
+        # 3) target
+        if t.get("target"):
+            if t["mode"] == "paper":
+                if t.get("auto_target") and (ltp >= t["target"] if sgn > 0 else ltp <= t["target"]):
+                    self._close(t, t["target"], "target hit")
+                    return
+            elif t.get("target_order_id"):
+                o = self._order(t["target_order_id"])
+                st = (o.get("status") or o.get("orderstatus") or "").lower()
+                if st == "complete":
+                    self._close(t, float(o.get("averageprice") or t["target"]), "target hit")
+                    return
+                if st in ("rejected", "cancelled") and t.get("target_state") == "open":
+                    t["target_state"] = st
+                    self._note(t, f"Target order {st}: {o.get('text', '')}")
+
+        # 4) intraday square-off before the exchange closes
+        now = now_ist().time()
+        close_at = dtime(23, 15) if t["exchange"] == "MCX" else dtime(15, 15)
+        if t["product"] == "INTRADAY" and now >= close_at and self._exchange_open(t["exchange"]):
+            self._exit(t, "intraday square-off before close", ltp)
+            return
+
+        # 5) break-even protection once the trade has moved 1R in our favour
+        e = t["entry_price"]
+        if t.get("soft_stop") and not t.get("be_moved"):
+            risk = abs(e - t["soft_stop"])
+            if risk and (ltp - e) * sgn >= risk:
+                t["soft_stop"] = e
+                t["be_moved"] = True
+                self._note(t, "Moved soft stop to entry (break-even) after a 1R move")
+
+        # 6) smart stop
+        if not t.get("smart_stop"):
+            t["watch"] = {"status": "monitoring off", "reasons": []}
+            return
+        loss_pct = -t["pnl_pct"]
+        if loss_pct >= t["max_loss_pct"]:
+            self._exit(t, f"max loss {t['max_loss_pct']}% reached (now -{loss_pct:.1f}%)", ltp)
+            return
+        below = t.get("soft_stop") and ((ltp < t["soft_stop"]) if sgn > 0 else (ltp > t["soft_stop"]))
+        if not below:
+            t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]}
+            return
+        verdict, reasons = self._diagnose(t)
+        t["watch"] = {"status": f"WATCHING: {verdict}", "reasons": reasons,
+                      "since": t.get("watch", {}).get("since") or now_ist().strftime("%H:%M")}
+        if verdict == "REAL BAD NEWS" and t.get("exit_on_bad_news"):
+            self._exit(t, "real negative news while below stop", ltp)
+            return
+        ai = t.get("ai") or {}
+        if self.analyst and self.analyst.enabled and time.time() - (ai.get("at") or 0) > 600 and t["id"] not in self._ai_busy:
+            self._ai_busy.add(t["id"])
+            threading.Thread(target=self._ask_ai, args=(t["id"], verdict, reasons), daemon=True).start()
+        if t.get("ai_exit") and ai.get("decision") == "EXIT" and (ai.get("confidence") or 0) >= 70 \
+                and time.time() - (ai.get("at") or 0) < 900:
+            self._exit(t, f"Claude advised exit: {ai.get('reason', '')}", ltp)
+
+    def _opened(self, t: dict) -> None:
+        t["state"] = "OPEN"
+        t["opened"] = now_ist().strftime("%H:%M:%S")
+        self._note(t, f"Entry filled @ {t['entry_price']}")
+        if t.get("auto_target") and t.get("target"):
+            if t["mode"] == "paper":
+                self._note(t, f"Paper target {t['target']} active")
+            else:
+                side = "SELL" if t["side"] == "BUY" else "BUY"
+                oid, err = self.get_client().place_limit_order(t["symbol"], t["token"], t["exchange"], side,
+                                                               t["qty"], t["target"], t["product"])
+                if oid:
+                    t.update(target_order_id=oid, target_state="open")
+                    self._note(t, f"Target LIMIT {side} @ {t['target']} placed (order {oid})")
+                else:
+                    self._note(t, f"Target order rejected: {err}")
+
+    def _diagnose(self, t: dict) -> tuple[str, list[str]]:
+        """Why is it falling? Real news, whole market, or a likely shakeout/manipulation?"""
+        payload = self.get_payload() or {}
+        rows = (payload.get("recommendations") or {}).get("all", [])
+        row = next((r for r in rows if r.get("key") == t.get("key")), None) or \
+            next((r for r in rows if (r.get("order") or {}).get("token") == t["token"]), None)
+        w = (row or {}).get("why") or {}
+        news = row.get("news", 0) if row else 0
+        mc = self.market_change
+        reasons = [f"Down {abs(t['pnl_pct']):.1f}% from entry. Will exit at -{t['max_loss_pct']}% (max loss you set)."]
+        if mc is not None:
+            reasons.append(f"Nifty today: {mc:+.2f}%")
+        bad = [n for n in w.get("news", []) if n.get("sentiment", 0) < -0.2]
+        if news <= -0.3 or bad:
+            if bad:
+                reasons.append(f"Trusted negative news: {bad[0]['title']} ({bad[0]['source']})")
+            return "REAL BAD NEWS", reasons
+        if mc is not None and mc <= -0.7 * self._sign(t):
+            reasons.append("The whole market is moving against this trade, not just this stock.")
+            return "MARKET-WIDE MOVE", reasons
+        if w.get("fake") or w.get("fake_summary"):
+            reasons.append("Fake / manipulative posts found about this name. The drop has no trusted news behind it.")
+            return "POSSIBLE MANIPULATION", reasons
+        reasons.append("No real news and the market is calm: looks like a normal pullback or a stop-hunt. Holding.")
+        return "NO-NEWS PULLBACK", reasons
+
+    def _ask_ai(self, trade_id: str, verdict: str, reasons: list[str]) -> None:
+        try:
+            t = self._get(trade_id)
+            payload = self.get_payload() or {}
+            row = next((r for r in (payload.get("recommendations") or {}).get("all", []) if r.get("key") == t.get("key")), {})
+            ctx = {"diagnosis": verdict, "reasons": reasons, "market_change_pct": self.market_change,
+                   "chart": (row.get("why") or {}).get("chart", [])[:5],
+                   "news": [(n["title"], n["sentiment"]) for n in (row.get("why") or {}).get("news", [])[:4]],
+                   "flagged": [(n["title"], n.get("flags")) for n in (row.get("why") or {}).get("fake", [])[:3]]}
+            res = self.analyst.watch(t, ctx)
+            if res:
+                with self.lock:
+                    t["ai"] = res
+                    self._note(t, f"Claude says {res['decision']} ({res['confidence']}%): {res['reason']}")
+                    self._save()
+        finally:
+            self._ai_busy.discard(trade_id)
+
+    # ---- journal stats ------------------------------------------------------------
+    def stats(self) -> dict:
+        out = {}
+        for mode in ("paper", "real"):
+            closed = [t for t in self.state["trades"] if t["mode"] == mode and t["state"] == "CLOSED"]
+            wins = [t for t in closed if (t.get("pnl") or 0) > 0]
+            losses = [t for t in closed if (t.get("pnl") or 0) <= 0]
+            open_ = [t for t in self.state["trades"] if t["mode"] == mode and t["state"] in ("OPEN", "EXITING")]
+            by_cat: dict[str, dict] = {}
+            for t in closed:
+                c = by_cat.setdefault(t["kind"], {"trades": 0, "wins": 0, "pnl": 0.0})
+                c["trades"] += 1; c["wins"] += (t.get("pnl") or 0) > 0; c["pnl"] = round(c["pnl"] + (t.get("pnl") or 0), 2)
+            followed = [t for t in closed if (t.get("signal") or {}).get("action") in ("BUY", "SELL")
+                        and t["signal"]["action"] == t["side"]]
+            out[mode] = {
+                "trades": len(closed), "wins": len(wins), "losses": len(losses),
+                "win_rate": round(100 * len(wins) / len(closed), 1) if closed else None,
+                "total_pnl": round(sum(t.get("pnl") or 0 for t in closed), 2),
+                "avg_win": round(sum(t["pnl"] for t in wins) / len(wins), 2) if wins else None,
+                "avg_loss": round(sum(t["pnl"] for t in losses) / len(losses), 2) if losses else None,
+                "unrealized": round(sum(t.get("pnl") or 0 for t in open_), 2),
+                "signal_win_rate": round(100 * sum((t.get("pnl") or 0) > 0 for t in followed) / len(followed), 1) if followed else None,
+                "signal_trades": len(followed), "by_category": by_cat,
+            }
+        return out
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            trades = sorted(self.state["trades"], key=lambda t: t["created"], reverse=True)
+            return {"account": self.account(), "stats": self.stats(),
+                    "open": [t for t in trades if t["state"] not in DONE],
+                    "history": [t for t in trades if t["state"] in DONE][:300]}
