@@ -25,6 +25,7 @@ from trader.ai.analyst import Analyst  # noqa: E402
 from trader.config import ROOT, load_settings  # noqa: E402
 from trader.dashboard.render import page  # noqa: E402
 from trader.pipeline import Pipeline, market_status, now_ist  # noqa: E402
+from trader.sectors.engine import SectorEngine  # noqa: E402
 from trader.trading.manager import TradeManager  # noqa: E402
 
 OUT = ROOT / "data" / "output"
@@ -43,6 +44,12 @@ class State:
         self.status = {"state": "starting", "last_update": None, "last_update_ts": None,
                        "next_update_ts": None, "last_error": None, "market": market_status()}
         self.wake = threading.Event()
+        self.analysis_json = b"null"
+        self.analysis_status = {"state": "starting", "last_error": None, "next_ts": None}
+        self.analysis_wake = threading.Event()
+        al = ROOT / "data" / "analysis" / "sectors_latest.json"
+        if al.exists():
+            self.analysis_json = al.read_bytes()
         latest = OUT / "signals_latest.json"
         if latest.exists():                      # show the last result immediately after a restart
             try:
@@ -86,6 +93,35 @@ def loop(state: State, settings: dict, pipe: Pipeline, log) -> None:
         state.wake.clear()
 
 
+def analysis_loop(state: State, settings: dict, eng: SectorEngine, log) -> None:
+    """Sector analysis (Analysis tab). Slow-moving, so it runs every few hours."""
+    cfg = settings.get("analysis", {}) or {}
+    time.sleep(20)                                   # let the first trading cycle start first
+    while True:
+        state.analysis_status["state"] = "updating"
+        try:
+            p = state.payload or {}
+            held = [h["key"] for h in (p.get("recommendations") or {}).get("holdings", [])]
+            if not held:
+                held = [str(h.get("tradingsymbol", "")).replace("-EQ", "").replace("-BE", "")
+                        for h in (eng.cache.get("holdings_latest") or [])]
+            res = eng.run(holdings=[h for h in held if h])
+            data = json.dumps(res, default=str).encode()
+            with state.lock:
+                state.analysis_json = data
+            state.analysis_status.update(state="live", last_error=None)
+            log(f"Sector analysis done in {res['seconds']}s (news archive: {res['archive'].get('articles', 0)} articles)")
+            left = res["archive"].get("backfill_left", 0)
+        except Exception as e:
+            left = 0
+            state.analysis_status.update(state="error", last_error=f"{now_ist():%I:%M %p}: {e}")
+            log(f"Sector analysis failed: {e}\n{traceback.format_exc()}")
+        wait = 600 if left else 3600 * float(cfg.get("refresh_hours", 6))
+        state.analysis_status["next_ts"] = time.time() + wait
+        state.analysis_wake.wait(wait)
+        state.analysis_wake.clear()
+
+
 def monitor(tm: TradeManager, settings: dict, log) -> None:
     every = float((settings.get("trading") or {}).get("monitor_seconds", 15))
     while True:
@@ -115,6 +151,11 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 with state.lock:
                     body = state.payload_json
                 self._send(200, body, "application/json")
+            elif self.path.startswith("/api/analysis"):
+                with state.lock:
+                    body = state.analysis_json
+                self._send(200, b'{"status":' + json.dumps(state.analysis_status).encode() + b',"data":' + body + b'}',
+                           "application/json")
             elif self.path.startswith("/api/status"):
                 self._send(200, json.dumps(state.status, default=str).encode(), "application/json")
             elif self.path.startswith("/api/trades"):
@@ -141,6 +182,9 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
             try:
                 if self.path.startswith("/api/refresh"):
                     state.wake.set()
+                    res = {"ok": True}
+                elif self.path.startswith("/api/analysis/refresh"):
+                    state.analysis_wake.set()
                     res = {"ok": True}
                 elif not allow_orders:
                     raise ValueError("Orders are disabled when the dashboard is opened from another device")
@@ -183,8 +227,12 @@ def main() -> int:
     analyst = Analyst(settings, log=log)
     log(f"Claude analyst: {'ON (' + analyst.model + ')' if analyst.enabled else 'off (no ANTHROPIC_API_KEY)'}")
     pipe = Pipeline(settings, offline="--offline" in sys.argv, log=log, analyst=analyst)
+    eng = SectorEngine(settings, ROOT, pipe.cache, analyst=analyst, log=log)
+    pipe.archive = eng.archive                   # every article the dashboard reads is archived
     tm = TradeManager(settings, ROOT / "data" / "trades", lambda: pipe.client, lambda: state.payload, analyst, log)
     threading.Thread(target=loop, args=(state, settings, pipe, log), daemon=True).start()
+    if not pipe.offline:
+        threading.Thread(target=analysis_loop, args=(state, settings, eng, log), daemon=True).start()
     threading.Thread(target=monitor, args=(tm, settings, log), daemon=True).start()
     token = secrets.token_hex(16)
     allow_orders = host in ("127.0.0.1", "localhost") or bool((settings.get("trading") or {}).get("allow_remote_orders"))

@@ -87,6 +87,7 @@ class Pipeline:
         self.login_date = None
         self.need_login = True
         self.last_news_at = 0.0
+        self.archive = None          # NewsArchive, set by serve.py: keeps every article read
 
     # ---- session ------------------------------------------------------------
     def ensure_login(self) -> None:
@@ -234,6 +235,11 @@ class Pipeline:
             keys = [u.key for u in universe] + ["WORLD"]
             tag_symbols(articles, compile_matchers({u.key: u.aliases for u in universe}))
             sym_news, trusted, flagged = score_symbols(articles, RuleBasedFilter(), keys)
+            if self.archive is not None:
+                try:
+                    self.archive.add(articles)
+                except Exception as e:
+                    warnings.append(f"News archive: {e}")
             world_score = sym_news["WORLD"].news_score
             nifty_score = sym_news["NIFTY"].news_score if "NIFTY" in sym_news else 0.0
             market_news = 0.6 * nifty_score + 0.4 * world_score

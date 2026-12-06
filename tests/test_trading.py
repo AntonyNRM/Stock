@@ -1,3 +1,4 @@
+from datetime import datetime
 """Trade manager: paper + real flows with a fake broker (no network, no real orders)."""
 import pytest
 
@@ -47,6 +48,7 @@ ORDER = {"kind": "stock", "symbol": "RELIANCE-EQ", "token": "2885", "exchange": 
 
 def make(tmp_path, monkeypatch, allow_live=False, payload=None):
     monkeypatch.setattr(M, "market_status", lambda *a: OPEN)
+    monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 11, 0, tzinfo=M.IST))   # mid-session
     b = FakeBroker()
     settings = {"trading": {"allow_live": allow_live, "daily_max_loss_inr": 500, "max_open_trades": 3}}
     tm = M.TradeManager(settings, tmp_path, lambda: b, lambda: payload or {}, None, log=lambda m: None)

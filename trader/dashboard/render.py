@@ -19,20 +19,20 @@ def render(payload: dict, path: str | Path) -> Path:
 
 
 TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Trading Signals</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--ink:#111827;--mute:#6b7280;--line:#e5e7eb;--buy:#15803d;--buybg:#dcfce7;--sell:#b91c1c;--sellbg:#fee2e2;--wait:#4b5563;--waitbg:#f3f4f6;--warn:#92400e;--warnbg:#fef3c7;--accent:#1d4ed8;--holdbg:#dbeafe;--hold:#1e40af}
+:root{--bg:#efe7da;--card:#faf5ec;--ink:#3a3027;--mute:#857868;--line:#e2d8c6;--buy:#3d7a36;--buybg:#e2ecd3;--sell:#a33b2b;--sellbg:#f5ddd2;--wait:#6b5f52;--waitbg:#ece3d4;--warn:#92400e;--warnbg:#f6e6c0;--accent:#a4562a;--holdbg:#e7e9d3;--hold:#5b6b3a}
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
 header{background:var(--card);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
 h1{font-size:18px;margin:0}.sub{color:var(--mute);font-size:12px}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}.paper{background:var(--warnbg);color:var(--warn)}
 .status{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--mute)}
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px;vertical-align:middle}
-.live{background:#16a34a;box-shadow:0 0 0 3px #dcfce7}.updating{background:#f59e0b;animation:pulse 1s infinite}.error{background:#dc2626}.static,.starting{background:#9ca3af}
+.live{background:#5a9a4a;box-shadow:0 0 0 3px #e2ecd3}.updating{background:#f59e0b;animation:pulse 1s infinite}.error{background:#c0503a}.static,.starting{background:#b0a493}
 @keyframes pulse{50%{opacity:.35}}
-button.btn{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:5px 10px;font:inherit;font-size:12px;cursor:pointer}button.btn:hover{background:#f3f4f6}
+button.btn{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:5px 10px;font:inherit;font-size:12px;cursor:pointer}button.btn:hover{background:#ece3d4}
 nav{display:flex;gap:2px;padding:0 24px;background:var(--card);border-bottom:1px solid var(--line);overflow-x:auto}
 nav button{border:0;background:none;padding:12px 13px;font:inherit;color:var(--mute);cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
 nav button.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
@@ -45,22 +45,22 @@ h2{font-size:15px;margin:22px 0 8px}section>h2:first-child,section>div:first-chi
 .tile .k{color:var(--mute);font-size:12px}.tile .v{font-size:18px;font-weight:600;margin-top:4px}.tile .d{font-size:12px;color:var(--mute);margin-top:2px}
 table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 th,td{padding:9px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--mute);background:#fafafa;font-weight:600}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:var(--mute);background:#f3ebde;font-weight:600}
 td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}th.n{text-align:right}
-tr.row{cursor:pointer}tr.row:hover td{background:#f9fafb}
-tr.det td{background:#fbfbfc;padding:12px}tr.det{display:none}tr.det.open{display:table-row}
+tr.row{cursor:pointer}tr.row:hover td{background:#f4ecdf}
+tr.det td{background:#f6efe3;padding:12px}tr.det{display:none}tr.det.open{display:table-row}
 .act{font-weight:700;font-size:11px;padding:3px 8px;border-radius:6px;display:inline-block;min-width:44px;text-align:center;white-space:nowrap}
 .BUY{background:var(--buybg);color:var(--buy)}.SELL{background:var(--sellbg);color:var(--sell)}.WAIT,.HOLD{background:var(--waitbg);color:var(--wait)}.HOLDX{background:var(--holdbg);color:var(--hold)}
 .what{font-weight:600}.plain{color:var(--mute);font-size:12px;margin-top:2px}
-.vline{font-size:12px;margin-top:4px;color:#374151}.vline b{color:var(--accent);font-weight:600;cursor:pointer}
+.vline{font-size:12px;margin-top:4px;color:#4a3f35}.vline b{color:var(--accent);font-weight:600;cursor:pointer}
 .strip{display:flex;gap:2px}.strip span{width:20px;height:15px;border-radius:3px;display:inline-block}
 .striph{display:flex;gap:2px;font-size:9px;color:var(--mute);text-transform:none;letter-spacing:0}.striph span{width:20px;text-align:center}
 .conf{display:inline-block;width:42px;height:6px;background:var(--line);border-radius:3px;vertical-align:middle;margin-right:6px}.conf i{display:block;height:100%;border-radius:3px;background:var(--accent)}
 .why{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px}
 .box{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .box h4{margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.03em;color:var(--mute)}
-.box.verdict{grid-column:1/-1;border-color:#bfdbfe;background:#f8fbff}.box.verdict p{margin:0;font-weight:500}
-.box.fake{border-color:#fde68a;background:#fffdf5}
+.box.verdict{grid-column:1/-1;border-color:#e3cfa8;background:#f8f0e0}.box.verdict p{margin:0;font-weight:500}
+.box.fake{border-color:#ecd39a;background:#fbf3e2}
 .box ul{margin:0;padding-left:16px}.box li{margin:3px 0}
 .box a{color:var(--ink)}.empty-s{color:var(--mute);font-size:12px}
 .flag{color:var(--warn)}
@@ -76,25 +76,33 @@ tr.det td{background:#fbfbfc;padding:12px}tr.det{display:none}tr.det.open{displa
 .tools input,.tools select{padding:7px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;background:var(--card)}
 .warnbox{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:10px 12px;font-size:13px;margin-bottom:14px}
 .cols{display:grid;grid-template-columns:2fr 1fr;gap:16px}@media(max-width:1000px){.cols{grid-template-columns:1fr}}
-.acct{display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--mute);padding:8px 24px;background:#fbfbfc;border-bottom:1px solid var(--line)}
-.acct b{color:var(--ink)}.kill{border:1px solid #fca5a5;color:var(--sell);background:#fff}.kill.on{background:var(--sell);color:#fff;border-color:var(--sell)}
+.acct{display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--mute);padding:8px 24px;background:#f6efe3;border-bottom:1px solid var(--line)}
+.acct b{color:var(--ink)}.kill{border:1px solid #e3a993;color:var(--sell);background:#faf5ec}.kill.on{background:var(--sell);color:#faf5ec;border-color:var(--sell)}
 .tb{display:grid;grid-template-columns:1fr 1fr;gap:3px;min-width:138px}
-.tb button{border:1px solid var(--line);background:#fff;border-radius:6px;font:inherit;font-size:11px;padding:3px 6px;cursor:pointer;white-space:nowrap}
-.tb .rb{color:var(--buy);border-color:#86efac}.tb .rs{color:var(--sell);border-color:#fca5a5}.tb .pb,.tb .ps{color:#475569;border-style:dashed}
+.tb button{border:1px solid var(--line);background:#faf5ec;border-radius:6px;font:inherit;font-size:11px;padding:3px 6px;cursor:pointer;white-space:nowrap}
+.tb .rb{color:var(--buy);border-color:#b5cf9c}.tb .rs{color:var(--sell);border-color:#e3a993}.tb .pb,.tb .ps{color:#6b5f52;border-style:dashed}
 .tb button:disabled{opacity:.35;cursor:not-allowed}
-.modal{position:fixed;inset:0;background:rgba(17,24,39,.45);display:none;align-items:flex-start;justify-content:center;padding-top:6vh;z-index:9}.modal.on{display:flex}
-.ticket{background:#fff;border-radius:12px;width:min(560px,94vw);max-height:88vh;overflow:auto;box-shadow:0 20px 50px rgba(0,0,0,.25)}
-.ticket .hd{padding:14px 18px;font-weight:700;font-size:15px;border-bottom:1px solid var(--line)}.ticket .hd.real{background:var(--sellbg);color:var(--sell)}.ticket .hd.paper{background:#f1f5f9}
+.modal{position:fixed;inset:0;background:rgba(58,48,39,.45);display:none;align-items:flex-start;justify-content:center;padding-top:6vh;z-index:9}.modal.on{display:flex}
+.ticket{background:#faf5ec;border-radius:12px;width:min(560px,94vw);max-height:88vh;overflow:auto;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.ticket .hd{padding:14px 18px;font-weight:700;font-size:15px;border-bottom:1px solid var(--line)}.ticket .hd.real{background:var(--sellbg);color:var(--sell)}.ticket .hd.paper{background:#ece3d4}
 .ticket .bd{padding:14px 18px;display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
 .ticket label{font-size:12px;color:var(--mute);display:block}.ticket input[type=number],.ticket select{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:8px;font:inherit;margin-top:3px}
 .ticket .full{grid-column:1/-1}.ticket .chk{display:flex;gap:8px;align-items:flex-start;font-size:13px;color:var(--ink)}.ticket .chk input{margin-top:3px}
-.ticket .sum{background:#f8fafc;border-radius:8px;padding:10px 12px;font-size:13px}.ticket .ft{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-end;align-items:center}
+.ticket .sum{background:#f3ebde;border-radius:8px;padding:10px 12px;font-size:13px}.ticket .ft{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-end;align-items:center}
 .ticket .err{color:var(--sell);font-size:13px;margin-right:auto}
-.btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}.btn.danger{background:var(--sell);color:#fff;border-color:var(--sell)}
-.mode{font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px}.mode.paper{background:#e2e8f0;color:#334155}.mode.real{background:var(--sellbg);color:var(--sell)}
+.btn.primary{background:var(--accent);color:#faf5ec;border-color:var(--accent)}.btn.danger{background:var(--sell);color:#faf5ec;border-color:var(--sell)}
+.mode{font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px}.mode.paper{background:#e2d8c6;color:#4a3f35}.mode.real{background:var(--sellbg);color:var(--sell)}
 .lossbar{width:90px;height:6px;background:var(--line);border-radius:3px;display:inline-block;vertical-align:middle}.lossbar i{display:block;height:100%;border-radius:3px}
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:800px){.stats{grid-template-columns:1fr}}
-.box.ai{border-color:#c7d2fe;background:#f8f9ff}
+.box.ai{border-color:#dcc7b0;background:#f6eee4}
+.hz{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-bottom:12px}.hz button{border:0;background:#faf5ec;padding:6px 14px;font:inherit;cursor:pointer}.hz button.on{background:var(--accent);color:#faf5ec}
+.sc{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+.scard{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}.scard h3{margin:0 0 4px;font-size:14px;display:flex;justify-content:space-between;gap:8px}
+.scard ul{margin:6px 0 0;padding-left:16px;font-size:12px;color:#4a3f35}.scard li{margin:2px 0}
+.lb{font-size:11px;font-weight:700;padding:2px 7px;border-radius:5px;white-space:nowrap}
+.lb.Strong{background:#d3e5bf;color:#2f5a2a}.lb.Good{background:var(--buybg);color:var(--buy)}.lb.Neutral{background:var(--waitbg);color:var(--wait)}.lb.Weak{background:#f6e0c8;color:#9a3412}.lb.Avoid{background:var(--sellbg);color:var(--sell)}
+.heat td{padding:4px 3px;text-align:center;font-size:11px;min-width:34px}.heat td.nm{text-align:left;white-space:nowrap;font-size:12px;padding-left:8px}
+.eff{font-size:11px;font-variant-numeric:tabular-nums;color:var(--mute)}
 </style></head><body>
 <header><div><h1>Trading Signals</h1><div class="status" id="status"></div></div>
 <div><span class="sub">Signals, not guarantees. Paper-trade first. Always respect the max loss.</span></div></header>
@@ -110,7 +118,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const num=(v,d=2)=>v==null||v===''?'–':Number(v).toLocaleString('en-IN',{maximumFractionDigits:d});
 const inr=v=>v==null?'–':'₹'+num(v,0);
 const pct=v=>v==null?'–':`<span class="${v>=0?'up':'down'}">${v>=0?'+':''}${num(v,1)}%</span>`;
-const color=s=>{if(s==null)return '#e5e7eb';const a=Math.min(1,Math.abs(s)*1.4);return s>=0?`rgba(21,128,61,${.15+a*.85})`:`rgba(185,28,28,${.15+a*.85})`};
+const color=s=>{if(s==null)return '#e2d8c6';const a=Math.min(1,Math.abs(s)*1.4);return s>=0?`rgba(61,122,54,${.15+a*.85})`:`rgba(163,59,43,${.15+a*.85})`};
 const strip=tf=>'<div class="strip">'+TFS.map(t=>`<span title="${t}: ${tf&&tf[t]!=null?tf[t]:'n/a'}" style="background:${color(tf?tf[t]:null)}"></span>`).join('')+'</div>';
 const striph='<div class="striph">'+TFS.map(t=>`<span>${t}</span>`).join('')+'</div>';
 const vcls=v=>/SELL|BOOK PROFIT/.test(v)?'SELL':/BUY|AVERAGE/.test(v)?'BUY':/STOP|PARTIAL/.test(v)?'HOLDX':v==='HOLD'?'HOLDX':v;
@@ -139,7 +147,7 @@ const C={act:{h:'Action',f:r=>act(r.action)},
  entry:{h:'Entry',n:1,f:r=>num(r.entry)},stop:{h:'Stop-loss',n:1,f:r=>num(r.stop)},target:{h:'Target',n:1,f:r=>num(r.target)},
  conf:{h:'Confidence',f:r=>conf(r.confidence)},tf:{h:striph,f:r=>strip(r.timeframes)}};
 C.trade={h:'Trade',f:r=>tradeBtns(r)};
-const TABS=[["overview","Overview"],["positions","Positions"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["options","Options"],["news","News"],["all","All data"]];
+const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["options","Options"],["news","News"],["all","All data"]];
 function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
  if(!ST){el.innerHTML='<span><span class="dot starting"></span>Connecting…</span>';return}
@@ -161,6 +169,7 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  <div class="cols"><div><h2>Top signals in each category</h2><p class="note">Click a row for all the reasons.</p>`+
  table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2)],[C.act,C.what,C.entry,C.stop,C.target,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
  `</div><div>${D.ai&&D.ai.market_view?`<h2>Claude's market view</h2><div class="item">${esc(D.ai.market_view)}</div>`:''}<h2>World events now</h2><p class="note">These move the whole market.</p>${world.length?world.map(n=>`<div class="item">${link(n)}<div class="meta">${esc(n.source)} · ${n.age_h}h ago · ${sent(n.sentiment)}</div></div>`).join(''):'<div class="empty">No major world news picked up.</div>'}</div></div></section>`;
+ M+=`<section id="analysis"><div id="ana"><div class="empty">Loading sector analysis…</div></div></section>`;
  M+=`<section id="positions"><div id="pos"></div></section><section id="journal"><div id="jrn"></div></section>`;
  M+=`<section id="holdings"><h2>My holdings: hold, sell, buy more or average down</h2><p class="note">From your Angel One account. Updated every cycle. Click a row for the full reasons.</p>`+
  table('h',H,[{h:'Verdict',f:r=>act(r.verdict)},{h:'Stock · why',f:r=>`<div class="what">${esc(r.key)}</div><div class="plain">${esc(r.plain)}</div><div class="vline"><b>Show all reasons ▾</b></div>`},{h:'Qty',n:1,f:r=>r.qty},{h:'Avg',n:1,f:r=>num(r.avg)},{h:'Now',n:1,f:r=>num(r.ltp)},{h:'P&L',n:1,f:r=>inr(r.pnl)+'<br>'+pct(r.pnl_pct)},{h:'Stop-loss',n:1,f:r=>num(r.stop)},
@@ -186,7 +195,7 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
   const rows=R.all.filter(r=>(!q||r.key.includes(q))&&(!c||r.category===c)&&(!a||r.action===a)).sort((x,y)=>y.score-x.score);
   document.getElementById('alltbl').innerHTML=table('a',rows,[{h:'Name',f:r=>`<b>${esc(r.name)}</b><div class="sub">${r.category}</div>`},{h:'Price',n:1,f:r=>num(r.price)},C.act,{h:'Score',n:1,f:r=>r.score},{h:'Chart',n:1,f:r=>r.tech},{h:'News',n:1,f:r=>r.news+` <span class="sub">(${r.news_count})</span>`},{h:'Social',n:1,f:r=>r.social+` <span class="sub">(${r.social_count})</span>`},C.trade,C.tf],'Nothing matches.')}
  ['q','cat','ac'].forEach(id=>document.getElementById(id).addEventListener('input',drawAll));drawAll();
- drawTrades();showTab(tab)}
+ drawTrades();drawAnalysis();showTab(tab)}
 function showTab(t){tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
 document.addEventListener('click',e=>{const nb=e.target.closest('nav button');if(nb){showTab(nb.dataset.t);return}
  if(e.target.closest('a,button,input,select'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
@@ -248,7 +257,7 @@ function drawTrades(){if(!TR)return;const A=TR.account,S=TR.stats;const el=docum
   pos.innerHTML=`<h2>Open trades (${rows.length})</h2><p class="note">Checked every 15 seconds. The smart stop exits at your max loss %, and explains every drop.</p>`+(rows.length?`<table><thead><tr><th>Mode</th><th>Trade</th><th class="n">Entry</th><th class="n">Now</th><th class="n">P&L</th><th>Loss vs max</th><th class="n">Target</th><th class="n">Soft stop</th><th>Status · why</th><th></th></tr></thead><tbody>`+
   rows.map(t=>{const lp=Math.max(0,-t.pnl_pct),w=Math.min(100,lp/t.max_loss_pct*100);return `<tr><td><span class="mode ${t.mode}">${t.mode.toUpperCase()}</span></td><td><b>${esc(t.side)} ${esc(t.symbol)}</b><div class="sub">${t.qty} qty · ${esc(t.product)} · ${esc(t.state)}</div></td>
   <td class="n">${num(t.entry_price||t.entry_limit)}</td><td class="n">${num(t.ltp)}</td><td class="n">${inr(t.pnl)}<br>${pct(t.pnl_pct)}</td>
-  <td><span class="lossbar"><i style="width:${w}%;background:${w>66?'#dc2626':w>33?'#f59e0b':'#16a34a'}"></i></span><div class="sub">-${num(lp,1)}% of max ${t.max_loss_pct}%</div></td>
+  <td><span class="lossbar"><i style="width:${w}%;background:${w>66?'#c0503a':w>33?'#f59e0b':'#5a9a4a'}"></i></span><div class="sub">-${num(lp,1)}% of max ${t.max_loss_pct}%</div></td>
   <td class="n">${num(t.target)}</td><td class="n">${num(t.soft_stop)}</td>
   <td><b>${esc(t.watch&&t.watch.status)}</b>${(t.watch&&t.watch.reasons||[]).map(x=>`<div class="sub">${esc(x)}</div>`).join('')}${t.ai?`<div class="sub"><b>Claude:</b> ${esc(t.ai.decision)} (${t.ai.confidence}%) ${esc(t.ai.reason)}</div>`:''}<div class="sub" style="margin-top:4px">${(t.log||[]).slice(-2).map(l=>esc(l.t+' '+l.msg)).join('<br>')}</div></td>
   <td><button class="btn" onclick="editTrade('${t.id}')">Edit</button> <button class="btn danger" onclick="exitTrade('${t.id}')">Exit now</button></td></tr>`}).join('')+'</tbody></table>':'<div class="empty">No open trades. Use the Buy / Sell / Paper Buy / Paper Sell buttons next to any signal.</div>')}
@@ -258,7 +267,48 @@ function drawTrades(){if(!TR)return;const A=TR.account,S=TR.stats;const el=docum
   <div class="d">${Object.entries(x.by_category).map(([k,v])=>`${k}: ${v.trades} trades, ${inr(v.pnl)}`).join(' · ')}</div></div>`;
   j.innerHTML=`<h2>How well is it working?</h2><p class="note">Paper and real are kept separate. <a href="/api/journal.csv">Download the journal (CSV)</a></p><div class="stats">${card('paper',S.paper)}${card('real',S.real)}</div><h2>Closed trades</h2>`+
   (TR.history.length?`<table><thead><tr><th>When</th><th>Mode</th><th>Trade</th><th class="n">Entry</th><th class="n">Exit</th><th class="n">P&L</th><th>Why it closed</th><th>Signal</th></tr></thead><tbody>`+TR.history.map(t=>`<tr><td>${esc(t.created)}<div class="sub">${esc(t.closed||'')}</div></td><td><span class="mode ${t.mode}">${t.mode.toUpperCase()}</span></td><td><b>${esc(t.side)} ${esc(t.symbol)}</b><div class="sub">${t.qty} qty · ${esc(t.state)}</div></td><td class="n">${num(t.entry_price)}</td><td class="n">${num(t.exit_price)}</td><td class="n">${inr(t.pnl)}<br>${pct(t.pnl_pct)}</td><td class="sub">${esc(t.exit_reason||(t.log&&t.log.length?t.log[t.log.length-1].msg:''))}</td><td class="sub">${esc((t.signal||{}).action||'')} ${(t.signal||{}).confidence!=null?(t.signal.confidence+'%'):''}</td></tr>`).join('')+'</tbody></table>':'<div class="empty">No closed trades yet.</div>')}}
+let AN=null,ANS=null,HZ='2y';const HZS=['2y','3y','5y','10y'];const HZN={'2y':'2 years','3y':'3 years','5y':'5 years','10y':'10 years'};
+const lb=l=>`<span class="lb ${l}">${l}</span>`;const sc=v=>v==null?'–':(v>=0?'+':'')+Number(v).toFixed(2);
+const heat=v=>{if(v==null)return '#ece3d4';const a=Math.min(1,Math.abs(v)*2);return v>=0?`rgba(61,122,54,${.1+a*.75})`:`rgba(163,59,43,${.1+a*.75})`};
+async function pollAnalysis(){if(!LIVE)return;try{const j=await (await fetch('/api/analysis',{cache:'no-store'})).json();const ch=!AN||!j.data||j.data.generated_ts!==AN.generated_ts;ANS=j.status;if(j.data)AN=j.data;if(ch)drawAnalysis()}catch(e){}}
+function sectorDetail(s){let h='<div class="why">';
+ h+=`<div class="box verdict"><h4>Outlook</h4>${HZS.map(z=>`<div style="margin:3px 0"><b>${HZN[z]}:</b> ${lb(s.labels[z])} score ${sc(s.scores[z])}</div>`).join('')}<div class="sub" style="margin-top:6px">Why it can do well: ${esc(s.thesis)}</div><div class="sub">Main risks: ${esc(s.risks)}</div><div class="sub">Stocks used for this sector: ${s.reps.map(esc).join(', ')}</div></div>`;
+ if(s.ai)h+=`<div class="box ai"><h4>Claude's view</h4><div>${esc(s.ai.thesis)}</div><div class="sub" style="margin-top:4px">Risks: ${esc(s.ai.risks)}</div><div class="sub">Claude's scores: 2y ${sc(s.ai.s2)} · 3y ${sc(s.ai.s3)} · 5y ${sc(s.ai.s5)} · 10y ${sc(s.ai.s10)}</div></div>`;
+ h+=`<div class="box"><h4>Why (${HZN[HZ]} view, biggest effect first)</h4><ul>${(s.reasons[HZ]||[]).map(r=>`<li>${esc(r.text)} <span class="eff">${r.effect>=0?'+':''}${r.effect.toFixed(2)}</span></li>`).join('')}</ul></div>`;
+ h+=`<div class="box"><h4>Latest news (last 30 days)</h4>${list(s.news,n=>`<li>${link(n)} <span class="sub">${esc(n.source)} · ${esc(n.date)}</span> ${sent(n.sentiment)}</li>`,'No trusted sector news in the last 30 days yet.')}</div>`;
+ h+=`<div class="box" style="grid-column:1/-1"><h4>Month by month: news vs price</h4><table><thead><tr><th>Month</th><th class="n">Articles</th><th class="n">News mood</th><th class="n">Sector return</th><th class="n">Nifty return</th><th>Read</th></tr></thead><tbody>${s.monthly.map(m=>{const rel=m.return!=null&&m.nifty!=null?m.return-m.nifty:null;const agree=m.articles>=3&&rel!=null?((m.mood>0.03&&rel>0)||(m.mood<-0.03&&rel<0)?'news and price agreed':(Math.abs(m.mood)<=0.03?'news neutral':'news and price disagreed')):'';return `<tr><td>${esc(m.month)}</td><td class="n">${m.articles}</td><td class="n">${sent(m.mood*3)} ${sc(m.mood)}</td><td class="n">${pct(m.return)}</td><td class="n">${pct(m.nifty)}</td><td class="sub">${agree}</td></tr>`}).join('')}</tbody></table><div class="sub" style="margin-top:6px">${esc(s.correlation.note)} ${s.correlation.same_month!=null?`(same-month link ${s.correlation.same_month}, next-month link ${s.correlation.next_month??'–'}; 1 = perfect, 0 = none)`:''}</div></div>`;
+ return h+'</div>'}
+function holdAdvice(h,sec){const s2=sec?sec.scores['2y']:null,s5=sec?sec.scores['5y']:null;const weakStock=/SELL|BOOK|STOP/.test(h.verdict||'');
+ if(!sec)return ['HOLD','Sector not known. Follow the stock verdict on the My holdings tab.'];
+ if(s2<=-0.15&&weakStock)return ['SELL',`Weak sector (${sec.labels['2y']} for 2 years) and the stock's own signals are negative.`];
+ if(s2<=-0.15&&s5<=-0.1)return ['SELL',`Sector looks ${sec.labels['2y'].toLowerCase()} for 2 years and ${sec.labels['5y'].toLowerCase()} for 5 years. Consider selling and moving the money to a stronger sector.`];
+ if(s2<=-0.15)return ['REDUCE',`Sector is weak for the next 2 years but better later. Consider selling part.`];
+ if(weakStock&&s5>=0.25)return ['SWITCH',`The sector is strong long-term, but this stock is weak. Consider selling it for a stronger stock in ${sec.name}.`];
+ if(s2>=0.15)return ['HOLD',`Sector is ${sec.labels['2y'].toLowerCase()} for 2 years. Keep holding.`];
+ return ['HOLD','Sector is neutral. Follow the stock verdict.']}
+function drawAnalysis(){const el=document.getElementById('ana');if(!el)return;
+ if(!LIVE){el.innerHTML='<div class="empty">The Analysis tab works in the live dashboard (localhost:8000).</div>';return}
+ if(!AN){el.innerHTML=`<div class="empty">${ANS&&ANS.state==='error'?'Sector analysis failed: '+esc(ANS.last_error):'Building the sector analysis… The first run reads a year of sector news and 5 years of prices, which takes a few minutes. The tab fills in by itself.'}</div>`;return}
+ const S=AN.sectors,A=AN.archive||{},ai=AN.ai||{};let h='';
+ h+=`<div class="tools" style="align-items:center"><span class="sub">Updated ${esc(AN.generated)} · news archive <b>${num(A.articles,0)}</b> articles${A.oldest?' from '+esc(A.oldest)+' to '+esc(A.newest):''}${A.backfill_left?` · still reading older news (${A.backfill_left} month-searches left, the scores firm up as it fills)`:''}${ANS&&ANS.state==='updating'?' · updating now…':''}</span><button class="btn" onclick="api('/api/analysis/refresh').then(()=>{ANS.state='updating';drawAnalysis()})">Re-analyse now</button></div>`;
+ h+=ai.summary?`<div class="item"><b>Claude's market summary:</b> ${esc(ai.summary)}</div>`:`<p class="note">Claude's sector view is ${ai.enabled?'not available yet'+(ai.error?' ('+esc(ai.error)+')':''):'off'}. Scores below use themes, prices, news and company results.</p>`;
+ h+=`<div class="hz">${HZS.map(z=>`<button class="${z===HZ?'on':''}" onclick="HZ='${z}';drawAnalysis()">${HZN[z]}</button>`).join('')}</div>`;
+ const card=k=>{const s=S[k];return `<div class="scard"><h3><span>${esc(s.name)}</span>${lb(s.labels[HZ])}</h3><div class="sub">score ${sc(s.scores[HZ])} · 1y price ${s.raw.mom12_abs!=null?pct(s.raw.mom12_abs):'–'} · news 30d ${sc(s.raw.news30)}</div><ul>${(s.reasons[HZ]||[]).slice(0,3).map(r=>`<li>${esc(r.text)}</li>`).join('')}</ul></div>`};
+ h+=`<div class="cols" style="grid-template-columns:1fr 1fr"><div><h2>Best sectors to invest in · next ${HZN[HZ]}</h2><div class="sc">${AN.best[HZ].map(card).join('')}</div></div><div><h2>Worst sectors · avoid for the next ${HZN[HZ]}</h2><div class="sc">${AN.worst[HZ].map(card).join('')}</div></div></div>`;
+ const H=(D&&D.recommendations.holdings)||[];const hs=AN.holdings_sector||{};
+ const hrows=H.map(r=>{const k=hs[r.key];const sec=k&&S[k];const [adv,why]=holdAdvice(r,sec);return Object.assign({},r,{_sec:sec,_adv:adv,_why:why,_k:k,verdict:/SELL|REDUCE|SWITCH/.test(adv)?'SELL':r.verdict})}).sort((a,b)=>((a._sec?a._sec.scores['2y']:0)-(b._sec?b._sec.scores['2y']:0)));
+ h+=`<h2>Your holdings by sector</h2><p class="note">Weakest sectors first. Use Sell / Paper Sell right here. Real Sell stays disabled until you turn on real trading.</p>`;
+ h+=hrows.length?`<table><thead><tr><th>Advice</th><th>Stock · sector</th><th>2y</th><th>5y</th><th>10y</th><th class="n">Qty</th><th class="n">P&L</th><th>Stock verdict</th><th>Trade</th></tr></thead><tbody>`+hrows.map(r=>`<tr><td>${act(r._adv)}</td><td><b>${esc(r.key)}</b><div class="sub">${r._sec?esc(r._sec.name):r._k==='BROAD'?'Index / gold ETF (no single sector)':'Sector unknown'}</div><div class="plain">${esc(r._why)}</div></td><td>${r._sec?lb(r._sec.labels['2y']):'–'}</td><td>${r._sec?lb(r._sec.labels['5y']):'–'}</td><td>${r._sec?lb(r._sec.labels['10y']):'–'}</td><td class="n">${r.qty}</td><td class="n">${inr(r.pnl)}<br>${pct(r.pnl_pct)}</td><td>${act(D.recommendations.holdings.find(x=>x.key===r.key).verdict)}</td><td>${tradeBtns(r)}</td></tr>`).join('')+'</tbody></table>':'<div class="empty">No holdings loaded yet.</div>';
+ const rows=AN.ranking[HZ].map(k=>S[k]);
+ h+=`<h2>All sectors</h2><p class="note">Click a sector for the full reasons, its latest news and a month-by-month news vs price table. Sorted by the ${HZN[HZ]} view.</p><table><thead><tr><th>Sector</th>${HZS.map(z=>`<th>${HZN[z]}</th>`).join('')}<th class="n">Price 3m</th><th class="n">Price 1y vs Nifty</th><th class="n">News 30d</th><th class="n">News 12m</th></tr></thead><tbody>`+
+  rows.map(s=>{const k='an:'+s.key;return `<tr class="row" data-k="${k}"><td><b>${esc(s.name)}</b><div class="vline"><b>Show reasons ▾</b></div></td>${HZS.map(z=>`<td>${lb(s.labels[z])}<div class="eff">${sc(s.scores[z])}</div></td>`).join('')}<td class="n">${pct(s.raw.mom3_abs)}</td><td class="n">${pct(s.raw.mom12)}</td><td class="n">${sc(s.raw.news30)}<div class="eff">${s.raw.news30_n||0} art.</div></td><td class="n">${sc(s.raw.news365)}<div class="eff">${s.raw.news365_n||0} art.</div></td></tr><tr class="det ${openRows.has(k)?'open':''}"><td colspan="9">${sectorDetail(s)}</td></tr>`}).join('')+'</tbody></table>';
+ const T=AN.trend;if(T){h+=`<h2>Trend: how each sector's 2-year rating moved, month by month</h2><p class="note">Re-built from the cached news and prices for each past month, so you can see when a view changed. Number = rank out of ${Object.keys(S).length} (1 = best). Green = good, red = weak.</p><div style="overflow-x:auto"><table class="heat"><thead><tr><th>Sector</th>${T.months.map(m=>`<th>${esc(m.slice(2))}</th>`).join('')}</tr></thead><tbody>`+
+  AN.ranking['2y'].map(k=>`<tr><td class="nm">${esc(S[k].name)}</td>${T.series[k].map(p=>`<td style="background:${heat(p.s2)}" title="${esc(p.month)}: score ${sc(p.s2)} (5y ${sc(p.s5)})">${p.rank}</td>`).join('')}</tr>`).join('')+'</tbody></table></div>';
+  h+=`<h2>Why ratings changed</h2><p class="note">Each row: a month where a sector's rating moved noticeably, what moved it, and the news from that month that pushed it.</p>`+(T.changes.length?`<table><thead><tr><th>Month</th><th>Sector</th><th>Change</th><th>Rank</th><th>What moved it</th><th>News that month</th></tr></thead><tbody>`+T.changes.map(c=>`<tr><td>${esc(c.month)}</td><td><b>${esc(c.name)}</b></td><td><span class="${c.direction==='up'?'up':'down'}">${c.direction==='up'?'▲':'▼'}</span> ${lb(c.from_label)} → ${lb(c.to_label)}<div class="eff">${sc(c.from)} → ${sc(c.to)}</div></td><td class="n">${c.rank_from} → ${c.rank_to}</td><td class="sub">${c.drivers.map(esc).join('<br>')||'small changes across inputs'}</td><td>${c.news.length?'<ul style="margin:0;padding-left:14px">'+c.news.map(n=>`<li>${link(n)} <span class="sub">${esc(n.source)} · ${esc(n.date)}</span></li>`).join('')+'</ul>':'<span class="sub">no strong news that month (price-driven)</span>'}</td></tr>`).join('')+'</tbody></table>':'<div class="empty">No big rating changes found yet. This fills in as the news archive grows.</div>');
+  if(T.snapshots&&T.snapshots.length)h+=`<h2>Changes since last week / last month (saved daily ratings)</h2><table><thead><tr><th>Sector</th><th>Since</th><th>2y score</th><th>What changed</th></tr></thead><tbody>`+T.snapshots.map(c=>`<tr><td><b>${esc(c.name)}</b></td><td>${esc(c.since)} (${c.days} days)</td><td>${sc(c.from)} → ${sc(c.to)}</td><td class="sub">${c.drivers.map(esc).join('<br>')}</td></tr>`).join('')+'</tbody></table>'}
+ h+=`<p class="note" style="margin-top:16px">How the score works: long-term themes count most for 5 and 10 years; price trend, news mood and company results count more for 2 years. ${ai.enabled?'Claude\'s view adds 30% when available.':''} This is research to help you decide, not a guarantee.</p>`;
+ el.innerHTML=h}
 async function poll(){try{const s=await (await fetch('/api/status',{cache:'no-store'})).json();const changed=!ST||s.last_update_ts!==ST.last_update_ts;ST=s;
  if(changed&&s.last_update_ts){D=await (await fetch('/api/signals',{cache:'no-store'})).json();draw()}}catch(e){ST={state:'error',last_error:'Dashboard server not reachable. Is serve.py running?'}}drawStatus()}
-if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,5000)}else{draw();drawStatus()}
+if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,5000);pollAnalysis();setInterval(pollAnalysis,60000)}else{draw();drawStatus()}
 </script></body></html>"""

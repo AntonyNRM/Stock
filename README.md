@@ -120,3 +120,19 @@ data/, logs/           created at runtime, git-ignored
 - The SmartAPI library writes error logs (which include your API key) into `logs/`. Don't share that folder.
 - A home internet IP can change. If login or orders start failing, check your current IP
   (`curl -4 ifconfig.me`, use the IPv4 address) against the one on your SmartAPI app.
+
+## Analysis tab (best / worst sectors)
+
+1. **What it shows**
+   - The best and worst sectors for the next 2, 3, 5 and 10 years, with the reasons for each.
+   - Your holdings grouped by sector, with an advice line (SELL / REDUCE / SWITCH / HOLD) and Sell / Paper Sell buttons.
+   - All 22 sectors: their scores, latest news, and a month-by-month news vs price table showing whether news predicted price for that sector.
+   - A trend heat-map and a "Why ratings changed" table: the month, what moved the rating, and the news from that month.
+2. **Where the data comes from**
+   - Every article the app reads is saved permanently in `data/news_archive/` (one file per month).
+   - The first run also reads the last 12 months of news for each sector (about 250 searches, spread over the first hour), then only adds new news.
+   - Sector prices are 5-stock baskets compared with the Nifty 50 (Yahoo, cached for a day). Company revenue growth also comes from Yahoo.
+   - Claude's view is added once a day when the analyst is on.
+3. **History**
+   - A daily snapshot is saved in `data/analysis/sector_history.jsonl`, so you can compare against 7 and 30 days ago.
+   - Settings: `config/settings.yaml` → `analysis`.

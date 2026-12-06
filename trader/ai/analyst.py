@@ -54,6 +54,26 @@ WATCH_SCHEMA = {
     "additionalProperties": False,
 }
 
+SECTOR_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "market_summary": {"type": "string"},
+        "sectors": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "s2": {"type": "number"}, "s3": {"type": "number"}, "s5": {"type": "number"}, "s10": {"type": "number"},
+                "thesis": {"type": "string"},
+                "risks": {"type": "string"},
+            },
+            "required": ["key", "s2", "s3", "s5", "s10", "thesis", "risks"],
+            "additionalProperties": False,
+        }},
+    },
+    "required": ["market_summary", "sectors"],
+    "additionalProperties": False,
+}
+
 
 class Analyst:
     def __init__(self, settings: dict, log=print):
@@ -157,3 +177,16 @@ class Analyst:
         )
         out = self._ask(prompt, WATCH_SCHEMA, max_tokens=4000)
         return out | {"at": time.time()} if out else None
+
+    # ---- 3. long-term sector outlook (Analysis tab) ---------------------------
+    def sector_outlook(self, sectors: list[dict]) -> dict | None:
+        prompt = (
+            "Rate each Indian stock-market sector for a long-term investor over 2, 3, 5 and 10 years. "
+            "Scores from -1 (avoid) to +1 (strongly favour); keep them comparable across sectors. "
+            "You get each sector's built-in theme scores, price trend vs Nifty, news mood, revenue growth and "
+            "recent headlines from a cached news archive. Correct the theme scores where current news or data "
+            "disagree, and say why in one or two plain-English sentences (thesis) plus the main risks. "
+            "Also write a 3-4 sentence market_summary of what is going on in the Indian market now.\n\n"
+            f"Sectors:\n{json.dumps(sectors, default=str)}"
+        )
+        return self._ask(prompt, SECTOR_SCHEMA, max_tokens=12000)

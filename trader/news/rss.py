@@ -27,8 +27,9 @@ class RssSource:
 class GoogleNewsSource(RssSource):
     """Google News search for a query, India edition, last few days."""
 
-    def __init__(self, query: str, timeout: int = 15):
-        url = (f"https://news.google.com/rss/search?q={quote_plus(query + ' when:3d')}"
+    def __init__(self, query: str, timeout: int = 15, window: str = "when:3d"):
+        """window: 'when:3d', or 'after:2026-01-01 before:2026-02-01' for an older month."""
+        url = (f"https://news.google.com/rss/search?q={quote_plus(query + ' ' + window)}"
                f"&hl=en-IN&gl=IN&ceid=IN:en")
         super().__init__(url, "Google News", timeout)
         self.query = query
