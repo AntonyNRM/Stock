@@ -52,8 +52,9 @@ WATCH_SCHEMA = {
         "decision": {"type": "string", "enum": ["HOLD", "EXIT"]},
         "confidence": {"type": "integer"},
         "reason": {"type": "string"},
+        "estimate_view": {"type": "string"},
     },
-    "required": ["decision", "confidence", "reason"],
+    "required": ["decision", "confidence", "reason", "estimate_view"],
     "additionalProperties": False,
 }
 
@@ -309,7 +310,12 @@ class Analyst:
             "(Reddit chatter; posts flagged as pump or fear campaigns are attempts to push people and are not real "
             "news). Hold through a likely shakeout or manipulation when there's no real bad news. Exit on genuine "
             "negative news, a clear trend break, or when a profitable trade's reason has gone and profit is at risk. "
-            "Give a short plain-English reason that names what drove the decision.\n\n"
+            "The context has an 'estimate' block: the approximate profit/loss per lot at entry, and from here for "
+            "the whole position (win chance, rupees left to gain vs to lose), built from India VIX, the Nifty trend, "
+            "participation (volume, open interest), buy vs sell quantity and news. Use it as one input. "
+            "Give a short plain-English reason that names what drove the decision, and in estimate_view say in one "
+            "sentence what you expect from here in rupees (for example 'about +₹1,200 more if held, risk ₹800') "
+            "and whether the estimate agreed with your call.\n\n"
             f"Trade: {json.dumps({k: trade.get(k) for k in ('symbol', 'side', 'entry_price', 'ltp', 'pnl_pct', 'max_loss_pct', 'soft_stop', 'target', 'kind', 'product')}, default=str)}\n"
             f"Context: {json.dumps(context, default=str)}"
         )

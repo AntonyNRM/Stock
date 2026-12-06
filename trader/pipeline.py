@@ -14,7 +14,7 @@ from trader.config import ROOT, load_credentials
 from trader.data.cache import JsonCache
 from trader.data.candles import CandleStore, build_timeframes
 from trader.data.fundamentals import get_fundamentals
-from trader.data.instruments import load_instruments
+from trader.data.instruments import find, load_instruments
 from trader.news.aggregate import compile_matchers, fetch_all, item, score_symbols, tag_symbols
 from trader.news.base import Article
 from trader.graph.db import MarketDB
@@ -24,6 +24,7 @@ from trader.news.credibility import RuleBasedFilter
 from trader.news.sentiment import score_text
 from trader.news.rss import GoogleNewsSource, RssSource
 from trader.news.social import SUBREDDITS, RedditSource
+from trader.strategy.estimate import flow_from_quote, market_context
 from trader.strategy.recommend import build, holding_advice, score
 from trader.universe import NIFTY50_FALLBACK, build_universe, fetch_nifty50
 
@@ -36,6 +37,7 @@ COMMODITY_QUERY = {
 }
 WORLD_QUERIES = ["global stock markets", "US Federal Reserve interest rates", "crude oil OPEC",
                  "geopolitical tensions markets", "China economy", "dollar rupee forex", "US tariffs trade"]
+VIX_TOKEN = "99926017"          # India VIX on NSE (Angel One index token)
 MARKET_QUERIES = ["Sensex Nifty outlook", "FII DII flows India", "RBI policy India economy"]
 
 
@@ -217,26 +219,40 @@ class Pipeline:
                     self.cache.set("nifty50", syms)
             universe = build_universe(instruments, today, stock_symbols=syms, holdings=holdings)
             prices: dict[str, float] = {}
+            fullq: dict[str, dict] = {}
+            vix = None
+            vi = find(instruments, "NSE", "India VIX") or find(instruments, "NSE", "INDIA VIX") or {}
+            vix_tok = str(vi.get("token") or VIX_TOKEN)
             if self.client:
-                by_ex: dict[str, list[str]] = {}
+                by_ex: dict[str, list[str]] = {"NSE": [vix_tok]}
                 for u in universe:
                     by_ex.setdefault(u.exchange, []).append(u.token)
                 for ex, toks in by_ex.items():
                     for n in range(0, len(toks), 50):
                         try:
                             for tok, q in self.quote_fn({ex: toks[n:n + 50]}).items():
+                                fullq[tok] = q
                                 if q.get("ltp"):
                                     prices[tok] = float(q["ltp"])
                         except Exception as e:
                             warnings.append(f"Live quotes failed for {ex}: {e}")
 
+            if fullq.get(vix_tok, {}).get("ltp"):
+                vix = float(fullq[vix_tok]["ltp"])
+                self.cache.set("india_vix", vix)
+            else:
+                vix = self.cache.get("india_vix")
             self.log(f"Analysing {len(universe)} instruments on 10 timeframes ...")
+            avg_vol: dict[str, float] = {}
             store = CandleStore(self.client, self.cache)
             techs, last_bar = {}, None
             for u in universe:
                 use_cache = self.offline or not (status["nse_open"] if u.exchange != "MCX" else status["mcx_open"])
                 base = store.base_candles(u.exchange, u.token, offline=use_cache)
                 techs[u.key] = analyse_all(build_timeframes(base))
+                vols = [b[5] for b in (base.get("1d") or [])[-21:-1] if len(b) > 5 and b[5]]
+                if vols:
+                    avg_vol[u.token] = sum(vols) / len(vols)
                 bars = base["5m"] or base["1d"]
                 if bars:
                     if base["5m"] and (last_bar is None or base["5m"][-1][0] > last_bar):
@@ -283,8 +299,16 @@ class Pipeline:
             scored = [score(u, techs[u.key], sym_news[u.key], market_news, prices[u.token],
                             world=world, fund=funds.get(u.key), links=links.get(u.key))
                       for u in universe if prices.get(u.token)]
+            stocks_q = [fullq[u.token] for u in universe if u.category == "stock" and u.token in fullq
+                        and fullq[u.token].get("percentChange") is not None]
+            breadth = (sum(float(q["percentChange"]) > 0 for q in stocks_q) / len(stocks_q)) if stocks_q else None
+            nq = next((fullq[u.token] for u in universe if u.key == "NIFTY" and u.token in fullq), {})
+            mkt = market_context(vix, techs["NIFTY"].score if "NIFTY" in techs else None,
+                                 float(nq["percentChange"]) if nq.get("percentChange") is not None else None,
+                                 market_news, breadth)
+            flows = {u.token: flow_from_quote(fullq.get(u.token), avg_vol.get(u.token)) for u in universe}
             recs = build(scored, instruments, today, self.quote_fn if self.client else None,
-                         self.settings["risk"]["max_capital_per_trade_inr"])
+                         self.settings["risk"]["max_capital_per_trade_inr"], mkt=mkt, flows=flows)
 
             by_key = {s.u.key: s for s in scored}
             hold_rows = []
@@ -322,6 +346,7 @@ class Pipeline:
                 "capital_per_trade": self.settings["risk"]["max_capital_per_trade_inr"],
                 "warnings": warnings,
                 "market_news": {"score": round(market_news, 2), "world": world},
+                "market_ctx": mkt,
                 "recommendations": recs,
                 "news": {"trusted": [art(a) for a in trusted], "flagged": [art(a) for a in flagged],
                          "errors": errors},

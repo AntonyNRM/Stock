@@ -158,6 +158,8 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                            "application/json")
             elif self.path.startswith("/api/status"):
                 self._send(200, json.dumps(state.status, default=str).encode(), "application/json")
+            elif self.path.startswith("/api/estimates"):
+                self._send(200, json.dumps(tm.live_estimates(), default=str).encode(), "application/json")
             elif self.path.startswith("/api/trades"):
                 self._send(200, json.dumps(tm.snapshot(), default=str).encode(), "application/json")
             elif self.path.startswith("/api/journal.csv"):

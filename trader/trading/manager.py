@@ -16,10 +16,11 @@ import math
 import threading
 import time
 import uuid
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
 from trader.pipeline import IST, market_status, now_ist
+from trader.strategy import estimate
 
 DONE = {"CLOSED", "REJECTED", "CANCELLED"}
 JOURNAL_FIELDS = ["date", "time_in", "time_out", "mode", "category", "symbol", "side", "qty", "entry", "exit",
@@ -49,6 +50,7 @@ class TradeManager:
         self.state = self._load()
         self.funds_cache: tuple[float, dict] = (0.0, {})
         self.market_change: float | None = None
+        self.vix: float | None = None
         self.last_tick = None
         self.last_tick_error: str | None = None
         self._ai_busy: set[str] = set()
@@ -426,6 +428,11 @@ class TradeManager:
             t["pending_exit"] = reason
             return
         ltp = ltp or self._ltp(t["exchange"], t["token"]) or t.get("ltp")
+        e = t.get("est")
+        if e and not t.get("exit_estimate"):
+            t["exit_estimate"] = e
+            self._note(t, f"Estimate at exit: win chance {e['win_prob']}%, ₹{e['to_target']:,} left to gain vs "
+                          f"₹{e['to_stop']:,} to lose, expected {e['expected']:+,} if held")
         if t["mode"] == "paper":
             self._close(t, ltp, reason)
             return
@@ -482,9 +489,9 @@ class TradeManager:
             active = [t for t in self.state["trades"] if t["state"] not in DONE]
             c = self.get_client()
             prices: dict[str, float] = {}
-            nifty_tok = "99926000"
+            nifty_tok, vix_tok = "99926000", "99926017"
             if c:
-                by_ex: dict[str, list[str]] = {"NSE": [nifty_tok]}
+                by_ex: dict[str, list[str]] = {"NSE": [nifty_tok, vix_tok]}
                 for t in active:
                     by_ex.setdefault(t["exchange"], []).append(t["token"])
                 try:
@@ -495,6 +502,8 @@ class TradeManager:
                                 prices[tok] = float(q["ltp"])
                             if tok == nifty_tok and q.get("percentChange") is not None:
                                 self.market_change = float(q["percentChange"])
+                            if tok == vix_tok and q.get("ltp"):
+                                self.vix = float(q["ltp"])
                     self.last_tick_error = None
                 except Exception as e:
                     self.last_tick_error = f"price feed: {e}"
@@ -567,6 +576,7 @@ class TradeManager:
             return
         t["pnl"], t["pnl_pct"] = self._pnl(t, ltp)
         t["peak_pct"] = max(t.get("peak_pct", 0), t["pnl_pct"])
+        self._estimate(t)
         if t.get("pending_exit") and self._exchange_open(t["exchange"]):
             self._exit(t, t.pop("pending_exit"), ltp)
             return
@@ -640,8 +650,22 @@ class TradeManager:
                                  daemon=True).start()
             ai = t.get("ai") or {}
             if ai.get("decision") == "EXIT" and (ai.get("confidence") or 0) >= 70 and time.time() - (ai.get("at") or 0) < 900:
-                self._exit(t, f"Claude exit: {ai.get('reason', '')}", ltp)
+                self._exit(t, f"Claude exit: {ai.get('reason', '')}" + (f" ({ai['estimate_view']})" if ai.get("estimate_view") else ""), ltp)
                 return
+
+        # 5d) the per-lot estimate turned clearly against the trade: ask Claude now instead of waiting 15 min
+        est = t.get("est") or {}
+        if (t.get("ai_manage") or t.get("stop_mode") == "claude") and self._ai_on() and est \
+                and est.get("adj_pts", 0) <= -6 and (est.get("win_prob", 50) <= 40 or est.get("expected", 0) < 0) \
+                and time.time() - (t.get("ai") or {}).get("at", 0) > 300 and t["id"] not in self._ai_busy:
+            if not t.get("est_warned"):
+                self._note(t, f"Estimate turned against the trade ({'; '.join(est.get('notes') or [])}): win chance "
+                              f"{est['win_prob']}%, expected {est['expected']:+,} from here. Asking Claude.")
+                t["est_warned"] = True
+            self._ai_busy.add(t["id"])
+            threading.Thread(target=self._ask_ai, args=(t["id"], "ESTIMATE TURNED AGAINST THE TRADE", [
+                f"Win chance from here {est['win_prob']}%, ₹{est['to_target']:,} still to gain vs ₹{est['to_stop']:,} "
+                f"to lose. Changes: {'; '.join(est.get('notes') or []) or 'none'}"]), daemon=True).start()
 
         # 6) smart stop
         if not t.get("smart_stop"):
@@ -667,7 +691,53 @@ class TradeManager:
             threading.Thread(target=self._ask_ai, args=(t["id"], verdict, reasons), daemon=True).start()
         if t.get("ai_exit") and ai.get("decision") == "EXIT" and (ai.get("confidence") or 0) >= 70 \
                 and time.time() - (ai.get("at") or 0) < 900:
-            self._exit(t, f"Claude advised exit: {ai.get('reason', '')}", ltp)
+            self._exit(t, f"Claude advised exit: {ai.get('reason', '')}" + (f" ({ai['estimate_view']})" if ai.get("estimate_view") else ""), ltp)
+
+    # ---- live estimates ---------------------------------------------------------------
+    def _news_now(self, key: str | None) -> float | None:
+        """Average mood of trusted news for this name in the last 90 minutes (live watcher)."""
+        if not self.live or not key:
+            return None
+        cut = datetime.now(timezone.utc) - timedelta(minutes=90)
+        xs = []
+        for n in self.live.snapshot(key).get("symbol", []):
+            try:
+                if n["trust"] >= 0.6 and datetime.fromisoformat(n["published"]) >= cut:
+                    xs.append(n["sentiment"])
+            except (KeyError, ValueError, TypeError):
+                pass
+        return round(sum(xs) / len(xs), 2) if xs else None
+
+    def live_inputs(self, key: str | None, direction: int, category: str | None = None) -> dict:
+        return {"vix": self.vix, "nifty_change": self.market_change, "news_score": self._news_now(key),
+                "direction": direction, "follows_market": category != "commodity"}
+
+    def _estimate(self, t: dict) -> None:
+        sig = t.get("signal") or {}
+        d = 1 if (sig.get("action") or t["side"]) in ("BUY", "BUY MORE", "AVERAGE DOWN") else -1
+        if t["kind"] == "option_buy":
+            d = -1 if str(t["symbol"]).endswith("PE") else 1
+        elif t["kind"] == "option_sell":
+            d = 1 if str(t["symbol"]).endswith("PE") else -1
+        live = self.live_inputs(t.get("key"), d, "commodity" if t["exchange"] == "MCX" else None)
+        try:
+            t["est"] = estimate.open_trade(t, sig.get("est"), live)
+        except Exception:
+            t["est"] = None
+
+    def live_estimates(self) -> dict:
+        """Signal rows re-scored with live VIX, Nifty move and fresh news (dashboard polls this)."""
+        recs = (self.get_payload() or {}).get("recommendations") or {}
+        out = {}
+        for cat in ("stocks", "commodities", "futures", "options_buy", "options_sell"):
+            for r in recs.get(cat, []):
+                if not r.get("est"):
+                    continue
+                d = 1 if r.get("action") == "BUY" else -1
+                e = estimate.refresh(r["est"], self.live_inputs(r.get("key"), d, r.get("category")))
+                out[f"{cat}:{r.get('key')}:{r.get('what')}"] = {k: e[k] for k in ("win_prob", "expected", "live_notes")}
+        return {"vix": self.vix, "nifty_change": self.market_change, "rows": out,
+                "at": now_ist().strftime("%H:%M:%S")}
 
     def _opened(self, t: dict) -> None:
         t["state"] = "OPEN"
@@ -740,6 +810,7 @@ class TradeManager:
         w = row.get("why") or {}
         nifty = next((r for r in recs.get("all", []) if r.get("key") == "NIFTY"), {}) or {}
         live = self.live.snapshot(t.get("key")) if self.live else {}
+        sig_est = (t.get("signal") or {}).get("est")
         return {
             "why_asking": verdict, "monitor_notes": reasons,
             "market_trend": {"nifty_change_today_pct": self.market_change, "nifty_signal": nifty.get("action"),
@@ -756,6 +827,16 @@ class TradeManager:
             "world_now": [(n["title"], n["source"], n["sentiment"]) for n in live.get("world", [])[:8]]
                          or [(n["title"], n.get("source"), n.get("sentiment")) for n in (payload.get("market_news") or {}).get("world", [])[:5]],
             "trade_status": {"held_since": t.get("opened"), "peak_pnl_pct": t.get("peak_pct"), "stop_mode": t.get("stop_mode")},
+            "estimate": {
+                "note": "Approximate, from the dashboard's model. Use it as one input and say in your reason how it affected the decision.",
+                "at_entry_per_lot": {k: (sig_est or {}).get(k) for k in ("per", "profit_at_target", "loss_at_stop", "win_prob", "expected", "range_today")},
+                "at_entry_drivers": [(x["label"], x["points"], x["note"]) for x in (sig_est or {}).get("drivers", [])],
+                "from_here_whole_position": t.get("est"),
+                "live_market": {"india_vix": self.vix, "nifty_change_pct": self.market_change,
+                                "vix_at_scan": (payload.get("market_ctx") or {}).get("vix"),
+                                "market_breadth_at_scan": (payload.get("market_ctx") or {}).get("breadth")},
+                "participation": row.get("flow"),
+            },
         }
 
     def _ask_ai(self, trade_id: str, verdict: str, reasons: list[str]) -> None:
@@ -766,7 +847,8 @@ class TradeManager:
             if res:
                 with self.lock:
                     t["ai"] = res
-                    self._note(t, f"Claude says {res['decision']} ({res['confidence']}%): {res['reason']}")
+                    self._note(t, f"Claude says {res['decision']} ({res['confidence']}%): {res['reason']}"
+                                  + (f" Estimate: {res['estimate_view']}" if res.get("estimate_view") else ""))
                     self._save()
         finally:
             self._ai_busy.discard(trade_id)

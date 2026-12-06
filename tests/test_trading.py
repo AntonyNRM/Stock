@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 """Trade manager: paper + real flows with a fake broker (no network, no real orders)."""
 import pytest
 
@@ -17,7 +17,8 @@ class FakeBroker:
         out = []
         for ex, toks in ex_tokens.items():
             for t in toks:
-                out.append({"symbolToken": t, "ltp": self.price if t != "99926000" else 25000, "percentChange": -0.1})
+                ltp = 25000 if t == "99926000" else getattr(self, "vix", 14.0) if t == "99926017" else self.price
+                out.append({"symbolToken": t, "ltp": ltp, "percentChange": getattr(self, "mc", -0.1)})
         return out
 
     def funds(self):
@@ -279,7 +280,7 @@ def test_claude_exit_beats_typed_target_and_falls_back(tmp_path, monkeypatch):
     b.price = 104                                    # past the typed target
     tm.tick()
     for _ in range(50):
-        if ai.calls:
+        if ai.calls and t.get("ai"):
             break
         _t.sleep(0.02)
     tm.tick()
@@ -305,3 +306,48 @@ def test_max_loss_always_exits_even_with_claude(tmp_path, monkeypatch):
     b.price = 94.5
     tm.tick()
     assert t["state"] == "CLOSED" and "max loss" in t["exit_reason"]
+
+
+def test_estimate_on_open_trade_and_claude_check(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch)
+    tm.live = type("L", (), {"snapshot": lambda self, k: {"symbol": [], "world": []}})()
+    ai = FakeAI("EXIT")
+    tm.analyst = ai
+    sig = {"action": "BUY", "est": {"base_prob": 55, "per": "10 shares", "profit_at_target": 40, "loss_at_stop": 20,
+                                    "win_prob": 55, "expected": 10, "range_today": 30, "drivers": []}}
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100, "target": 104, "stop": 98,
+                  "ai_manage": True, "stop_mode": "claude", "max_loss_pct": 10, "signal": sig})
+    t["ai_review_at"] = _t.time()
+    tm.tick()
+    assert t["est"]["to_target"] > 0 and t["est"]["to_stop"] > 0
+    ctx = tm.context(t, "TEST", [])
+    assert ctx["estimate"]["at_entry_per_lot"]["profit_at_target"] == 40 and ctx["estimate"]["from_here_whole_position"]
+    # price slides toward the stop and the market turns: estimate goes negative, Claude is asked right away
+    b.price = 99.0
+    b.mc, b.vix = -1.5, 24
+    tm.live.snapshot = lambda k: {"symbol": [{"trust": 0.9, "sentiment": -0.7, "title": "x", "source": "y",
+                                              "published": datetime.now(timezone.utc).isoformat()}], "world": []}
+    tm.tick()
+    assert t["est"]["win_prob"] <= 40 and t["est"]["adj_pts"] <= -6
+    for _ in range(50):
+        if t.get("ai"):
+            break
+        _t.sleep(0.02)
+    assert ai.calls == 1 and any("Estimate turned against" in l["msg"] for l in t["log"])
+    tm.tick()
+    assert t["state"] == "CLOSED" and "Claude exit" in t["exit_reason"]
+    assert t["exit_estimate"] and any("Estimate at exit" in l["msg"] for l in t["log"])
+
+
+def test_live_estimates_endpoint(tmp_path, monkeypatch):
+    payload = {"recommendations": {"stocks": [{"key": "RELIANCE", "what": "BUY RELIANCE", "action": "BUY",
+                                               "category": "stock",
+                                               "est": {"base_prob": 60, "win_prob": 60, "profit_at_target": 100,
+                                                       "loss_at_stop": 50, "charges": 10, "expected": 30,
+                                                       "basis": {"vix": 14}, "kind": "stock"}}]}}
+    tm, b = make(tmp_path, monkeypatch, payload=payload)
+    tm.vix, tm.market_change = 20, -1.0
+    out = tm.live_estimates()
+    r = out["rows"]["stocks:RELIANCE:BUY RELIANCE"]
+    assert r["win_prob"] < 60 and r["expected"] < 30 and len(r["live_notes"]) == 2

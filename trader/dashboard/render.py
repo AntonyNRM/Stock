@@ -105,6 +105,8 @@ tr.det td{background:#f6efe3;padding:12px}tr.det{display:none}tr.det.open{displa
 .sc{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
 .scard{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}.scard h3{margin:0 0 4px;font-size:14px;display:flex;justify-content:space-between;gap:8px}
 .scard ul{margin:6px 0 0;padding-left:16px;font-size:12px;color:#4a3f35}.scard li{margin:2px 0}
+.est{white-space:nowrap;line-height:1.35}.est .ev{font-weight:800;font-size:14px}.est .tag{font-size:10px;letter-spacing:.04em;color:var(--mute);text-transform:uppercase}.est .lv{font-size:10px;color:var(--accent)}
+.drv td{padding:3px 6px;font-size:12px}.drv .p{text-align:right;font-weight:700;white-space:nowrap}
 .lb{font-size:11px;font-weight:700;padding:2px 7px;border-radius:5px;white-space:nowrap}
 .lb.Strong{background:#d3e5bf;color:#2f5a2a}.lb.Good{background:var(--buybg);color:var(--buy)}.lb.Neutral{background:var(--waitbg);color:var(--wait)}.lb.Weak{background:#f6e0c8;color:#9a3412}.lb.Avoid{background:var(--sellbg);color:var(--sell)}
 .heat td{padding:4px 3px;text-align:center;font-size:11px;min-width:34px}.heat td.nm{text-align:left;white-space:nowrap;font-size:12px;padding-left:8px}
@@ -147,6 +149,19 @@ function flowSvg(f){if(!f||!f.inputs)return '';const n=f.inputs.length,RH=46,Hh=
 function linksBox(l){if(!l)return '';const it=l.items||[],ev=l.events||[];
  return `<div class="box"><h4>7. Related companies</h4>${(l.summary||[]).filter(x=>!/^(Court|Regulator|Fraud|Insolvency|Dispute|Plant|Management|Order|Deal|Strong|Weak|Upgrade|Downgrade)/.test(x)).map(x=>`<div class="sub" style="margin-bottom:3px">${esc(x)}</div>`).join('')}${it.length?'<ul>'+it.map(i=>`<li><b>${esc(i.name)}</b> <span class="sub">· ${esc(i.relation)} · ${esc(i.note)}</span><div class="sub">${i.news_score==null?'no recent news':'their news '+(i.news_score>0?'+':'')+i.news_score+' → effect here '+(i.effect>0?'+':'')+i.effect}${i.headline?': '+link(i.headline):''}</div></li>`).join('')+'</ul>':'<div class="empty-s">No known suppliers, customers or parent companies on file yet. With Claude on, they are added automatically.</div>'}</div>
  <div class="box ${ev.some(e=>e.severity<0)?'fake':''}"><h4>8. Court cases, regulators, disputes, orders (30 days)</h4>${ev.length?'<ul>'+ev.map(e=>`<li><b>${esc(e.label)}</b> <span class="sub">· ${esc(e.about)} · ${esc(e.date)}</span><div class="sub">${link(e)} <span class="${e.severity>0?'up':'down'}">${e.severity>0?'good':'bad'} for the company</span></div></li>`).join('')+'</ul>':'<div class="empty-s">No court cases, regulator action, disputes or big orders found in trusted news.</div>'}</div>`}
+const EK=[];let LE=null;
+const sinr=v=>v==null?'–':(v>=0?'+':'−')+'₹'+num(Math.abs(v),0);
+function estCell(r){const e=r.est;if(!e)return '<span class="sub">–</span>';if(r._ei==null){r._ei=EK.length;EK.push(r._ek)}
+ const L=LE&&LE.rows[r._ek];const ex=L?L.expected:e.expected,wp=L?L.win_prob:e.win_prob;
+ return `<div class="est" data-ei="${r._ei}"><div class="tag">estimate · ${esc(e.per)}</div><div class="ev ${ex>=0?'up':'down'}">${sinr(ex)}</div>
+ <div class="sub">win ${wp}% · <span class="up">+₹${num(e.profit_at_target,0)}</span> / <span class="down">−₹${num(e.loss_at_stop,0)}</span></div><div class="sub">today ±₹${num(e.range_today,0)}</div>${L&&L.live_notes&&L.live_notes.length?`<div class="lv">live: ${esc(L.live_notes.join(' · '))}</div>`:''}</div>`}
+function estBox(r){const e=r.est;if(!e)return '';const L=LE&&LE.rows[r._ek];
+ return `<div class="box" style="grid-column:1/-1"><h4>9. Estimated profit per lot (approximate, changes with the market)</h4>
+ <p style="margin:0 0 6px">For <b>${esc(e.per)}</b>: about <b class="up">+₹${num(e.profit_at_target,0)}</b> if the target is hit, about <b class="down">−₹${num(e.loss_at_stop,0)}</b> if the stop is hit, charges ≈ ₹${num(e.charges,0)}.
+ Win chance <b>${L?L.win_prob:e.win_prob}%</b>, so the expected result is <b class="${(L?L.expected:e.expected)>=0?'up':'down'}">${sinr(L?L.expected:e.expected)}</b>. A normal day moves this about ±₹${num(e.range_today,0)} per lot.</p>
+ <table class="drv"><thead><tr><th>What changes the win chance</th><th class="n">Points</th><th>Detail</th></tr></thead><tbody>${e.drivers.map(d=>`<tr><td>${esc(d.label)}</td><td class="p ${d.points>0?'up':d.points<0?'down':''}">${d.points>0?'+':''}${d.points}</td><td class="sub">${esc(d.note)}</td></tr>`).join('')}
+ ${L&&L.live_notes&&L.live_notes.length?`<tr><td>Live since the scan</td><td class="p"></td><td class="sub">${esc(L.live_notes.join(' · '))}</td></tr>`:''}</tbody></table>
+ <div class="sub" style="margin-top:6px">This is an estimate from VIX, Nifty trend, market breadth, volume, open interest, buy vs sell quantity and news, not a promise. It refreshes every 30 seconds with live VIX, Nifty and news. When Claude SL or Claude exit is on, Claude sees this same estimate and says in its reason how it used it.</div></div>`}
 function why(r){const w=r.why||{};let h='<div class="why">';
  h+=`<div class="box verdict"><h4>6. Verdict</h4><p>${esc(w.verdict)}</p>${(w.position||[]).map(p=>`<div class="sub" style="margin-top:4px">${esc(p)}</div>`).join('')}${w.fundamentals?`<div class="sub" style="margin-top:4px">Company financials: ${esc(w.fundamentals)}</div>`:''}<div class="sub" style="margin-top:4px">Scores: chart ${r.tech}, news ${r.news}, social ${r.social} → overall ${r.score} (BUY ≥ +0.20, SELL ≤ −0.20)</div></div>`;
  if(w.flow)h+=`<div class="box" style="grid-column:1/-1"><h4>How it connects (green pushes towards buy, red towards sell; thicker = stronger)</h4>${flowSvg(w.flow)}</div>`;
@@ -157,6 +172,7 @@ function why(r){const w=r.why||{};let h='<div class="why">';
  h+=`<div class="box"><h4>4. Discussions (Reddit)</h4>${list(w.social,n=>`<li>${link(n)} <span class="sub">${esc(n.source)} · ${n.engagement} votes+comments</span> ${sent(n.sentiment)}</li>`,'No recent discussions found. Social counts for only 15%.')}</div>`;
  h+=`<div class="box"><h4>5. World events affecting markets</h4>${list(w.world,n=>`<li>${link(n)} <span class="sub">${esc(n.source)}</span> ${sent(n.sentiment)}</li>`,'No major world news picked up.')}</div>`;
  h+=linksBox(w.links);
+ h+=estBox(r);
  return h+'</div>'}
 function table(id,rows,cols,empty){if(!rows||!rows.length)return `<div class="empty">${empty}</div>`;
  let h='<table><thead><tr>'+cols.map(c=>`<th class="${c.n?'n':''}">${c.h}</th>`).join('')+'</tr></thead><tbody>';
@@ -168,6 +184,7 @@ const C={act:{h:'Action',f:r=>act(r.action)},
  entry:{h:'Entry',n:1,f:r=>num(r.entry)},stop:{h:'Stop-loss',n:1,f:r=>num(r.stop)},target:{h:'Target',n:1,f:r=>num(r.target)},
  conf:{h:'Confidence',f:r=>conf(r.confidence)},tf:{h:striph,f:r=>strip(r.timeframes)}};
 C.trade={h:'Trade',f:r=>tradeBtns(r)};
+C.est={h:'Est. profit / lot',n:1,f:r=>estCell(r)};
 const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["options","Options"],["news","News"],["all","All data"]];
 function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
@@ -176,7 +193,8 @@ function drawStatus(){const el=document.getElementById('status');
  const lbl={live:'Live',updating:'Updating now…',error:'Last update failed',starting:'Starting…'}[ST.state]||ST.state;
  el.innerHTML=`<span><span class="dot ${ST.state}"></span>${lbl}</span><span>Updated ${ago(ST.last_update_ts)}</span>${ST.state!=='updating'&&nx!=null?`<span>Next update in ${nx} min</span>`:''}<span>${esc(ST.market&&ST.market.label)}</span>${D?`<span>${esc(D.data_note)}</span>`:''}<button class="btn" id="rf">Refresh now</button>${ST.last_error?`<span class="flag">${esc(ST.last_error)}</span>`:''}`;
  document.getElementById('rf').onclick=async()=>{await fetch('/api/refresh',{method:'POST'});ST.state='updating';drawStatus()}}
-function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recommendations,H=R.holdings||[];
+function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recommendations,H=R.holdings||[];EK.length=0;
+ ['stocks','commodities','futures','options_buy','options_sell'].forEach(c=>(R[c]||[]).forEach(r=>{r._ek=c+':'+r.key+':'+r.what;r._ei=null}));
  document.getElementById('nav').innerHTML=TABS.map(([k,l])=>`<button data-t="${k}" class="${k===tab?'on':''}">${l}${k==='holdings'&&H.length?' ('+H.length+')':''}</button>`).join('');
  const nifty=R.all.find(r=>r.key==='NIFTY');
  const best=k=>[...R.stocks].filter(r=>r.action===k).sort((a,b)=>k==='BUY'?b.score-a.score:a.score-b.score)[0];
@@ -188,7 +206,7 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  <div class="tile"><div class="k">My holdings</div><div class="v">${H.length} stocks</div><div class="d">${H.filter(h=>/SELL|BOOK/.test(h.verdict)).length} to sell · ${H.filter(h=>/BUY|AVERAGE/.test(h.verdict)).length} to add · ${H.filter(h=>/HOLD/.test(h.verdict)).length} hold</div></div>
  <div class="tile"><div class="k">News checked</div><div class="v">${D.news.trusted.length} trusted</div><div class="d">${D.news.flagged.length} flagged as unreliable and ignored</div></div></div>
  <div class="cols"><div><h2>Top signals in each category</h2><p class="note">Click a row for all the reasons.</p>`+
- table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2)],[C.act,C.what,C.entry,C.stop,C.target,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
+ table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2)],[C.act,C.what,C.entry,C.stop,C.target,C.est,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
  `</div><div>${D.ai&&D.ai.market_view?`<h2>Claude's market view</h2><div class="item">${esc(D.ai.market_view)}</div>`:''}<h2>World events now</h2><p class="note">These move the whole market.</p>${world.length?world.map(n=>`<div class="item">${link(n)}<div class="meta">${esc(n.source)} · ${n.age_h}h ago · ${sent(n.sentiment)}</div></div>`).join(''):'<div class="empty">No major world news picked up.</div>'}</div></div></section>`;
  M+=`<section id="analysis"><div id="ana"><div class="empty">Loading sector analysis…</div></div></section>`;
  M+=`<section id="positions"><div id="pos"></div></section><section id="journal"><div id="jrn"></div></section>`;
@@ -197,15 +215,15 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  {h:'Revenue (latest FY)',n:1,f:r=>{const f=r.fund;if(!f||!f.years||!f.years.length)return '–';const y=f.years[0];return (y.revenue?'₹'+num(y.revenue/1e7,0)+' Cr':'–')+'<br>'+pct(f.revenue_growth_pct)}},
  {h:'Profit YoY',n:1,f:r=>pct(r.fund&&r.fund.profit_growth_pct)},C.trade,C.tf],'No holdings found in your Angel One account.')+`</section>`;
  M+=`<section id="stocks"><h2>Stocks: buy or sell (intraday, cash)</h2><p class="note">Qty shown for ₹${num(D.capital_per_trade,0)} per trade (change in config/settings.yaml).</p>`+
- table('s',R.stocks,[C.act,C.what,C.entry,C.stop,C.target,{h:'Qty',n:1,f:r=>r.qty},{h:'Capital',n:1,f:r=>inr(r.capital)},C.conf,C.trade,C.tf],'No stock signals right now.')+`</section>`;
+ table('s',R.stocks,[C.act,C.what,C.entry,C.stop,C.target,{h:'Qty',n:1,f:r=>r.qty},{h:'Capital',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade,C.tf],'No stock signals right now.')+`</section>`;
  M+=`<section id="commodities"><h2>Commodities: buy or sell (MCX futures)</h2><p class="note">MCX margin varies. Check it in the Angel One app before trading.</p>`+
- table('c',R.commodities,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},C.conf,C.trade,C.tf],'No commodity signals right now.')+`</section>`;
+ table('c',R.commodities,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},C.est,C.conf,C.trade,C.tf],'No commodity signals right now.')+`</section>`;
  M+=`<section id="futures"><h2>Futures: buy or sell</h2><p class="note">Margin is a rough estimate. Check the exact figure in the app.</p>`+
- table('f',R.futures,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.conf,C.trade],'No futures signals right now.')+`</section>`;
+ table('f',R.futures,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No futures signals right now.')+`</section>`;
  M+=`<section id="options"><h2>Option buying (small capital)</h2><p class="note">You pay a premium. The most you can lose is what you pay. Entry, stop and target are option premium prices.</p>`+
- table('ob',R.options_buy,[{h:'Action',f:r=>act('BUY')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.conf,C.trade],'No option-buying signals right now.')+
+ table('ob',R.options_buy,[{h:'Action',f:r=>act('BUY')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No option-buying signals right now.')+
  `<h2>Option selling (needs big margin)</h2><p class="note">You receive a premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
- table('os',R.options_sell,[{h:'Action',f:r=>act('SELL')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.conf,C.trade],'No option-selling signals right now.')+`</section>`;
+ table('os',R.options_sell,[{h:'Action',f:r=>act('SELL')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No option-selling signals right now.')+`</section>`;
  const ni=a=>`<div class="item">${link(a)}<div class="meta">${esc(a.source)} · trust ${Math.round(a.trust*100)}% · ${sent(a.sentiment)} ${a.symbols.length?'· '+a.symbols.map(esc).join(', '):''}</div>${a.flags.length?`<div class="meta flag">${a.flags.map(esc).join(' · ')}</div>`:''}</div>`;
  M+=`<section id="news"><p class="note">News is the main input. Items below the trust bar are not used. ${D.news.errors.length?'Sources that failed this round: '+D.news.errors.map(esc).join(', '):''}</p><div class="news"><div><h2>Trusted news used (${D.news.trusted.length})</h2>${D.news.trusted.slice(0,80).map(ni).join('')||'<div class="empty">None</div>'}</div><div><h2>Flagged as fake / unreliable (${D.news.flagged.length})</h2>${D.news.flagged.slice(0,80).map(ni).join('')||'<div class="empty">None</div>'}</div></div></section>`;
  const q0=document.getElementById('q'),c0=document.getElementById('cat'),a0=document.getElementById('ac');const qv=q0?q0.value:'',cv=c0?c0.value:'',av=a0?a0.value:'';
@@ -283,7 +301,7 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
   const q=+document.getElementById('t_q').value||1;
   const body={mode,side,key:r.key,order:o,lots:q,qty:q,price:+document.getElementById('t_p').value||null,target:+document.getElementById('t_t').value||null,stop:+document.getElementById('t_s').value||null,
    max_loss_pct:+document.getElementById('t_m').value||null,product:document.getElementById('t_pr').value,auto_target:document.getElementById('t_at').checked,smart_stop:document.getElementById('t_ss').checked,
-   exit_on_bad_news:document.getElementById('t_bn').checked,typed_stop:!!sl2||document.getElementById('t_sm').value!=='smart',stop_mode:document.getElementById('t_sm').value,ai_manage:document.getElementById('t_cx').checked,confirm:mode==='real',signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence}};
+   exit_on_bad_news:document.getElementById('t_bn').checked,typed_stop:!!sl2||document.getElementById('t_sm').value!=='smart',stop_mode:document.getElementById('t_sm').value,ai_manage:document.getElementById('t_cx').checked,confirm:mode==='real',signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence,est:r.est||null}};
   document.getElementById('t_go').disabled=true;
   try{await api('/api/order',body);closeT();await pollTrades();showTab('positions')}catch(e){err.textContent=e.message;document.getElementById('t_go').disabled=false}};
  document.getElementById('modal').classList.add('on')}
@@ -323,7 +341,7 @@ function drawTrades(){if(!TR)return;const A=TR.account,S=TR.stats;const el=docum
   <td class="n">${num(t.entry_price||t.entry_limit)}</td><td class="n">${num(t.ltp)}</td><td class="n">${inr(t.pnl)}<br>${pct(t.pnl_pct)}</td>
   <td><span class="lossbar"><i style="width:${w}%;background:${w>66?'#c0503a':w>33?'#f59e0b':'#5a9a4a'}"></i></span><div class="sub">-${num(lp,1)}% of max ${t.max_loss_pct}%</div></td>
   <td class="n">${num(t.target)}</td><td class="n">${num(t.soft_stop)}</td>
-  <td><b>${esc(t.watch&&t.watch.status)}</b>${(t.watch&&t.watch.reasons||[]).map(x=>`<div class="sub">${esc(x)}</div>`).join('')}${t.ai?`<div class="sub"><b>Claude:</b> ${esc(t.ai.decision)} (${t.ai.confidence}%) ${esc(t.ai.reason)}</div>`:''}<div class="sub" style="margin-top:4px">${(t.log||[]).slice(-2).map(l=>esc(l.t+' '+l.msg)).join('<br>')}</div></td>
+  <td>${t.est?`<div class="est" style="margin-bottom:4px"><span class="tag">estimate from here</span> <b class="${t.est.expected>=0?'up':'down'}">${sinr(t.est.expected)}</b> <span class="sub">win ${t.est.win_prob}% · +₹${num(t.est.to_target,0)} to target / −₹${num(t.est.to_stop,0)} to stop</span></div>`:''}<b>${esc(t.watch&&t.watch.status)}</b>${(t.watch&&t.watch.reasons||[]).map(x=>`<div class="sub">${esc(x)}</div>`).join('')}${t.ai?`<div class="sub"><b>Claude:</b> ${esc(t.ai.decision)} (${t.ai.confidence}%) ${esc(t.ai.reason)}${t.ai.estimate_view?`<br><b>Claude on the estimate:</b> ${esc(t.ai.estimate_view)}`:''}</div>`:''}<div class="sub" style="margin-top:4px">${(t.log||[]).slice(-2).map(l=>esc(l.t+' '+l.msg)).join('<br>')}</div></td>
   <td><button class="btn" onclick="editTrade('${t.id}')">Edit</button> <button class="btn danger" onclick="exitTrade('${t.id}')">Exit now</button></td></tr>`}).join('')+'</tbody></table>':'<div class="empty">No open trades. Use the Buy / Sell / Paper Buy / Paper Sell buttons next to any signal.</div>')}
  const j=document.getElementById('jrn');if(j){const card=(m,x)=>`<div class="tile"><div class="k">${m==='paper'?'PAPER trading':'REAL trading'}</div><div class="v">${x.win_rate!=null?x.win_rate+'% wins':'No closed trades'}</div>
   <div class="d">${x.trades} trades (${x.wins} won, ${x.losses} lost) · total <b class="${x.total_pnl>=0?'up':'down'}">${inr(x.total_pnl)}</b> · open ${inr(x.unrealized)}</div>
@@ -382,7 +400,9 @@ function drawAnalysis(){const el=document.getElementById('ana');if(!el)return;
   if(T.snapshots&&T.snapshots.length)h+=`<h2>Changes since last week / last month (saved daily ratings)</h2><table><thead><tr><th>Sector</th><th>Since</th><th>2y score</th><th>What changed</th></tr></thead><tbody>`+T.snapshots.map(c=>`<tr><td><b>${esc(c.name)}</b></td><td>${esc(c.since)} (${c.days} days)</td><td>${sc(c.from)} → ${sc(c.to)}</td><td class="sub">${c.drivers.map(esc).join('<br>')}</td></tr>`).join('')+'</tbody></table>'}
  h+=`<p class="note" style="margin-top:16px">How the score works: long-term themes count most for 5 and 10 years; price trend, news mood and company results count more for 2 years. ${ai.enabled?'Claude\'s view adds 30% when available.':''} This is research to help you decide, not a guarantee.</p>`;
  el.innerHTML=h}
+async function pollEst(){if(!LIVE||!D)return;try{LE=await (await fetch('/api/estimates',{cache:'no-store'})).json();
+ document.querySelectorAll('.est[data-ei]').forEach(el=>{const k=EK[+el.dataset.ei];const r=k&&['stocks','commodities','futures','options_buy','options_sell'].flatMap(c=>D.recommendations[c]||[]).find(x=>x._ek===k);if(r)el.outerHTML=estCell(r)})}catch(e){}}
 async function poll(){try{const s=await (await fetch('/api/status',{cache:'no-store'})).json();const changed=!ST||s.last_update_ts!==ST.last_update_ts;ST=s;
  if(changed&&s.last_update_ts){D=await (await fetch('/api/signals',{cache:'no-store'})).json();draw()}}catch(e){ST={state:'error',last_error:'Dashboard server not reachable. Is serve.py running?'}}drawStatus()}
-if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,5000);pollAnalysis();setInterval(pollAnalysis,60000)}else{draw();drawStatus()}
+if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,5000);setInterval(pollEst,30000);pollAnalysis();setInterval(pollAnalysis,60000)}else{draw();drawStatus()}
 </script></body></html>"""

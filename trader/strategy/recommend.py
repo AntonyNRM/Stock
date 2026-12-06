@@ -17,6 +17,7 @@ from datetime import date
 from typing import Callable
 
 from trader.analysis.technicals import TechSummary
+from trader.strategy.estimate import estimate, flow_from_quote
 from trader.news.aggregate import SymbolNews
 from trader.universe import Underlying, nearest_contract, option_chain, option_type, strike_of, tick_of
 
@@ -237,7 +238,24 @@ PLAIN = {
 
 
 def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: QuoteFn | None,
-          capital_per_trade: float, max_per_list: int = 6) -> dict:
+          capital_per_trade: float, max_per_list: int = 6, mkt: dict | None = None,
+          flows: dict | None = None) -> dict:
+    mkt, flows = mkt or {}, flows or {}
+
+    def est(row: dict, s: Scored, q: dict | None = None) -> dict:
+        f = dict(flows.get(s.u.token) or {})
+        if q:                                   # contract's own quote: OI and order book of that contract
+            cf = flow_from_quote(q, None)
+            f |= {k: v for k, v in cf.items() if v is not None and k in ("open_interest", "buy_qty", "sell_qty", "book_imbalance")}
+            if row.get("type") == "PE" and cf.get("book_imbalance") is not None:
+                f["book_imbalance"] = -cf["book_imbalance"]    # buying puts = bearish for the underlying
+        try:
+            row["est"] = estimate(row, s, mkt, f)
+        except Exception:
+            row["est"] = None
+        row["flow"] = f
+        return row
+
     out = {"stocks": [], "commodities": [], "futures": [], "options_buy": [], "options_sell": [], "all": []}
     for s in scored:
         out["all"].append(_base_row(s))
@@ -255,7 +273,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
         row["order"] = order_info("stock", s.u.symbol, s.u.token, s.u.exchange, 1, s.u.tick, s.action)
         row["what"] = f"{s.action} {s.u.key} (cash, intraday)"
         row["plain"] = PLAIN[("stock", s.action)]
-        out["stocks"].append(row)
+        out["stocks"].append(est(row, s))
 
     for s in ranked(lambda s: s.u.category == "commodity"):
         row = _base_row(s) | levels(s.price, _atr30(s), s.action)
@@ -263,7 +281,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
         row["order"] = order_info("commodity", s.u.symbol, s.u.token, "MCX", s.u.lot_size, s.u.tick, s.action)
         row["what"] = f"{s.action} {s.u.symbol} (MCX future)"
         row["plain"] = PLAIN[("commodity", s.action)]
-        out["commodities"].append(row)
+        out["commodities"].append(est(row, s))
 
     # F&O: indices always, plus the strongest F&O stocks
     fno = [s for s in scored if s.u.fno and s.action != "WAIT"]
@@ -320,7 +338,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
             row |= {"what": f"{s.action} {f['symbol']}", "lot": lot, "expiry": f.get("expiry"),
                     "contract_value": round(fp * lot), "margin_approx": round(fp * lot * lot_mult),
                     "plain": PLAIN[("future", s.action)]}
-            out["futures"].append(row)
+            out["futures"].append(est(row, s, quotes.get(str(f["token"]))))
 
         o = opts_b.get(s.u.key)
         if o:
@@ -340,7 +358,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
                 move_s = abs(s.price - under["stop"]) * 0.5
                 row |= {"entry": round(prem, 2), "stop": round(max(prem * 0.6, prem - move_s), 2),
                         "target": round(prem + move_t, 2), "capital": round(prem * lot)}
-            out["options_buy"].append(row)
+            out["options_buy"].append(est(row, s, quotes.get(str(o["token"]))))
 
         o = opts_s.get(s.u.key)
         if o:
@@ -358,7 +376,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
             if prem:
                 row |= {"entry": round(prem, 2), "stop": round(prem * 2, 2), "target": round(prem * 0.3, 2),
                         "max_profit": round(prem * lot)}
-            out["options_sell"].append(row)
+            out["options_sell"].append(est(row, s, quotes.get(str(o["token"]))))
     return out
 
 

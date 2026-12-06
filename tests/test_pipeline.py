@@ -120,6 +120,26 @@ def test_full_pipeline(tmp_path):
     rel_sell = next(r for r in recs["options_sell"] if r["key"] == "RELIANCE")
     assert rel_sell["type"] == "PE" and rel_sell["strike"] < prices["RELIANCE"]
     assert any(r["key"] == "RELIANCE" for r in recs["futures"])
+    # every tradeable row carries a per-lot estimate
+    for cat in ("stocks", "futures", "options_buy", "options_sell"):
+        for r in recs[cat]:
+            e = r["est"]
+            assert e and 20 <= e["win_prob"] <= 75 and e["profit_at_target"] > 0 and e["loss_at_stop"] > 0
+            assert e["expected"] == round(e["win_prob"] / 100 * e["profit_at_target"] - (1 - e["win_prob"] / 100) * e["loss_at_stop"] - e["charges"]) or abs(e["expected"] - (e["win_prob"] / 100 * e["profit_at_target"] - (1 - e["win_prob"] / 100) * e["loss_at_stop"] - e["charges"])) < 0.01 * e["profit_at_target"] + 2
+    assert rel_opt["est"]["per"] == "1 lot" and rel_opt["est"]["units"] == 500
+    # VIX, depth and market context move the estimate
+    from trader.strategy.estimate import market_context, refresh
+    rel = next(s for s in scored if s.u.key == "RELIANCE")
+    row = recs["stocks"][0]
+    calm = build(scored, INSTR, TODAY, quotes, 20000, mkt=market_context(11, 0.5, 0.8, 0.3, 0.8),
+                 flows={rel.u.token: {"book_imbalance": 0.5, "buy_qty": 3e5, "sell_qty": 1e5}})["stocks"][0]["est"]
+    fear = build(scored, INSTR, TODAY, quotes, 20000, mkt=market_context(28, -0.5, -1.5, -0.3, 0.2),
+                 flows={rel.u.token: {"book_imbalance": -0.5}})["stocks"][0]["est"]
+    assert calm["win_prob"] > row["est"]["win_prob"] > fear["win_prob"] and calm["expected"] > fear["expected"]
+    assert fear["range_today"] > calm["range_today"]
+    assert any(d["label"] == "India VIX" for d in fear["drivers"])
+    live = refresh(calm, {"vix": 18, "nifty_change": -1.0, "news_score": -0.6, "direction": 1})
+    assert live["win_prob"] < calm["win_prob"] and live["live_notes"]
     payload = {"generated": "test", "data_note": "synthetic", "capital_per_trade": 20000, "warnings": [],
                "recommendations": recs,
                "news": {"trusted": [{"title": a.title, "url": a.url, "source": a.source, "trust": a.trust_score,
