@@ -97,6 +97,10 @@ tr.det td{background:#f6efe3;padding:12px}tr.det{display:none}tr.det.open{displa
 .box.ai{border-color:#dcc7b0;background:#f6eee4}
 .rc{display:grid;grid-template-columns:1fr 1fr;gap:3px 4px;margin-top:4px;font-size:11px;min-width:150px}.rc label{display:flex;gap:3px;align-items:center;white-space:nowrap;color:#4a3f35;cursor:pointer}
 .rc .pair{grid-column:1/-1;display:grid;grid-template-columns:34px 1fr 1fr;gap:3px;align-items:center}.rc .pair span{color:var(--mute)}
+.tb .cb{color:#fff;background:#a4562a;border-color:#a4562a;font-weight:700}.tb .cs{color:#fff;background:#7a3b22;border-color:#7a3b22;font-weight:700}
+.tb .armed{background:#f6e6c0;color:#92400e;border-color:#e0b96a;grid-column:1/-1}
+.rc .pair.q4{grid-template-columns:30px 1fr 36px 1fr}
+.rc .auto{grid-column:1/-1;display:flex;gap:10px}.rc .auto label{font-weight:600}
 .rc input:disabled{opacity:.45;background:#ece3d4}
 .rc input[type=text]{width:100%;padding:2px 5px;border:1px solid var(--line);border-radius:5px;font:inherit;font-size:11px;background:#faf5ec}
 .sw{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none}.sw input{display:none}.sw i{width:30px;height:17px;border-radius:9px;background:#d8cdbb;position:relative;transition:.15s}.sw i:after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:50%;background:#faf5ec;transition:.15s}
@@ -250,10 +254,19 @@ const TOKEN="__TOKEN__";let TR=null;const ROWS={};let rowSeq=0;
 async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(body||{})});const j=await r.json().catch(()=>({error:'bad response'}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function tradeBtns(r){if(!LIVE||!r.order)return '<span class="sub">–</span>';const id='r'+(++rowSeq);ROWS[id]=r;const live=TR&&TR.account.allow_live;
  const dis=live?'':'disabled title="Real trading is off. Turn on the Real trading switch at the top"';
- return `<div class="tb"><button class="rb" ${dis} onclick="ticket('${id}','real','BUY')">Buy</button><button class="rs" ${dis} onclick="ticket('${id}','real','SELL')">Sell</button><button class="pb" onclick="ticket('${id}','paper','BUY')">Paper Buy</button><button class="ps" onclick="ticket('${id}','paper','SELL')">Paper Sell</button></div>${rowCtl(r)}`}
+ const arm=armedFor(r.order);const ca=arm.find(x=>x.entry_mode==='claude');
+ const cl=ca?`<button class="armed" onclick="cancelArm('${ca.id}')" title="${esc((ca.watch&&ca.watch.reasons||[]).join(' · '))}">Claude ${ca.side.toLowerCase()} waiting (${ca.mode}) · cancel</button>`:
+  `<button class="cb" onclick="ticket('${id}',null,'BUY','claude')" title="Claude picks the moment and price to buy">Claude buy</button><button class="cs" onclick="ticket('${id}',null,'SELL','claude')" title="Claude picks the moment and price to sell">Claude sell</button>`;
+ return `<div class="tb"><button class="rb" ${dis} onclick="ticket('${id}','real','BUY')">Buy</button><button class="rs" ${dis} onclick="ticket('${id}','real','SELL')">Sell</button><button class="pb" onclick="ticket('${id}','paper','BUY')">Paper Buy</button><button class="ps" onclick="ticket('${id}','paper','SELL')">Paper Sell</button>${cl}</div>${rowCtl(r,id)}`}
+function armedFor(o){return ((TR&&TR.open)||[]).filter(t=>t.state==='ARMED'&&String(t.token)===String(o.token))}
+async function cancelArm(id){try{await api('/api/trade/exit',{id});await pollTrades();draw()}catch(e){alert(e.message)}}
+function autoClick(el,id,side){const r=ROWS[id];const a=armedFor(r.order).find(x=>x.entry_mode==='auto'&&x.side===side);
+ if(!el.checked){if(a)cancelArm(a.id);return}el.checked=false;ticket(id,null,side,'auto')}
 const RC={};const rkey=r=>r.order.symbol;
-function rowCtl(r){const k=rkey(r),c=RC[k]||{};const ai=TR&&TR.account.ai&&TR.account.ai.enabled;
- return `<div class="rc" data-rk="${esc(k)}"><label title="When the price reaches your SL, Claude decides: hold (shakeout) or exit. Max loss % still exits for sure."><input type="checkbox" data-f="csl" ${c.csl?'checked':''}> Claude SL</label><label title="Claude reviews the open trade every 15 min and can exit any time (lock profit or cut loss) when 70%+ sure."><input type="checkbox" data-f="cex" ${c.cex?'checked':''}> Claude exit</label>
+function rowCtl(r,id){const k=rkey(r),c=RC[k]||{};const ai=TR&&TR.account.ai&&TR.account.ai.enabled;const fno=!(r.order.kind==='stock'||r.order.kind==='holding');
+ const arm=armedFor(r.order),ab=arm.find(x=>x.entry_mode==='auto'&&x.side==='BUY'),as=arm.find(x=>x.entry_mode==='auto'&&x.side==='SELL');
+ return `<div class="rc" data-rk="${esc(k)}"><div class="pair q4"><span>${fno?'Lots':'Qty'}</span><input type="text" inputmode="numeric" data-f="qty" placeholder="${fno?'1 lot = '+r.order.lot:'qty'}" value="${esc(c.qty||'')}" title="${fno?'Number of lots':'Number of shares'}"><span>Entry</span><input type="text" inputmode="decimal" data-f="ent" placeholder="price Rs" value="${esc(c.ent||'')}" title="Entry price. Buy / Sell: your limit price. Auto buy / sell: it enters when the price reaches this. Blank = live price (auto: it decides)."></div>
+ <div class="auto"><label title="Places the buy by itself at the right moment (your entry price if given, else when signal, price and news line up). Ends at the close."><input type="checkbox" ${ab?'checked':''} onclick="autoClick(this,'${id}','BUY')"> Auto buy</label><label title="Places the sell by itself at the right moment."><input type="checkbox" ${as?'checked':''} onclick="autoClick(this,'${id}','SELL')"> Auto sell</label></div>${ab||as?`<div class="sub" style="grid-column:1/-1;font-size:10px">${esc(((ab||as).watch||{}).status||'')} (${(ab||as).mode})</div>`:''}<label title="When the price reaches your SL, Claude decides: hold (shakeout) or exit. Max loss % still exits for sure."><input type="checkbox" data-f="csl" ${c.csl?'checked':''}> Claude SL</label><label title="Claude reviews the open trade every 15 min and can exit any time (lock profit or cut loss) when 70%+ sure."><input type="checkbox" data-f="cex" ${c.cex?'checked':''}> Claude exit</label>
  <div class="pair"><span>SL</span><input type="text" inputmode="decimal" data-f="slp" placeholder="% loss" value="${esc(c.slp||'')}" ${c.slr?'disabled':''} title="Stop-loss as % from entry, e.g. 2"><input type="text" inputmode="decimal" data-f="slr" placeholder="price Rs" value="${esc(c.slr||'')}" ${c.slp?'disabled':''} title="Stop-loss as a price in rupees, e.g. 1450"></div>
  <div class="pair"><span>Exit</span><input type="text" inputmode="decimal" data-f="exp" placeholder="% profit" value="${esc(c.exp||'')}" ${c.exr?'disabled':''} title="Exit / target as % profit from entry, e.g. 5"><input type="text" inputmode="decimal" data-f="exr" placeholder="price Rs" value="${esc(c.exr||'')}" ${c.exp?'disabled':''} title="Exit / target as a price in rupees, e.g. 2000"></div></div>${c.csl||c.cex?`<div class="sub" style="font-size:10px;margin-top:2px">${c.csl&&c.cex?'Claude decides SL and exit':c.csl?'Claude decides at the SL':'Claude decides the exit'}; your values are check points. Max loss % always exits.${ai?'':' <span class="flag">Claude off: your values apply.</span>'}</div>`:''}`}
 const PAIR={slp:'slr',slr:'slp',exp:'exr',exr:'exp'};
@@ -264,7 +277,7 @@ document.addEventListener('input',e=>{const el=e.target.closest('.rc [data-f]');
 function lvl(pctV,rsV,entry,side,what){const r=parseFloat(rsV);if(!isNaN(r)&&r>0)return r;const n=parseFloat(pctV);if(isNaN(n)||n<=0||!entry)return null;
  const p=n/100,up=(what==='ex')===(side==='BUY');return entry*(up?1+p:1-p)}
 function estCap(o,qty,price,product){const v=qty*price;if(o.kind==='option_buy'||product==='DELIVERY')return v;if(o.kind==='stock'||o.kind==='holding')return v/5;return v*(/NIFTY/.test(o.symbol)?0.12:0.2)}
-function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.account:{default_max_loss:{}};
+function ticket(id,mode,side,how){const r=ROWS[id];const o=r.order;const A=TR?TR.account:{default_max_loss:{}};if(how&&!mode)mode='paper';
  const fno=!(o.kind==='stock'||o.kind==='holding');const sameDir=(r.action===side)||(r.verdict&&((side==='SELL')===/SELL|BOOK/.test(r.verdict)));
  const entry=r.entry||r.ltp||r.price;let target=sameDir?(r.target||r.target_hint):null,stop=sameDir?(r.stop||r.stop_hint):null;
  if(!sameDir&&entry){const d=Math.abs((r.target_hint||entry*1.02)-entry)||entry*0.02;target=side==='BUY'?entry+d:entry-d;stop=side==='BUY'?entry-d/2:entry+d/2}
@@ -272,12 +285,15 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
  const sl2=lvl(rc.slp,rc.slr,entry,side,'sl'),ex2=lvl(rc.exp,rc.exr,entry,side,'ex');if(sl2)stop=sl2;if(ex2)target=ex2;
  const smode=rc.csl?'claude':(sl2?'hard':'smart');
  const ml=(A.default_max_loss||{})[o.kind]||5;const prod=o.kind==='holding'?'DELIVERY':'INTRADAY';
- const qty0=o.kind==='holding'&&side==='SELL'?(r.qty||1):(fno?1:Math.max(1,Math.floor((D.capital_per_trade||20000)/(entry||1))));
+ const qty0=+rc.qty||(o.kind==='holding'&&side==='SELL'?(r.qty||1):(fno?1:Math.max(1,Math.floor((D.capital_per_trade||20000)/(entry||1)))));
+ const ent0=+rc.ent||(how?null:entry);
  const t=document.getElementById('ticket');
- t.innerHTML=`<div class="hd ${mode}">${mode==='real'?'REAL':'PAPER'} ${side} · ${esc(o.symbol)}</div><div class="bd">
+ t.innerHTML=`<div class="hd ${mode}" id="t_hd">${how?(how==='claude'?'CLAUDE ':'AUTO ')+side+' · '+esc(o.symbol):(mode==='real'?'REAL':'PAPER')+' '+side+' · '+esc(o.symbol)}</div><div class="bd">
+ ${how?`<div class="full sub" style="background:#f6efe3;padding:6px 8px;border-radius:6px">${how==='claude'?'<b>Claude picks the entry.</b> Claude checks every 5 minutes (signal, price level, Nifty, VIX, news) and enters when it is 65%+ sure, at a limit price within 0.5% of live. If Claude is off or out of credit, the auto rules below are used.':'<b>Auto entry.</b> If you give an entry price it enters when the price reaches it. If blank, it enters when the signal still holds, the price is back at the signal entry level, the win chance is 50%+ and there is no fresh news against it.'} Never enters on bad news, respects your day rules and the kill switch, LIMIT order only, cancelled at the end of the day.</div>
+ <div><label>Paper or real</label><select id="t_mode"><option value="paper">Paper</option><option value="real" ${A.allow_live?'':'disabled'}>Real${A.allow_live?'':' (switch is off)'}</option></select></div>`:''}
  <div class="full sub">${esc(r.what||'')} ${r.action?'· dashboard signal: <b>'+esc(r.verdict||r.action)+'</b>':''}</div>
  <div><label>${fno?'Lots (1 lot = '+o.lot+')':'Quantity'}</label><input type="number" id="t_q" min="1" value="${qty0}"></div>
- <div><label>Limit price (live ± 0.3% if blank)</label><input type="number" id="t_p" step="${o.tick}" value="${entry?Number(entry).toFixed(2):''}"></div>
+ <div><label>${how?(side==='BUY'?'Buy when price reaches (blank = '+(how==='claude'?'Claude':'it')+' decides)':'Sell when price reaches (blank = '+(how==='claude'?'Claude':'it')+' decides)'):'Entry / limit price (live ± 0.3% if blank)'}</label><input type="number" id="t_p" step="${o.tick}" value="${ent0?Number(ent0).toFixed(2):''}"></div>
  <div><label id="t_tl">Target (sell point)</label><input type="number" id="t_t" step="${o.tick}" value="${target?Number(target).toFixed(2):''}"></div>
  <div><label id="t_sl">Stop-loss price</label><input type="number" id="t_s" step="${o.tick}" value="${stop?Number(stop).toFixed(2):''}"></div>
  <div><label>Max loss % (exit for sure here)</label><input type="number" id="t_m" step="0.5" value="${ml}"></div>
@@ -293,8 +309,8 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
  <label class="chk full"><input type="checkbox" id="t_ss" checked> Watch the trade and exit for sure at max loss %</label>
  <label class="chk full"><input type="checkbox" id="t_bn" checked> Exit early if real (trusted) negative news appears</label>
  <div class="full sum" id="t_sum"></div>
- ${mode==='real'?'<label class="chk full" style="color:var(--sell)"><input type="checkbox" id="t_ok"> I understand this sends a REAL order with real money.</label>':''}
- </div><div class="ft"><span class="err" id="t_err"></span><button class="btn" onclick="closeT()">Cancel</button><button class="btn ${mode==='real'?'danger':'primary'}" id="t_go">${mode==='real'?'Place REAL order':'Place paper order'}</button></div>`;
+ ${mode==='real'||how?`<label class="chk full" id="t_okl" style="color:var(--sell);${mode==='real'?'':'display:none'}"><input type="checkbox" id="t_ok"> I understand this sends a REAL order with real money${how?', placed automatically without asking me again':''}.</label>`:''}
+ </div><div class="ft"><span class="err" id="t_err"></span><button class="btn" onclick="closeT()">Cancel</button><button class="btn ${mode==='real'?'danger':'primary'}" id="t_go">${how?'Start '+(how==='claude'?'Claude ':'auto ')+side.toLowerCase():mode==='real'?'Place REAL order':'Place paper order'}</button></div>`;
  const upd=()=>{const q=+document.getElementById('t_q').value||1,qty=fno?q*o.lot:q,p=+document.getElementById('t_p').value||entry,tg=+document.getElementById('t_t').value,m=+document.getElementById('t_m').value,pr=document.getElementById('t_pr').value;
   const cap=estCap(o,qty,p,pr),avail=mode==='real'?(A.funds&&A.funds.available):A.paper_balance;const sg=side==='BUY'?1:-1;
   document.getElementById('t_sum').innerHTML=`Order value ${inr(qty*p)} · capital needed ≈ <b>${inr(cap)}</b> · available ${avail!=null?inr(avail):'–'} ${avail!=null&&cap>avail?'<span class="flag">(not enough)</span>':''}<br>
@@ -304,14 +320,16 @@ function ticket(id,mode,side){const r=ROWS[id];const o=r.order;const A=TR?TR.acc
   document.getElementById('t_sl').innerHTML=cs?'Stop-loss <b style="color:var(--accent)">(check point: Claude decides)</b>':'Stop-loss price';
   document.getElementById('t_at').disabled=cx;if(cx)document.getElementById('t_at').checked=false};
  t.querySelectorAll('input,select').forEach(x=>x.addEventListener('input',()=>{upd();lab()}));upd();lab();
+ if(how){const ms=document.getElementById('t_mode');ms.onchange=()=>{const rl=ms.value==='real';document.getElementById('t_okl').style.display=rl?'':'none';const g=document.getElementById('t_go');g.className='btn '+(rl?'danger':'primary');document.getElementById('t_hd').className='hd '+ms.value}}
  document.getElementById('t_go').onclick=async()=>{const err=document.getElementById('t_err');err.textContent='';
+  if(how)mode=document.getElementById('t_mode').value;
   if(mode==='real'&&!document.getElementById('t_ok').checked){err.textContent='Tick the confirmation box first.';return}
   const q=+document.getElementById('t_q').value||1;
   const body={mode,side,key:r.key,order:o,lots:q,qty:q,price:+document.getElementById('t_p').value||null,target:+document.getElementById('t_t').value||null,stop:+document.getElementById('t_s').value||null,
    max_loss_pct:+document.getElementById('t_m').value||null,product:document.getElementById('t_pr').value,auto_target:document.getElementById('t_at').checked,smart_stop:document.getElementById('t_ss').checked,
-   exit_on_bad_news:document.getElementById('t_bn').checked,typed_stop:!!sl2||document.getElementById('t_sm').value!=='smart',stop_mode:document.getElementById('t_sm').value,ai_manage:document.getElementById('t_cx').checked,confirm:mode==='real',signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence,est:r.est||null}};
+   exit_on_bad_news:document.getElementById('t_bn').checked,typed_stop:!!sl2||document.getElementById('t_sm').value!=='smart',stop_mode:document.getElementById('t_sm').value,ai_manage:document.getElementById('t_cx').checked,confirm:mode==='real',entry_mode:how||null,signal:{action:r.verdict||r.action,score:r.score,confidence:r.confidence,est:r.est||null}};
   document.getElementById('t_go').disabled=true;
-  try{await api('/api/order',body);closeT();await pollTrades();showTab('positions')}catch(e){err.textContent=e.message;document.getElementById('t_go').disabled=false}};
+  try{await api('/api/order',body);closeT();await pollTrades();if(how)draw();else showTab('positions')}catch(e){err.textContent=e.message;document.getElementById('t_go').disabled=false}};
  document.getElementById('modal').classList.add('on')}
 function closeT(){document.getElementById('modal').classList.remove('on')}
 async function exitTrade(id){if(!confirm('Exit this trade now?'))return;try{await api('/api/trade/exit',{id});pollTrades()}catch(e){alert(e.message)}}
@@ -364,7 +382,7 @@ function drawTrades(){if(!TR)return;drawDaily();const A=TR.account,S=TR.stats;co
   <td><span class="lossbar"><i style="width:${w}%;background:${w>66?'#c0503a':w>33?'#f59e0b':'#5a9a4a'}"></i></span><div class="sub">-${num(lp,1)}% of max ${t.max_loss_pct}%</div></td>
   <td class="n">${num(t.target)}</td><td class="n">${num(t.soft_stop)}</td>
   <td>${t.est?`<div class="est" style="margin-bottom:4px"><span class="tag">estimate from here</span> <b class="${t.est.expected>=0?'up':'down'}">${sinr(t.est.expected)}</b> <span class="sub">win ${t.est.win_prob}% · +₹${num(t.est.to_target,0)} to target / −₹${num(t.est.to_stop,0)} to stop</span></div>`:''}<b>${esc(t.watch&&t.watch.status)}</b>${(t.watch&&t.watch.reasons||[]).map(x=>`<div class="sub">${esc(x)}</div>`).join('')}${t.ai?`<div class="sub"><b>Claude:</b> ${esc(t.ai.decision)} (${t.ai.confidence}%) ${esc(t.ai.reason)}${t.ai.estimate_view?`<br><b>Claude on the estimate:</b> ${esc(t.ai.estimate_view)}`:''}</div>`:''}<div class="sub" style="margin-top:4px">${(t.log||[]).slice(-2).map(l=>esc(l.t+' '+l.msg)).join('<br>')}</div></td>
-  <td><button class="btn" onclick="editTrade('${t.id}')">Edit</button> <button class="btn danger" onclick="exitTrade('${t.id}')">Exit now</button></td></tr>`}).join('')+'</tbody></table>':'<div class="empty">No open trades. Use the Buy / Sell / Paper Buy / Paper Sell buttons next to any signal.</div>')}
+  <td><button class="btn" onclick="editTrade('${t.id}')">Edit</button> <button class="btn danger" onclick="${t.state==='ARMED'?`cancelArm('${t.id}')`:`exitTrade('${t.id}')`}">${t.state==='ARMED'?'Cancel auto order':'Exit now'}</button></td></tr>`}).join('')+'</tbody></table>':'<div class="empty">No open trades. Use the Buy / Sell / Paper Buy / Paper Sell buttons next to any signal.</div>')}
  const j=document.getElementById('jrn');if(j){const card=(m,x)=>`<div class="tile"><div class="k">${m==='paper'?'PAPER trading':'REAL trading'}</div><div class="v">${x.win_rate!=null?x.win_rate+'% wins':'No closed trades'}</div>
   <div class="d">${x.trades} trades (${x.wins} won, ${x.losses} lost) · gross <b class="${x.total_pnl>=0?'up':'down'}">${inr(x.total_pnl)}</b> · charges −${inr(x.total_charges)} · net <b class="${x.total_net>=0?'up':'down'}">${inr(x.total_net)}</b> · open ${inr(x.unrealized)}</div>
   <div class="d">Avg win ${inr(x.avg_win)} · avg loss ${inr(x.avg_loss)}</div><div class="d">When you followed the dashboard signal: ${x.signal_win_rate!=null?x.signal_win_rate+'% wins over '+x.signal_trades+' trades':'no data yet'}</div>

@@ -186,3 +186,20 @@ It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/
    - Monthly: all the others.
    - On an expiry day, the same-day contract is shown as well as the next one. It is marked EXPIRY TODAY and gets a tighter stop.
 3. The **Stock options** tab now holds stock options only.
+
+## Auto buy / Auto sell and Claude buy / Claude sell
+
+1. **Every row** has:
+   - Qty (or Lots) and Entry price boxes
+   - Auto buy and Auto sell tick boxes
+   - Claude buy and Claude sell buttons
+2. **Auto**:
+   - If you give a price, it enters when the price reaches it.
+   - With no price, it enters when the signal still holds, the price is back at the signal's entry level, the win chance is 50% or more, and there is no news against the trade.
+3. **Claude buy / sell**: Claude checks every 5 minutes and enters when it is at least 65% sure, using a LIMIT price within 0.5% of live. If Claude is off, the Auto rules are used instead.
+4. **Checks that always apply**:
+   - the real-trading switch and your confirmation (given once, when you set it up)
+   - day rules and the kill switch
+   - LIMIT orders only
+   - the order is cancelled at the end of the day
+5. **Fast exit**: with Claude SL or Claude exit on, if trusted news turns against a trade in its first 45 minutes, Claude is asked immediately. If Claude is unavailable, the trade exits by rule.

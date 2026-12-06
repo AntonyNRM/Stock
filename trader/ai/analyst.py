@@ -58,6 +58,18 @@ WATCH_SCHEMA = {
     "additionalProperties": False,
 }
 
+ENTRY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "decision": {"type": "string", "enum": ["ENTER_NOW", "WAIT", "CANCEL"]},
+        "limit_price": {"type": "number"},
+        "confidence": {"type": "integer"},
+        "reason": {"type": "string"},
+    },
+    "required": ["decision", "limit_price", "confidence", "reason"],
+    "additionalProperties": False,
+}
+
 SECTOR_SCHEMA = {
     "type": "object",
     "properties": {
@@ -320,6 +332,22 @@ class Analyst:
             f"Context: {json.dumps(context, default=str)}"
         )
         out = self._ask(prompt, WATCH_SCHEMA, max_tokens=4000, priority="trade")
+        return out | {"at": time.time()} if out else None
+
+    def entry(self, trade: dict, context: dict) -> dict | None:
+        """Claude buy / Claude sell: decide WHEN to enter a trade the trader has asked for."""
+        prompt = (
+            "The trader pressed 'Claude " + trade.get("side", "BUY").lower() + "' for this instrument and wants you to "
+            "pick the entry moment. Decide ENTER_NOW (give a limit_price within 0.5% of the live price), WAIT (check again "
+            "in 5 minutes) or CANCEL (the setup is gone for today). Enter when the signal still holds, the price is at a "
+            "good level (a pullback towards support for a buy, a bounce towards resistance for a sell, not a spike), the "
+            "market trend agrees, India VIX is not spiking, and there is no fresh trusted news against the trade. Pump or "
+            "fear posts are not news. Use the 'estimate' and signal_row (win chance, per-lot profit/loss) as one input. "
+            "If the trader gave a wanted price, prefer entering at or better than it. Reason: one or two plain sentences.\n\n"
+            f"Trade: {json.dumps({k: trade.get(k) for k in ('symbol', 'side', 'kind', 'qty', 'want_price', 'target', 'soft_stop', 'mode')}, default=str)}\n"
+            f"Context: {json.dumps(context, default=str)}"
+        )
+        out = self._ask(prompt, ENTRY_SCHEMA, max_tokens=3000, priority="trade")
         return out | {"at": time.time()} if out else None
 
     # ---- 3. long-term sector outlook (Analysis tab) ---------------------------

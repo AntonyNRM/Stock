@@ -146,6 +146,14 @@ class FakeAI:
     def status(self):
         return {"enabled": self.active, "has_key": True, "paused": self.paused}
 
+    entry_decision = "WAIT"
+    entry_calls = 0
+
+    def entry(self, trade, ctx):
+        import time as _t
+        self.entry_calls += 1
+        return {"decision": self.entry_decision, "limit_price": 99.5, "confidence": 80, "reason": "pullback done", "at": _t.time()}
+
 
 def test_top_bar_switches(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, allow_live=False)
@@ -360,7 +368,7 @@ def test_estimate_on_open_trade_and_claude_check(tmp_path, monkeypatch):
         if t.get("ai"):
             break
         _t.sleep(0.02)
-    assert ai.calls == 1 and any("Estimate turned against" in l["msg"] for l in t["log"])
+    assert ai.calls == 1 and any("News turned against this fresh entry" in l["msg"] for l in t["log"])
     tm.tick()
     assert t["state"] == "CLOSED" and "Claude exit" in t["exit_reason"]
     assert t["exit_estimate"] and any("Estimate at exit" in l["msg"] for l in t["log"])
@@ -377,3 +385,86 @@ def test_live_estimates_endpoint(tmp_path, monkeypatch):
     out = tm.live_estimates()
     r = out["rows"]["stocks:RELIANCE:BUY RELIANCE"]
     assert r["win_prob"] < 60 and r["expected"] < 30 and len(r["live_notes"]) == 2
+
+
+def test_auto_buy_waits_for_price_then_enters(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 98, "entry_mode": "auto",
+                  "target": 104, "stop": 96, "max_loss_pct": 5})
+    assert a["state"] == "ARMED" and a["want_price"] == 98 and tm.trades_today("paper") == 0
+    tm.tick()                                               # price 100: not yet
+    assert a["state"] == "ARMED" and "98" in a["watch"]["status"]
+    b.price = 97.9
+    tm.tick()
+    assert a["state"] == "FIRED"
+    new = next(t for t in tm.state["trades"] if t["id"] == a["fired_id"])
+    assert new["state"] == "OPEN" and new["target"] == 104 and new["qty"] == 10 and tm.trades_today("paper") == 1
+    tm.place({"mode": "paper", "side": "SELL", "order": ORDER, "qty": 1, "entry_mode": "auto"})
+    with pytest.raises(ValueError, match="already"):
+        tm.place({"mode": "paper", "side": "SELL", "order": ORDER, "qty": 1, "entry_mode": "auto"})
+
+
+def test_auto_buy_holds_off_on_bad_news_and_kill_switch_cancels(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    tm.live = type("L", (), {"snapshot": lambda self, k: {"symbol": [{"trust": 0.9, "sentiment": -0.8, "title": "x", "source": "y",
+                                                                     "published": datetime.now(timezone.utc).isoformat()}], "world": []}})()
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 101, "entry_mode": "auto"})
+    tm.tick()
+    assert a["state"] == "ARMED" and "news" in a["watch"]["status"]
+    tm.set_kill(True)
+    assert a["state"] == "CANCELLED"
+
+
+def test_auto_without_price_follows_signal(tmp_path, monkeypatch):
+    row = {"key": "RELIANCE", "action": "BUY", "entry": 100.1, "est": {"win_prob": 58},
+           "order": {"token": ORDER["token"], "side": "BUY"}}
+    tm, b = make(tmp_path, monkeypatch, payload={"recommendations": {"stocks": [row], "all": [row]}})
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "entry_mode": "auto"})
+    b.price = 101
+    tm.tick()
+    assert a["state"] == "ARMED"                            # price above the signal entry: wait for a pullback
+    b.price = 100
+    tm.tick()
+    assert a["state"] == "FIRED"
+
+
+def test_claude_buy_enters_when_claude_says_so(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch)
+    ai = FakeAI("HOLD"); tm.analyst = ai
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "entry_mode": "claude"})
+    tm.tick()
+    for _ in range(50):
+        if a.get("ai"):
+            break
+        _t.sleep(0.02)
+    assert ai.entry_calls == 1 and a["state"] == "ARMED"     # WAIT
+    ai.entry_decision = "ENTER_NOW"
+    a["ai"]["at"] = 0
+    tm.tick()
+    for _ in range(50):
+        if a.get("ai", {}).get("decision") == "ENTER_NOW":
+            break
+        _t.sleep(0.02)
+    tm.tick()
+    assert a["state"] == "FIRED" and any("Claude" in l["msg"] for l in a["log"])
+
+
+def test_armed_order_expires_at_close(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "price": 90, "entry_mode": "auto"})
+    monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 15, 12, tzinfo=M.IST))
+    tm.tick()
+    assert a["state"] == "EXPIRED"
+
+
+def test_news_against_fresh_entry_exits_when_claude_off(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    tm.live = type("L", (), {"snapshot": lambda self, k: {"symbol": [], "world": []}})()
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100, "target": 105, "stop": 97,
+                  "ai_manage": True, "stop_mode": "claude", "max_loss_pct": 10})
+    assert t["state"] == "OPEN"
+    tm.live = type("L", (), {"snapshot": lambda self, k: {"symbol": [{"trust": 0.9, "sentiment": -0.6, "title": "x", "source": "y",
+                                                                     "published": datetime.now(timezone.utc).isoformat()}], "world": []}})()
+    tm.tick()
+    assert t["state"] == "CLOSED" and "right after entry" in t["exit_reason"]

@@ -23,7 +23,8 @@ from trader.pipeline import IST, market_status, now_ist
 from trader.strategy import estimate
 from trader.trading import charges as CH
 
-DONE = {"CLOSED", "REJECTED", "CANCELLED"}
+DONE = {"CLOSED", "REJECTED", "CANCELLED", "FIRED", "EXPIRED"}
+URGENT = ("BREAKING NEWS", "NEWS AGAINST A FRESH ENTRY", "ESTIMATE TURNED AGAINST THE TRADE")
 JOURNAL_FIELDS = ["date", "time_in", "time_out", "mode", "category", "symbol", "side", "qty", "entry", "exit",
                   "pnl", "pnl_pct", "charges", "net_pnl", "exit_reason", "signal", "signal_score", "signal_confidence", "held_min", "id"]
 DEFAULT_MAX_LOSS = {"stock": 5, "holding": 8, "future": 3, "commodity": 3, "option_buy": 30, "option_sell": 50}
@@ -97,7 +98,7 @@ class TradeManager:
     def trades_today(self, mode: str) -> int:
         today = now_ist().strftime("%Y-%m-%d")
         return sum(1 for t in self.state["trades"] if t["mode"] == mode and str(t.get("created", "")).startswith(today)
-                   and t["state"] not in ("REJECTED", "CANCELLED"))
+                   and t["state"] not in ("REJECTED", "CANCELLED", "ARMED", "FIRED", "EXPIRED"))
 
     def target_hit(self, mode: str) -> bool:
         tgt = self.rules()["daily_profit_target_inr"]
@@ -312,6 +313,8 @@ class TradeManager:
 
     # ---- place --------------------------------------------------------------
     def place(self, req: dict) -> dict:
+        if req.get("entry_mode") in ("auto", "claude"):
+            return self.arm(req)
         with self.lock:
             mode = "real" if req.get("mode") == "real" else "paper"
             o = req.get("order") or {}
@@ -408,11 +411,151 @@ class TradeManager:
             self._save()
             return t
 
+    # ---- auto entry: Auto buy / Auto sell (rules) and Claude buy / Claude sell -----------------
+    def arm(self, req: dict) -> dict:
+        """Park an order that fires by itself at the right moment. Same checks as a normal order when it fires."""
+        with self.lock:
+            mode = "real" if req.get("mode") == "real" else "paper"
+            o = req.get("order") or {}
+            side = "SELL" if req.get("side") == "SELL" else "BUY"
+            how = req["entry_mode"]
+            if not o.get("symbol") or not o.get("token"):
+                raise ValueError("Missing instrument")
+            if mode == "real":
+                if not self.allow_live:
+                    raise ValueError("Real trading is off. Turn on the 'Real trading' switch at the top first.")
+                if not req.get("confirm"):
+                    raise ValueError("Real orders need your confirmation")
+                if self.state.get("kill_switch"):
+                    raise ValueError("Kill switch is ON. Turn it off first.")
+            if self.target_hit(mode):
+                raise ValueError("Daily profit target already reached. Done for the day.")
+            for x in self.state["trades"]:
+                if x["state"] == "ARMED" and x["token"] == str(o["token"]) and x["side"] == side and x["mode"] == mode:
+                    raise ValueError("There is already an auto order waiting for this one. Untick it first to change it.")
+            want = float(req["price"]) if req.get("price") else None
+            fire_req = {k: v for k, v in req.items() if k not in ("entry_mode", "price")}
+            t = {"id": uuid.uuid4().hex[:10], "created": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "mode": mode,
+                 "kind": o.get("kind", "stock"), "key": req.get("key") or o["symbol"], "symbol": o["symbol"],
+                 "token": str(o["token"]), "exchange": o.get("exchange", "NSE"), "side": side, "lot": int(o.get("lot") or 1),
+                 "qty": int(float(req.get("lots") or req.get("qty") or 1)) * (int(o.get("lot") or 1) if o.get("kind") not in ("stock", "holding") else 1),
+                 "product": self._product(o.get("kind", "stock"), req.get("product"), o.get("exchange", "NSE")),
+                 "state": "ARMED", "entry_mode": how, "max_loss_pct": float(req.get("max_loss_pct") or 5), "want_price": want, "arm_req": fire_req, "armed_ts": time.time(),
+                 "target": req.get("target"), "soft_stop": req.get("stop"), "signal": req.get("signal") or {},
+                 "ltp": None, "pnl": 0.0, "pnl_pct": 0.0, "log": [],
+                 "watch": {"status": "waiting for the right moment", "reasons": []}}
+            who = "Claude picks the entry" if how == "claude" else (
+                f"buys when the price reaches {want}" if side == "BUY" and want else
+                f"sells when the price reaches {want}" if want else "enters when the signal, price and news line up")
+            self._note(t, f"{'Claude' if how == 'claude' else 'Auto'} {side.lower()} armed ({mode}): {who}. "
+                          "Cancelled automatically at the end of the day.")
+            self.state["trades"].append(t)
+            self._save()
+            return t
+
+    def _row_for(self, t: dict) -> dict:
+        recs = (self.get_payload() or {}).get("recommendations") or {}
+        for cat in ("stocks", "commodities", "futures", "options_buy", "options_sell", "index_options_buy",
+                    "index_options_sell", "holdings", "all"):
+            for r in recs.get(cat, []):
+                if str((r.get("order") or {}).get("token")) == t["token"]:
+                    return r
+        return next((r for r in recs.get("all", []) if r.get("key") == t.get("key")), {}) or {}
+
+    def _tick_armed(self, t: dict, ltp: float | None) -> None:
+        sgn = self._sign(t)
+        now = now_ist()
+        close_at = dtime(23, 0) if t["exchange"] == "MCX" else dtime(15, 10)
+        if self.state.get("kill_switch"):
+            t["state"] = "CANCELLED"; self._note(t, "Auto order cancelled (kill switch)"); return
+        if str(t["created"])[:10] != now.strftime("%Y-%m-%d") or now.time() >= close_at:
+            t["state"] = "EXPIRED"; self._note(t, "Auto order expired at the end of the day without entering"); return
+        r = self.rules()
+        if self.target_hit(t["mode"]) or (r["max_trades_per_day"] and self.trades_today(t["mode"]) >= r["max_trades_per_day"]):
+            t["state"] = "CANCELLED"; self._note(t, "Auto order cancelled: day rule reached (profit target or max trades)"); return
+        if not self._exchange_open(t["exchange"]) or not ltp:
+            t["watch"] = {"status": "waiting for the market to open", "reasons": []}; return
+        row = self._row_for(t)
+        under = 1 if row.get("action") == "BUY" else -1 if row.get("action") == "SELL" else sgn
+        news = self._news_now(t.get("key"))
+        news_bad = news is not None and news * under <= -0.3
+        if t["entry_mode"] == "claude" and self._ai_on():
+            ai = t.get("ai") or {}
+            t["watch"] = {"status": "Claude is watching for the entry", "reasons": [ai.get("reason", "first check coming")]}
+            if ai.get("decision") == "ENTER_NOW" and (ai.get("confidence") or 0) >= 65 and time.time() - ai.get("at", 0) < 300:
+                lim = ai.get("limit_price") or ltp
+                if abs(lim - ltp) / ltp > 0.005:
+                    lim = ltp
+                self._fire(t, lim, f"Claude: {ai.get('reason', '')}")
+                return
+            if ai.get("decision") == "CANCEL" and (ai.get("confidence") or 0) >= 70 and time.time() - ai.get("at", 0) < 300:
+                t["state"] = "CANCELLED"; self._note(t, f"Claude cancelled the auto order: {ai.get('reason', '')}"); return
+            if time.time() - ai.get("at", 0) > 300 and t["id"] not in self._ai_busy:
+                self._ai_busy.add(t["id"])
+                threading.Thread(target=self._ask_entry, args=(t["id"],), daemon=True).start()
+            return
+        # rule-based (Auto, or Claude buy while Claude is off / out of credit)
+        why = []
+        if t["entry_mode"] == "claude":
+            why.append("Claude is off or out of credit, so the auto rules decide the entry")
+        if news_bad:
+            t["watch"] = {"status": "holding off: news is against this trade", "reasons": why + [f"fresh news mood {news:+.2f}"]}
+            return
+        want = t.get("want_price")
+        if want:
+            hit = ltp <= want if sgn > 0 else ltp >= want
+            t["watch"] = {"status": f"waiting for {want}", "reasons": why + [f"price now {ltp}"]}
+            if hit:
+                self._fire(t, want, f"price reached your entry {want}")
+            return
+        sig_ok = (row.get("order") or {}).get("side") == t["side"] and row.get("action") in ("BUY", "SELL")
+        lvl_ = row.get("entry")
+        est = (row.get("est") or {})
+        good_price = lvl_ is None or (ltp <= lvl_ * 1.002 if sgn > 0 else ltp >= lvl_ * 0.998)
+        good_odds = not est or est.get("win_prob", 50) >= 50
+        why += [f"signal {'still ' + row.get('action', '') if sig_ok else 'not in favour now'}",
+                f"price {ltp} vs signal entry {lvl_}", f"win chance {est.get('win_prob', '–')}%"]
+        t["watch"] = {"status": "waiting for the right moment", "reasons": why}
+        if sig_ok and good_price and good_odds:
+            self._fire(t, ltp, "signal still valid, price at the entry level, no bad news")
+
+    def _fire(self, t: dict, price: float, why: str) -> None:
+        req = dict(t["arm_req"])
+        tick = float((req.get("order") or {}).get("tick") or 0.05)
+        req["price"] = round_tick(price * (1 + 0.001 if t["side"] == "BUY" else 1 - 0.001), tick, up=(t["side"] == "BUY"))
+        try:
+            new = self.place(req)
+        except ValueError as e:
+            t["state"] = "CANCELLED"
+            self._note(t, f"Could not enter: {e}")
+            return
+        t["state"] = "FIRED"
+        t["fired_id"] = new["id"]
+        self._note(t, f"Entered: {why}. Order {new['id']} @ {new['entry_limit']}")
+        self._note(new, f"Placed by {'Claude' if t['entry_mode'] == 'claude' else 'Auto'} {t['side'].lower()}: {why}")
+
+    def _ask_entry(self, trade_id: str) -> None:
+        try:
+            t = self._get(trade_id)
+            ctx = self.context(t, "ENTRY", [f"Wanted price: {t.get('want_price') or 'none, you choose'}"])
+            ctx["signal_row"] = {k: (self._row_for(t) or {}).get(k) for k in ("action", "entry", "stop", "target", "est", "confidence")}
+            res = self.analyst.entry(t, ctx) if hasattr(self.analyst, "entry") else None
+            if res:
+                with self.lock:
+                    t["ai"] = res
+                    self._note(t, f"Claude entry check: {res['decision']} ({res['confidence']}%) {res['reason']}")
+                    self._save()
+        finally:
+            self._ai_busy.discard(trade_id)
+
     # ---- exit / update / kill -----------------------------------------------------
     def exit(self, trade_id: str, reason: str = "manual exit") -> dict:
         with self.lock:
             t = self._get(trade_id)
-            if t["state"] == "PENDING":
+            if t["state"] == "ARMED":
+                t["state"] = "CANCELLED"
+                self._note(t, "Auto order cancelled by you")
+            elif t["state"] == "PENDING":
                 self._cancel_entry(t, reason)
             elif t["state"] in ("OPEN", "EXITING"):
                 self._exit(t, reason, t.get("ltp"))
@@ -448,7 +591,9 @@ class TradeManager:
                 for t in self.state["trades"]:
                     if t["state"] not in DONE:
                         app_tokens.add(str(t["token"]))
-                        if t["state"] == "PENDING":
+                        if t["state"] == "ARMED":
+                            t["state"] = "CANCELLED"; self._note(t, "Auto order cancelled (kill switch)")
+                        elif t["state"] == "PENDING":
                             self._cancel_entry(t, "kill switch")
                         else:
                             self._exit(t, "kill switch", t.get("ltp"))
@@ -623,6 +768,10 @@ class TradeManager:
         ltp = t.get("ltp")
         sgn = self._sign(t)
 
+        if t["state"] == "ARMED":
+            self._tick_armed(t, ltp)
+            return
+
         # 1) waiting for entry fill
         if t["state"] == "PENDING":
             if t["mode"] == "paper":
@@ -741,6 +890,30 @@ class TradeManager:
                 self._exit(t, f"Claude exit: {ai.get('reason', '')}" + (f" ({ai['estimate_view']})" if ai.get("estimate_view") else ""), ltp)
                 return
 
+        # 5c2) news turned against a fresh entry (first 45 min) with Claude SL / Claude exit on: act now
+        claude_on_trade = t.get("ai_manage") or t.get("stop_mode") == "claude"
+        if claude_on_trade and time.time() - t.get("opened_ts", 0) < 2700:
+            d = self._sign(t) if t["kind"] not in ("option_buy", "option_sell") else \
+                ((-1 if str(t["symbol"]).endswith("PE") else 1) * (1 if t["kind"] == "option_buy" else -1))
+            n = self._news_now(t.get("key"))
+            if n is not None and n * d <= -0.3:
+                if not self._ai_on():
+                    self._exit(t, f"news turned against the trade right after entry (mood {n:+.2f}); Claude unavailable, exited by rule", ltp)
+                    return
+                ai = t.get("ai") or {}
+                if ai.get("trigger") != "NEWS AGAINST A FRESH ENTRY" and t["id"] not in self._ai_busy:
+                    self._note(t, f"News turned against this fresh entry (mood {n:+.2f}). Asking Claude now.")
+                    self._ai_busy.add(t["id"])
+                    threading.Thread(target=self._ask_ai, args=(t["id"], "NEWS AGAINST A FRESH ENTRY", [
+                        f"Trusted news mood for this name is {n:+.2f} since entry, against the trade. Exit now if the reason for entry is gone."]),
+                        daemon=True).start()
+        # urgent Claude EXIT (breaking news, news against a fresh entry, estimate turned) applies with Claude SL too
+        ai = t.get("ai") or {}
+        if claude_on_trade and self._ai_on() and ai.get("decision") == "EXIT" and ai.get("trigger") in URGENT \
+                and (ai.get("confidence") or 0) >= 65 and time.time() - (ai.get("at") or 0) < 900:
+            self._exit(t, f"Claude exit ({ai['trigger'].lower()}): {ai.get('reason', '')}", ltp)
+            return
+
         # 5d) the per-lot estimate turned clearly against the trade: ask Claude now instead of waiting 15 min
         est = t.get("est") or {}
         if (t.get("ai_manage") or t.get("stop_mode") == "claude") and self._ai_on() and est \
@@ -831,6 +1004,7 @@ class TradeManager:
     def _opened(self, t: dict) -> None:
         t["state"] = "OPEN"
         t["opened"] = now_ist().strftime("%H:%M:%S")
+        t["opened_ts"] = time.time()
         self._note(t, f"Entry filled @ {t['entry_price']}")
         if t.get("ai_manage") and t.get("target"):
             self._note(t, f"Claude exit is on: no fixed target order. At {t['target']} Claude decides to take profit or hold.")
@@ -934,6 +1108,7 @@ class TradeManager:
             ctx = self.context(t, verdict, reasons)
             res = self.analyst.watch(t, ctx)
             if res:
+                res["trigger"] = verdict
                 with self.lock:
                     t["ai"] = res
                     self._note(t, f"Claude says {res['decision']} ({res['confidence']}%): {res['reason']}"
