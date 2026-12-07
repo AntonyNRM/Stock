@@ -752,3 +752,47 @@ def test_open_trade_exits_when_outlook_only_falls(tmp_path, monkeypatch):
         if t["state"] != "OPEN":
             break
     assert t["state"] == "CLOSED" and "outlook turned down" in t["exit_reason"]
+
+
+def _bot_payload():
+    rows = [{"key": "RELIANCE", "action": "BUY", "entry": 100.0, "target": 106.0, "stop": 97.0, "qty": 100, "confidence": 60,
+             "est": {"win_prob": 60, "expected": 150},
+             "order": dict(ORDER, side="BUY")},
+            {"key": "TCS", "action": "BUY", "entry": 100.0, "target": 104.0, "stop": 98.0, "qty": 100, "confidence": 40,
+             "est": {"win_prob": 45, "expected": -10},                       # not good enough: never picked
+             "order": dict(ORDER, symbol="TCS-EQ", token="11536", side="BUY")}]
+    return {"recommendations": {"stocks": rows, "all": rows}}
+
+
+def test_auto_trade_picks_enters_and_stops_at_profit_target(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    with pytest.raises(ValueError):
+        tm.autotrade({"cat": "stocks", "on": True, "max_trades": 0, "max_loss": 100, "profit_target": 100})
+    bot = tm.autotrade({"cat": "stocks", "on": True, "max_trades": 2, "max_loss": 1000, "profit_target": 300})
+    assert bot["on"] and bot["mode"] == "paper"
+    tm.tick()                                                   # picks RELIANCE (TCS has a bad estimate), arms it
+    armed = [t for t in tm.state["trades"] if t["state"] == "ARMED"]
+    assert len(armed) == 1 and armed[0]["symbol"] == "RELIANCE-EQ" and armed[0]["bot"].startswith("stocks:")
+    tm.tick()                                                   # price 100 = entry: fires and fills
+    opened = [t for t in tm.state["trades"] if t["state"] == "OPEN"]
+    assert len(opened) == 1 and opened[0]["bot"] == armed[0]["bot"] and opened[0]["qty"] == 100
+    b.price = 104.5
+    tm.tick()                                                   # +₹450 gross, above the ₹300 run target
+    bot = tm.snapshot()["bots"]["stocks"]
+    assert not bot["on"] and "profit target" in bot["status"] and opened[0]["state"] == "CLOSED"
+
+
+def test_auto_trade_stops_at_max_loss_and_kill_switch(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    tm.autotrade({"cat": "stocks", "on": True, "max_trades": 3, "max_loss": 150, "profit_target": 5000})
+    tm.tick(); tm.tick()
+    t = next(x for x in tm.state["trades"] if x["state"] == "OPEN")
+    b.price = 98.4
+    tm.tick()
+    bot = tm.snapshot()["bots"]["stocks"]
+    assert not bot["on"] and "max loss" in bot["status"] and t["state"] == "CLOSED"
+    tm.autotrade({"cat": "futures", "on": True, "max_trades": 1, "max_loss": 100, "profit_target": 100})
+    tm.set_kill(True); tm.tick()
+    assert not tm.snapshot()["bots"]["futures"]["on"]
+    with pytest.raises(ValueError, match="Real trading is off"):
+        tm.autotrade({"cat": "stocks", "on": True, "max_trades": 1, "max_loss": 100, "profit_target": 100, "mode": "real"})

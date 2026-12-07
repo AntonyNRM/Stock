@@ -555,7 +555,7 @@ class TradeManager:
                 "exit_on_bad_news": bool(req.get("exit_on_bad_news", True)),
                 "stop_mode": stop_mode, "ai_exit": stop_mode == "claude" or bool(req.get("ai_exit", False)),
                 "ai_manage": bool(req.get("ai_manage", False)), "typed_stop": bool(req.get("typed_stop", False)),
-                "claude_full": bool(req.get("claude_full", False)),
+                "claude_full": bool(req.get("claude_full", False)), "bot": req.get("bot"),
                 "signal": req.get("signal") or {}, "state": "PENDING", "ltp": ltp, "pnl": 0.0, "pnl_pct": 0.0,
                 "peak_pct": 0.0, "watch": {"status": "waiting for fill", "reasons": []}, "log": [],
             }
@@ -621,7 +621,7 @@ class TradeManager:
                  "product": self._product(o.get("kind", "stock"), req.get("product"), o.get("exchange", "NSE")),
                  "state": "ARMED", "entry_mode": how, "claude_full": bool(req.get("claude_full")), "max_loss_pct": float(req.get("max_loss_pct") or 5), "want_price": want, "arm_req": fire_req, "armed_ts": time.time(),
                  "target": req.get("target"), "soft_stop": req.get("stop"), "signal": req.get("signal") or {},
-                 "ltp": None, "pnl": 0.0, "pnl_pct": 0.0, "log": [],
+                 "ltp": None, "pnl": 0.0, "pnl_pct": 0.0, "log": [], "bot": req.get("bot"),
                  "watch": {"status": "waiting for the right moment", "reasons": []}}
             who = "Claude picks the entry" if how == "claude" else (
                 f"buys when the price reaches {want}" if side == "BUY" and want else
@@ -631,6 +631,158 @@ class TradeManager:
             self.state["trades"].append(t)
             self._save()
             return t
+
+    # ---- Auto Trade: one button per tab; picks, enters and exits on its own within your limits ----------
+    BOT_LISTS = {"stocks": ["stocks"], "commodities": ["commodities"], "futures": ["futures"],
+                 "indexopt": ["index_options_buy"], "comopt": ["commodity_options_buy"], "options": ["options_buy"]}
+    BOT_NAMES = {"stocks": "Stocks", "commodities": "Commodities", "futures": "Futures", "indexopt": "Index options",
+                 "comopt": "Commodity options", "options": "Stock options"}
+
+    def autotrade(self, req: dict) -> dict:
+        """Start or stop Auto Trade for one tab. Start needs: max_trades, max_loss (₹), profit_target (₹)."""
+        cat = req.get("cat")
+        if cat not in self.BOT_LISTS:
+            raise ValueError("Unknown tab for Auto Trade")
+        with self.lock:
+            bots = self.state.setdefault("bots", {})
+            if not req.get("on"):
+                b = bots.get(cat)
+                if b and b.get("on"):
+                    self._bot_stop(cat, b, "stopped by you", exit_open=bool(req.get("exit_open")))
+                self._save()
+                return bots.get(cat) or {}
+            n, loss, prof = int(req.get("max_trades") or 0), float(req.get("max_loss") or 0), float(req.get("profit_target") or 0)
+            if n < 1 or loss <= 0 or prof <= 0:
+                raise ValueError("Give the number of trades (1+), the maximum loss (₹) and the profit target (₹)")
+            mode = "real" if req.get("mode") == "real" else "paper"
+            if mode == "real":
+                if not self.allow_live:
+                    raise ValueError("Real trading is off. Turn on the 'Real trading' switch at the top first.")
+                if not req.get("confirm"):
+                    raise ValueError("Real Auto Trade needs your confirmation")
+                if self.state.get("kill_switch"):
+                    raise ValueError("Kill switch is ON. Turn it off first.")
+            bots[cat] = {"cat": cat, "name": self.BOT_NAMES[cat], "on": True, "mode": mode, "max_trades": n,
+                         "max_loss": loss, "profit_target": prof, "started": now_ist().strftime("%Y-%m-%d %H:%M:%S"),
+                         "run": uuid.uuid4().hex[:8], "status": "looking for the best trade", "log": []}
+            self._bot_note(bots[cat], f"Started ({mode}): up to {n} trades, stop at −₹{loss:,.0f} loss or +₹{prof:,.0f} profit")
+            self._save()
+            return bots[cat]
+
+    def _bot_note(self, b: dict, msg: str) -> None:
+        b.setdefault("log", []).append(f"{now_ist().strftime('%H:%M:%S')} {msg}")
+        b["log"] = b["log"][-30:]
+        self.log(f"Auto Trade {b['name']}: {msg}")
+
+    def _bot_trades(self, b: dict) -> list[dict]:
+        tag = f"{b['cat']}:{b['run']}"
+        return [t for t in self.state["trades"] if t.get("bot") == tag]
+
+    def _bot_stop(self, cat: str, b: dict, why: str, exit_open: bool = True) -> None:
+        b["on"], b["status"], b["stopped"] = False, f"stopped: {why}", now_ist().strftime("%H:%M:%S")
+        for t in self._bot_trades(b):
+            if t["state"] == "ARMED":
+                t["state"] = "CANCELLED"; self._note(t, f"Auto Trade stopped ({why})")
+            elif exit_open and t["state"] in ("OPEN", "PENDING"):
+                try:
+                    self._exit(t, f"Auto Trade stopped: {why}", t.get("ltp"))
+                except Exception as e:
+                    self._note(t, f"Auto Trade could not exit: {e}")
+        self._bot_note(b, f"Stopped: {why}")
+
+    def bot_status(self, b: dict) -> dict:
+        ts = self._bot_trades(b)
+        net = sum((t.get("net_pnl") if t.get("net_pnl") is not None else (t.get("pnl") or 0)) for t in ts
+                  if t["state"] in ("OPEN", "EXITING", "CLOSED"))
+        entries = [t for t in ts if t["state"] in ("OPEN", "EXITING", "CLOSED", "PENDING")]
+        return {"net": round(net, 2), "entered": len(entries), "open": sum(t["state"] in ("OPEN", "EXITING", "PENDING") for t in ts),
+                "waiting": sum(t["state"] == "ARMED" for t in ts), "trades": [
+                    {"symbol": t["symbol"], "state": t["state"], "net": t.get("net_pnl", t.get("pnl")),
+                     "entry": t.get("entry_price"), "exit": t.get("exit_price"), "why": t.get("exit_reason")} for t in ts
+                    if t["state"] not in ("CANCELLED", "EXPIRED", "FIRED")]}
+
+    def _bots_tick(self) -> None:
+        bots = self.state.get("bots") or {}
+        for cat, b in bots.items():
+            if not b.get("on"):
+                continue
+            st = self.bot_status(b)
+            b.update(net=st["net"], entered=st["entered"])
+            if self.state.get("kill_switch"):
+                self._bot_stop(cat, b, "kill switch", exit_open=False); continue
+            if st["net"] <= -b["max_loss"]:
+                self._bot_stop(cat, b, f"max loss reached (₹{st['net']:,.0f})"); continue
+            if st["net"] >= b["profit_target"]:
+                self._bot_stop(cat, b, f"profit target reached (+₹{st['net']:,.0f})"); continue
+            if str(b["started"])[:10] != now_ist().strftime("%Y-%m-%d"):
+                self._bot_stop(cat, b, "new day", exit_open=False); continue
+            for t in self._bot_trades(b):                    # a pick the entry rules cancelled is not picked again
+                if t["state"] in ("CANCELLED", "EXPIRED") and t["token"] not in (b.get("skipped") or []):
+                    b.setdefault("skipped", []).append(t["token"])
+                    self._bot_note(b, f"Skipped {t['symbol']}: {((t.get('log') or [{}])[-1].get('msg') or '')[:160]}")
+            if st["open"] or st["waiting"]:
+                b["status"] = (f"in a trade ({st['entered']}/{b['max_trades']}), P&L {st['net']:+,.0f}" if st["open"]
+                               else "waiting for the right entry on its pick")
+                continue
+            if st["entered"] >= b["max_trades"]:
+                self._bot_stop(cat, b, f"all {b['max_trades']} trades done, P&L ₹{st['net']:+,.0f}"); continue
+            if not self._exchange_open("MCX" if cat in ("commodities", "comopt") else "NSE"):
+                b["status"] = "market closed: waiting for it to open"; continue
+            pick = self._bot_pick(cat, b, st)
+            if not pick:
+                continue
+            row, why = pick
+            o = row["order"]
+            left = b["max_loss"] + min(0.0, st["net"])                  # loss budget still unused
+            units = (row.get("units") or o.get("lot") or 1) if o.get("kind") != "stock" else (row.get("qty") or 1)
+            entry = row.get("entry") or row.get("price")
+            stop_loss_rs = abs(entry - row["stop"]) * units if row.get("stop") else entry * units * 0.05
+            per_trade_cap = left / max(1, b["max_trades"] - st["entered"]) if b["max_trades"] - st["entered"] > 1 else left
+            max_loss_pct = max(1.0, min(float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5)), per_trade_cap / (entry * units) * 100))
+            req = {"mode": b["mode"], "side": o["side"], "key": row.get("key"), "order": o, "lots": 1,
+                   "qty": row.get("qty") if o.get("kind") == "stock" else 1, "entry_mode": "auto",
+                   "target": row.get("target"), "stop": row.get("stop"), "max_loss_pct": round(max_loss_pct, 1),
+                   "product": "INTRADAY", "auto_target": True, "smart_stop": True, "exit_on_bad_news": True,
+                   "stop_mode": "claude" if self._ai_on() else "smart", "ai_manage": self._ai_on(),
+                   "confirm": b["mode"] == "real", "bot": f"{cat}:{b['run']}",
+                   "signal": {"action": row.get("action"), "score": row.get("score"), "confidence": row.get("confidence"),
+                              "est": row.get("est")}}
+            try:
+                self.arm(req)
+                b["status"] = f"picked {o['symbol']}: waiting for the right entry"
+                self._bot_note(b, f"Trade {st['entered'] + 1}/{b['max_trades']}: {o['side']} {o['symbol']} ({why}); "
+                                  f"stop-loss risk ≈ ₹{min(stop_loss_rs, per_trade_cap):,.0f}, max loss {max_loss_pct:.1f}%")
+            except Exception as e:
+                b["status"] = f"could not place: {e}"
+
+    def _bot_pick(self, cat: str, b: dict, st: dict):
+        recs = (self.get_payload() or {}).get("recommendations") or {}
+        done = {t["token"] for t in self._bot_trades(b) if t["state"] not in ("CANCELLED", "EXPIRED")}
+        tried = set(b.get("skipped") or [])
+        cash = self.paper_balance() if b["mode"] == "paper" else ((self.funds() or {}).get("available") or 0)
+        best, best_key = None, None
+        for lst in self.BOT_LISTS[cat]:
+            for r in recs.get(lst, []):
+                o = r.get("order") or {}
+                e = r.get("est") or {}
+                if not o.get("token") or o["token"] in done or o["token"] in tried or r.get("lean"):
+                    continue
+                if r.get("action") not in ("BUY", "SELL") or not r.get("entry") or not r.get("target") or not r.get("stop"):
+                    continue
+                if e and (e.get("win_prob", 0) < 50 or e.get("expected", 0) <= 0):
+                    continue
+                units = (r.get("units") or o.get("lot") or 1) if o.get("kind") != "stock" else (r.get("qty") or 1)
+                need = r["entry"] * units if o.get("kind") in ("stock", "option_buy") else (r.get("margin_approx") or r["entry"] * units * 0.2)
+                if cash and need > cash:
+                    continue
+                key = (e.get("expected", 0) if e else 0) * (r.get("confidence") or 0)
+                if best is None or key > best_key:
+                    best, best_key = r, key
+        if not best:
+            b["status"] = "no trade good enough right now (needs a BUY/SELL signal, 50%+ win chance, positive expected profit, affordable)"
+            return None
+        e = best.get("est") or {}
+        return best, f"confidence {best.get('confidence')}%, win chance {e.get('win_prob', '–')}%, expected {e.get('expected', 0):+,} per lot"
 
     def claude_cfg(self) -> dict:
         c = {"capital": float(self.cfg.get("claude_capital_inr", 100000)), "mode": "paper"}
@@ -1176,6 +1328,10 @@ class TradeManager:
                 self.log("Daily real loss limit hit: kill switch ON")
                 self.set_kill(True)
             self._check_target()
+            try:
+                self._bots_tick()
+            except Exception as e:
+                self.log(f"Auto Trade error: {e}")
             self.last_tick = now_ist().strftime("%H:%M:%S")
             self._save()
 
@@ -1657,6 +1813,7 @@ class TradeManager:
     def snapshot(self) -> dict:
         with self.lock:
             trades = sorted(self.state["trades"], key=lambda t: t["created"], reverse=True)
-            return {"account": self.account(), "stats": self.stats(), "daily": self.daily(),
+            bots = {c: dict(b, **self.bot_status(b)) for c, b in (self.state.get("bots") or {}).items()}
+            return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots,
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}
