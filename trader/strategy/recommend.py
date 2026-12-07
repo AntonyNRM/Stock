@@ -398,6 +398,8 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
 
     for s, side, o, exp in opt_specs:
         bad = illiquid(quotes.get(str(o["token"])))
+        if not bad and quote_fn and ltp(o) is None:
+            bad = "no live premium (price feed busy); shown again next update"
         if bad:
             out["skipped_illiquid"].append({"symbol": o["symbol"], "why": bad})
             continue

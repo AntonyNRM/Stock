@@ -275,7 +275,19 @@ def main() -> int:
             from trader.data.stream import AngelStream
             st = AngelStream(lambda: pipe.client, live_tokens, lq, log=log)
             threading.Thread(target=st.loop, daemon=True).start()
-    token = secrets.token_hex(16)
+    # page token survives restarts (./update.sh), so an open browser tab keeps working; kept out of git in data/
+    tok_file = Path(tm.dir) / ".page_token"
+    try:
+        token = tok_file.read_text().strip() if tok_file.exists() else ""
+    except OSError:
+        token = ""
+    if len(token) < 32:
+        token = secrets.token_hex(16)
+        try:
+            tok_file.write_text(token)
+            tok_file.chmod(0o600)
+        except OSError:
+            pass
     allow_orders = host in ("127.0.0.1", "localhost") or bool((settings.get("trading") or {}).get("allow_remote_orders"))
     server = ThreadingHTTPServer((host, port), make_handler(state, tm, token, allow_orders))
     log(f"Dashboard running at http://{'localhost' if host == '127.0.0.1' else host}:{port}  (Ctrl+C to stop)")

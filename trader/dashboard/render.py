@@ -281,7 +281,7 @@ function showTab(t){tab=t;history.replaceState(null,'','#'+t);document.querySele
 document.addEventListener('click',e=>{const nb=e.target.closest('nav button');if(nb){showTab(nb.dataset.t);return}
  if(e.target.closest('a,button,input,select,label,.rc'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
 const TOKEN="__TOKEN__";let TR=null;const ROWS={};let rowSeq=0;
-async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(body||{})});const j=await r.json().catch(()=>({error:'bad response'}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
+async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(body||{})});const j=await r.json().catch(()=>({error:'bad response'}));if(r.status===403&&/bad token/.test(j.error||'')){location.reload();throw new Error('Dashboard was restarted: reloading the page')}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function tradeBtns(r){if(!LIVE||!r.order)return '<span class="sub">–</span>';const id='r'+(++rowSeq);ROWS[id]=r;const live=TR&&TR.account.allow_live;
  const dis=live?'':'disabled title="Real trading is off. Turn on the Real trading switch at the top"';
  return `<div class="tb"><button class="rb" ${dis} onclick="ticket('${id}','real','BUY')">Buy</button><button class="rs" ${dis} onclick="ticket('${id}','real','SELL')">Sell</button><button class="pb" onclick="ticket('${id}','paper','BUY')">Paper Buy</button><button class="ps" onclick="ticket('${id}','paper','SELL')">Paper Sell</button></div>${rowCtl(r,id)}`}
@@ -350,8 +350,10 @@ function lvl(pctV,rsV,entry,side,what){const r=parseFloat(rsV);if(!isNaN(r)&&r>0
  const p=n/100,up=(what==='ex')===(side==='BUY');return entry*(up?1+p:1-p)}
 function estCap(o,qty,price,product){const v=qty*price;if(o.kind==='option_buy'||product==='DELIVERY')return v;if(o.kind==='stock'||o.kind==='holding')return v/5;return v*(/NIFTY/.test(o.symbol)?0.12:0.2)}
 function ticket(id,mode,side,how){const r=ROWS[id];const o=r.order;const A=TR?TR.account:{default_max_loss:{}};if(how&&!mode)mode='paper';
- const fno=!(o.kind==='stock'||o.kind==='holding');const sameDir=(r.action===side)||(r.verdict&&((side==='SELL')===/SELL|BOOK/.test(r.verdict)));
- const entry=r.entry||r.ltp||r.price;let target=sameDir?(r.target||r.target_hint):null,stop=sameDir?(r.stop||r.stop_hint):null;
+ const fno=!(o.kind==='stock'||o.kind==='holding');const isOpt=/^option/.test(o.kind||'');
+ // options: the row's own side (BUY a PE on a SELL signal is the same direction) and premium prices only, never the index/future price
+ const sameDir=isOpt?(o.side===side):((r.action===side)||(r.verdict&&((side==='SELL')===/SELL|BOOK/.test(r.verdict))));
+ const entry=isOpt?(r.entry||lqv(o.exchange,o.token)||null):(r.entry||r.ltp||r.price);let target=sameDir?(r.target||r.target_hint):null,stop=sameDir?(r.stop||r.stop_hint):null;
  if(!sameDir&&entry){const d=Math.abs((r.target_hint||entry*1.02)-entry)||entry*0.02;target=side==='BUY'?entry+d:entry-d;stop=side==='BUY'?entry-d/2:entry+d/2}
  const rc=RC[o.symbol]||{};const ai=A.ai&&A.ai.enabled;
  const sl2=lvl(rc.slp,rc.slr,entry,side,'sl'),ex2=lvl(rc.exp,rc.exr,entry,side,'ex');if(sl2)stop=sl2;if(ex2)target=ex2;
@@ -363,7 +365,7 @@ function ticket(id,mode,side,how){const r=ROWS[id];const o=r.order;const A=TR?TR
  t.innerHTML=`<div class="hd ${mode}" id="t_hd">${how?(how==='claude'?'CLAUDE ':'AUTO ')+side+' · '+esc(o.symbol):(mode==='real'?'REAL':'PAPER')+' '+side+' · '+esc(o.symbol)}</div><div class="bd">
  ${how?`<div class="full sub" style="background:#f6efe3;padding:6px 8px;border-radius:6px">${how==='claude'?'<b>Claude picks the entry.</b> Claude checks every 5 minutes (signal, price level, Nifty, VIX, news) and enters when it is 65%+ sure, at a limit price within 0.5% of live. If Claude is off or out of credit, the auto rules below are used.':'<b>Auto entry.</b> If you give an entry price it enters when the price reaches it. If blank, it enters when the signal still holds, the price is back at the signal entry level, the win chance is 50%+ and there is no fresh news against it.'} Never enters on bad news, respects your day rules and the kill switch, LIMIT order only, cancelled at the end of the day.</div>
  <div><label>Paper or real</label><select id="t_mode"><option value="paper">Paper</option><option value="real" ${A.allow_live?'':'disabled'}>Real${A.allow_live?'':' (switch is off)'}</option></select></div>`:''}
- <div class="full sub">${esc(r.what||'')} ${r.action?'· dashboard signal: <b>'+esc(r.verdict||r.action)+'</b>':''}</div>
+ <div class="full sub">${esc(r.what||'')} ${r.action?(isOpt?`· ${esc(r.underlying||r.key)} signal: <b>${esc(r.verdict||r.action)}</b> (this ${esc(r.type||'option')} is the trade for it; all prices below are the option premium)`:'· dashboard signal: <b>'+esc(r.verdict||r.action)+'</b>'):''}${isOpt&&!entry?'<div class="flag">No live premium for this option yet. Wait a few seconds for prices, or type your own entry price.</div>':''}</div>
  <div><label>${fno?'Lots (1 lot = '+o.lot+')':'Quantity'}</label><input type="number" id="t_q" min="1" value="${qty0}"></div>
  ${how?'':`<div><label>Order type</label><select id="t_ot" onchange="const m=this.value==='MARKET',p=document.getElementById('t_p');p.disabled=m;p.placeholder=m?'best ${side==='BUY'?'ask':'bid'} now':''"><option value="LIMIT">Limit: at my price</option><option value="MARKET">Market: ${side==='BUY'?'buy at the best ask':'sell at the best bid'} now</option></select></div>`}
  <div><label>${how?(side==='BUY'?'Buy when price reaches (blank = '+(how==='claude'?'Claude':'it')+' decides)':'Sell when price reaches (blank = '+(how==='claude'?'Claude':'it')+' decides)'):'Entry / limit price (live ± 0.3% if blank)'}</label><input type="number" id="t_p" step="${o.tick}" value="${ent0?Number(ent0).toFixed(2):''}"></div>
