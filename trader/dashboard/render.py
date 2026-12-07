@@ -295,7 +295,7 @@ async function claudeClick(el,id,side){const r=ROWS[id];const cur=claudeFor(r.or
 async function claudeMoney(){const C=TR.account.claude;const c=prompt('Money Claude may use for Claude buy / Claude sell (₹). It is split over the rows you tick:',C.capital);if(c===null)return;
  const m=TR.account.allow_live&&confirm('Use REAL money for Claude buy / sell?\nOK = REAL orders, Cancel = paper');
  try{await api('/api/switches',{claude:{capital:+c,mode:m?'real':'paper'}});pollTrades()}catch(e){alert(e.message)}}
-let LQ={},LQTS=null,LQERR=null;const LQSEEN={};
+let LQ={},LQTS=null,LQERR=null,LQSTREAM=null;const LQSEEN={};
 function lqv(ex,tok){const q=LQ[ex+":"+tok];return q?q.ltp:null}
 function lq(ex,tok,fb,opt){const k=ex+':'+tok,q=LQ[k];const v=q?q.ltp:fb;
  return `<span class="lq ${q&&q.pct!=null?(q.pct>=0?'u':'d'):''}" data-q="${esc(k)}"><span class="ar">${q&&q.pct!=null?(q.pct>=0?'▲':'▼'):''}</span><b>${num(v)}</b><small>${q&&q.pct!=null?(q.pct>=0?'+':'')+q.pct.toFixed(2)+'%':''}</small></span>`}
@@ -303,8 +303,8 @@ function applyLive(){document.querySelectorAll('[data-q]').forEach(el=>{const k=
   const u=q.pct==null?'':q.pct>=0?'u':'d';el.className='lq '+u;el.querySelector('b').textContent=num(q.ltp);el.querySelector('.ar').textContent=q.pct==null?'':q.pct>=0?'▲':'▼';
   el.querySelector('small').textContent=q.pct==null?'':(q.pct>=0?'+':'')+q.pct.toFixed(2)+'%';
   if(prev!=null&&prev!==q.ltp){void el.offsetWidth;el.classList.add(q.ltp>prev?'fu':'fd')}LQSEEN[k+'|'+el.dataset.i]=q.ltp});
- const st=document.getElementById('lqst');if(st){const age=LQTS?Math.round(Date.now()/1000-LQTS):null;st.innerHTML=age==null?`<span class="flag">Live prices: waiting${LQERR?' ('+esc(LQERR)+')':''}</span>`:`<span class="${age>15?'flag':''}">Live prices ${age}s ago${age>15&&LQERR?' · '+esc(LQERR):''}</span>`}}
-async function pollLive(){if(!LIVE)return;try{const r=await (await fetch('/api/live',{cache:'no-store'})).json();LQ=r.quotes||{};LQTS=r.ts;LQERR=r.error;applyLive()}catch(e){}}
+ const st=document.getElementById('lqst');if(st){const age=LQTS?Math.round(Date.now()/1000-LQTS):null;const sm=LQSTREAM?(LQSTREAM.connected?' · <b class="up">streaming</b>':' · stream reconnecting'):'';st.innerHTML=(age==null?`<span class="flag">Live prices: waiting${LQERR?' ('+esc(LQERR)+')':''}</span>`:`<span class="${age>15?'flag':''}">Live prices ${age}s ago${age>15&&LQERR?' · '+esc(LQERR):''}</span>`)+`<span class="sub">${sm}</span>`}}
+async function pollLive(){if(!LIVE)return;try{const r=await (await fetch('/api/live',{cache:'no-store'})).json();LQ=r.quotes||{};LQTS=r.ts;LQERR=r.error;LQSTREAM=r.stream;applyLive()}catch(e){}}
 const LTPSEEN={};
 function ltpCell(t,w){const k=(w||'p')+t.id,prev=LTPSEEN[k],now=t.ltp;let fl='';if(prev!=null&&now!=null&&now!==prev)fl=now>prev?'fu':'fd';LTPSEEN[k]=now;
  const ref=t.prev_ltp,dir=now==null||ref==null?'':now>ref?'u':now<ref?'d':'';

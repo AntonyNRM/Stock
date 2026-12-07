@@ -20,6 +20,42 @@ class LoginError(RuntimeError):
     pass
 
 
+class RateLimited(RuntimeError):
+    pass
+
+
+class _QuoteGate:
+    """At most one market-data call every `spacing` seconds (1.0 s = 3,600 an hour, under Angel's 5,000),
+    and a cool-down after Angel says 'exceeding access rate'."""
+    def __init__(self, spacing: float = 1.0, cooldown: float = 90.0):
+        import threading
+        self.spacing, self.cooldown = spacing, cooldown
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+        self.blocked_until = 0.0
+        self.calls = 0
+
+    def wait(self) -> None:
+        import time
+        with self.lock:
+            now = time.time()
+            if now < self.blocked_until:
+                raise RateLimited(f"Angel rate limit: pausing price requests for {self.blocked_until - now:.0f}s more")
+            delay = max(0.0, self.next_at - now)
+            self.next_at = max(now, self.next_at) + self.spacing
+            self.calls += 1
+        if delay:
+            time.sleep(delay)
+
+    def blocked(self) -> None:
+        import time
+        with self.lock:
+            self.blocked_until = time.time() + self.cooldown
+
+
+QUOTE_GATE = _QuoteGate()
+
+
 def _local_ip() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -118,8 +154,19 @@ class AngelClient:
         return float(data["ltp"]) if data and "ltp" in data else None
 
     def quotes(self, exchange_tokens: dict[str, list[str]], mode: str = "FULL") -> list[dict]:
-        """mode: LTP, OHLC or FULL. exchange_tokens like {"NSE": ["2885"], "NFO": [...]}."""
-        resp = self.api.getMarketData(mode, exchange_tokens)
+        """mode: LTP, OHLC or FULL. exchange_tokens like {"NSE": ["2885"], "NFO": [...]} (up to 50 tokens in all).
+        Every caller goes through one gate: Angel allows about 10 market-data calls a second, 500 a minute and
+        5,000 an hour, and blocks the whole account for a while when you go over."""
+        QUOTE_GATE.wait()
+        try:
+            resp = self.api.getMarketData(mode, exchange_tokens)
+        except Exception as e:
+            if "access rate" in str(e).lower():
+                QUOTE_GATE.blocked()
+            raise
+        if isinstance(resp, dict) and "access rate" in str(resp.get("message", "")).lower():
+            QUOTE_GATE.blocked()
+            raise RuntimeError(f"Angel: {resp.get('message')}")
         return (resp.get("data") or {}).get("fetched", []) if resp else []
 
     def candles(self, exchange: str, token: str, interval: str,

@@ -87,5 +87,6 @@ news:
     - https://www.business-standard.com/rss/markets-106.rss
 
 live_quotes:                  # live prices on every tab (LTP, day change, bid/ask), independent of the 5-minute analysis
-  seconds: 2                  # while the market is open
-  closed_seconds: 30          # while it is closed
+  stream: true                # Angel WebSocket streaming: every tick, no request limits (REST fills gaps)
+  seconds: 3                  # REST refresh while the market is open (Angel caps requests; 1 call/s max is enforced)
+  closed_seconds: 300         # REST refresh for a closed exchange

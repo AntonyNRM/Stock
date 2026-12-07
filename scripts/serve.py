@@ -262,11 +262,19 @@ def main() -> int:
         m = market_status()
         return m["mcx_open"] if ex == "MCX" else m["nse_open"]
     lq_cfg = settings.get("live_quotes") or {}
-    lq = LiveQuotes(lambda: pipe.client, live_tokens, ex_open, float(lq_cfg.get("seconds", 2)),
-                    float(lq_cfg.get("closed_seconds", 30)), log=log)
+    def priority():
+        snap = tm.snapshot()
+        return [("NSE", "99926000")] + [(t["exchange"], t["token"]) for t in snap["open"]]
+    lq = LiveQuotes(lambda: pipe.client, live_tokens, ex_open, float(lq_cfg.get("seconds", 3)),
+                    float(lq_cfg.get("closed_seconds", 300)), log=log, get_priority=priority)
     state.live = lq
+    tm.feed = lq                                   # the trade monitor reads the same prices: no extra requests
     if not pipe.offline:
         threading.Thread(target=lq.loop, daemon=True).start()
+        if lq_cfg.get("stream", True):             # Angel WebSocket: every tick, no request limits
+            from trader.data.stream import AngelStream
+            st = AngelStream(lambda: pipe.client, live_tokens, lq, log=log)
+            threading.Thread(target=st.loop, daemon=True).start()
     token = secrets.token_hex(16)
     allow_orders = host in ("127.0.0.1", "localhost") or bool((settings.get("trading") or {}).get("allow_remote_orders"))
     server = ThreadingHTTPServer((host, port), make_handler(state, tm, token, allow_orders))

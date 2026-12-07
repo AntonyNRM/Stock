@@ -66,7 +66,7 @@ def book_of(q: dict) -> dict:
     except (TypeError, ValueError):
         ltp = None
     return {"bid": best("buy"), "ask": best("sell"), "last_trade_ts": ltt, "volume": vol, "ltp": ltp,
-            "fetched": time.time()}
+            "fetched": q.get("_ts") or time.time()}
 
 
 def angel_stamp(price: float, what: str, bk: dict) -> dict:
@@ -409,6 +409,12 @@ class TradeManager:
         return m["mcx_open"] if exchange == "MCX" else m["nse_open"]
 
     def _quote_book(self, exchange: str, token: str) -> tuple[float | None, dict]:
+        feed = getattr(self, "feed", None)
+        q = feed.fresh(exchange, str(token), 3.0) if feed is not None else None   # streamed in the last 3 s
+        if q and q.get("ltp"):
+            bk = book_of(q)
+            self.book[f"{exchange}:{token}"] = bk
+            return float(q["ltp"]), bk
         c = self.get_client()
         if not c:
             return None, {}
@@ -716,8 +722,11 @@ class TradeManager:
         r = self.rules()
         if self.target_hit(t["mode"]) or (r["max_trades_per_day"] and self.trades_today(t["mode"]) >= r["max_trades_per_day"]):
             t["state"] = "CANCELLED"; self._note(t, "Auto order cancelled: day rule reached (profit target or max trades)"); return
-        if not self._exchange_open(t["exchange"]) or not ltp:
+        if not self._exchange_open(t["exchange"]):
             t["watch"] = {"status": "waiting for the market to open", "reasons": []}; return
+        if not ltp:
+            why = (self.last_tick_error or "no price received yet")[:160]
+            t["watch"] = {"status": f"market open, waiting for a live price from Angel ({why})", "reasons": []}; return
         row = self._row_for(t)
         under = 1 if row.get("action") == "BUY" else -1 if row.get("action") == "SELL" else sgn
         news = self._news_now(t.get("key"))
@@ -1021,10 +1030,31 @@ class TradeManager:
                     u = self._underlying(t)
                     if u:                                   # index / stock price, to value options that hardly trade
                         by_ex.setdefault(u[1], []).append(u[0])
+                # prices come from the shared live feed (stream / rate-limited REST); ask Angel directly only
+                # for what the feed does not have fresh, so the account never goes over Angel's request limits
+                feed = getattr(self, "feed", None)
+                cached: dict[str, list[dict]] = {}
+                if feed is not None:
+                    for ex in list(by_ex):
+                        left = []
+                        for tok in sorted(set(by_ex[ex])):
+                            q = feed.fresh(ex, tok, 10.0)
+                            if q:
+                                cached.setdefault(ex, []).append(q)
+                            else:
+                                left.append(tok)
+                        by_ex[ex] = left
+                    by_ex = {ex: v for ex, v in by_ex.items() if v}
+                    if not self._exchange_open("NSE") and "NSE" in by_ex:   # Nifty / VIX don't move after 3:30
+                        by_ex["NSE"] = [x for x in by_ex["NSE"] if x not in (nifty_tok, vix_tok)]
+                        by_ex = {ex: v for ex, v in by_ex.items() if v}
                 errs = []
-                for ex, toks in by_ex.items():              # one exchange failing must not freeze the others
+                for ex in set(by_ex) | set(cached):         # one exchange failing must not freeze the others
                     try:
-                        for q in c.quotes({ex: sorted(set(toks))}, "FULL"):
+                        qs = list(cached.get(ex, []))
+                        if by_ex.get(ex):
+                            qs += c.quotes({ex: sorted(set(by_ex[ex]))}, "FULL")
+                        for q in qs:
                             tok = str(q.get("symbolToken"))
                             if q.get("ltp"):
                                 # keyed by exchange too: the same token number can be a different instrument
@@ -1038,7 +1068,8 @@ class TradeManager:
                     except Exception as e:
                         errs.append(f"{ex}: {e}")
                 self.last_tick_error = f"price feed: {'; '.join(errs)}" if errs else None
-                self.last_price_ts = time.time() if len(errs) < len(by_ex) else self.last_price_ts
+                if prices:
+                    self.last_price_ts = time.time()
             self.orders = {}
             if c and any(t["mode"] == "real" for t in active):
                 try:
