@@ -582,3 +582,53 @@ def test_paper_buy_fills_at_ask_and_moves_with_book(tmp_path, monkeypatch):
     b.bid, b.ask = 103.0, 105.0                                          # book moves up, LTP (100) does not
     tm.tick()
     assert t["ltp"] == 104.0 and t["pnl"] == 30.0 and t["last_traded"] == 100
+
+
+OPT = {"kind": "option", "symbol": "NIFTYNXT5029DEC2673400CE", "token": "55555", "exchange": "NSE", "lot": 25, "tick": 0.05}
+
+
+def test_option_with_one_sided_book_moves_with_index(tmp_path, monkeypatch):
+    payload = {"recommendations": {"index_options_buy": [
+        {"key": "NIFTYNXT50", "order": OPT, "u_token": "77777", "u_ex": "NSE"}]}}
+    tm, b = make(tmp_path, monkeypatch, payload=payload)
+    spot = {"v": 73433.6}
+    orig = b.quotes
+    def quotes(ex, mode="FULL"):
+        out = orig(ex, mode)
+        for q in out:
+            if q["symbolToken"] == OPT["token"]:
+                q["ltp"] = 1738.55
+                q["depth"] = {"buy": [], "sell": [{"price": 2390.0}]}       # bid empty, ask far away, no trades
+            if q["symbolToken"] == "77777":
+                q["ltp"] = spot["v"]
+        return out
+    b.quotes = quotes
+    b.price = 1738.55
+    t = tm.place({"mode": "paper", "side": "BUY", "order": OPT, "lots": 1, "price": 1740, "max_loss_pct": 30})
+    t["state"], t["entry_price"] = "OPEN", 1738.55                          # filled earlier, as in the screenshot
+    tm.tick()
+    assert t["u_token"] == "77777" and abs(t["ltp"] - 1738.55) < 1 and abs(t["pnl"]) < 25
+    spot["v"] = 73650.0                                                     # index up ~216 points
+    tm.tick()
+    assert t["mark_src"] == "model" and t["ltp"] > 1800 and t["pnl"] > 1500
+    spot["v"] = 73200.0
+    tm.tick()
+    assert t["ltp"] < 1738.55 and t["pnl"] < 0
+
+
+def test_market_order_uses_best_ask_and_blocks_wide_book(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    orig = b.quotes
+    def quotes(ex, mode="FULL"):
+        out = orig(ex, mode)
+        for q in out:
+            if q["symbolToken"] == ORDER["token"]:
+                q["depth"] = {"buy": [{"price": b.bid}], "sell": [{"price": b.ask}]}
+        return out
+    b.quotes, b.bid, b.ask = quotes, 99.9, 100.1
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "order_type": "MARKET", "max_loss_pct": 20})
+    assert t["order_type"] == "MARKET" and t["state"] == "OPEN" and t["entry_price"] == 100.1
+    b.bid, b.ask = None, 130.0
+    import pytest
+    with pytest.raises(ValueError, match="Market buy blocked|No seller"):
+        tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "order_type": "MARKET"})

@@ -31,7 +31,7 @@ trading:
   claude_capital_inr: 100000  # Claude buy / sell: total money Claude may use, split over the rows you tick (change in the top bar)
   max_order_value_inr: 200000 # refuse any single real order bigger than this
   limit_buffer_pct: 0.3       # limit price = live price +/- this % (SEBI bans market orders for API)
-  monitor_seconds: 15         # how often open trades are checked
+  monitor_seconds: 3          # how often open trades are checked (live P&L)
   default_max_loss_pct:       # smart stop: exit when loss reaches this % (editable per trade)
     stock: 5
     holding: 8

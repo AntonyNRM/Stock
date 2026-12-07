@@ -123,7 +123,7 @@ def analysis_loop(state: State, settings: dict, eng: SectorEngine, log) -> None:
 
 
 def monitor(tm: TradeManager, settings: dict, log) -> None:
-    every = float((settings.get("trading") or {}).get("monitor_seconds", 15))
+    every = float((settings.get("trading") or {}).get("monitor_seconds", 3))
     while True:
         try:
             tm.tick()

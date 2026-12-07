@@ -322,6 +322,20 @@ class TradeManager:
         m = market_status()
         return m["mcx_open"] if exchange == "MCX" else m["nse_open"]
 
+    def _quote_book(self, exchange: str, token: str) -> tuple[float | None, dict]:
+        c = self.get_client()
+        if not c:
+            return None, {}
+        try:
+            q = c.quotes({exchange: [str(token)]}, "FULL")
+            if q and q[0].get("ltp"):
+                bk = book_of(q[0])
+                self.book[str(token)] = bk
+                return float(q[0]["ltp"]), bk
+        except Exception:
+            pass
+        return self._ltp(exchange, token), {}
+
     def _ltp(self, exchange: str, token: str) -> float | None:
         c = self.get_client()
         if not c:
@@ -400,11 +414,27 @@ class TradeManager:
             if mode == "real" and not self._exchange_open(o.get("exchange", "NSE")):
                 raise ValueError("Market is closed for this exchange. Real orders only during market hours.")
 
-            ltp = self._ltp(o["exchange"], o["token"]) or float(req.get("price") or 0)
+            market = str(req.get("order_type") or "").upper() == "MARKET"
+            ltp, bk = self._quote_book(o["exchange"], o["token"])
+            ltp = ltp or float(req.get("price") or 0)
             if not ltp:
                 raise ValueError("No live price available for this instrument")
             buf = float(self.cfg.get("limit_buffer_pct", 0.3)) / 100
-            price = float(req.get("price") or 0) or ltp * (1 + buf if side == "BUY" else 1 - buf)
+            if market:
+                # "Market" = buy at the best ask / sell at the best bid right now. Sent as a LIMIT at that price
+                # plus a small buffer, because SEBI does not allow plain market orders from API / algo trading.
+                best = bk.get("ask") if side == "BUY" else bk.get("bid")
+                if not best:
+                    raise ValueError(f"No {'seller' if side == 'BUY' else 'buyer'} in the order book right now, so a market "
+                                     f"{side.lower()} can't fill. Use a limit price instead.")
+                if abs(best - ltp) / ltp > 0.05:
+                    raise ValueError(f"Market {side.lower()} blocked: the best {'ask' if side == 'BUY' else 'bid'} is {best}, "
+                                     f"{abs(best - ltp) / ltp * 100:.0f}% away from the last price {ltp}. This contract hardly "
+                                     "trades; you would pay far more than it is worth.")
+                ltp = best
+                price = best * (1 + buf if side == "BUY" else 1 - buf)
+            else:
+                price = float(req.get("price") or 0) or ltp * (1 + buf if side == "BUY" else 1 - buf)
             price = round_tick(price, tick, up=(side == "BUY"))
             if abs(price - ltp) / ltp > 0.05:
                 raise ValueError(f"Limit price {price} is more than 5% away from live price {ltp}")
@@ -427,7 +457,7 @@ class TradeManager:
                 "mode": mode, "kind": kind, "key": req.get("key") or o["symbol"], "symbol": o["symbol"],
                 "token": str(o["token"]), "exchange": o["exchange"], "tick": tick, "lot": lot, "side": side,
                 "qty": qty, "product": self._product(kind, req.get("product"), o["exchange"]),
-                "entry_limit": price, "target": target, "soft_stop": stop, "max_loss_pct": max_loss,
+                "entry_limit": price, "order_type": "MARKET" if market else "LIMIT", "target": target, "soft_stop": stop, "max_loss_pct": max_loss,
                 "auto_target": bool(req.get("auto_target", True)), "smart_stop": bool(req.get("smart_stop", True)),
                 "exit_on_bad_news": bool(req.get("exit_on_bad_news", True)),
                 "stop_mode": stop_mode, "ai_exit": stop_mode == "claude" or bool(req.get("ai_exit", False)),
@@ -533,6 +563,57 @@ class TradeManager:
                 if str((r.get("order") or {}).get("token")) == t["token"]:
                     return r
         return next((r for r in recs.get("all", []) if r.get("key") == t.get("key")), {}) or {}
+
+    def _underlying(self, t: dict) -> tuple[str, str] | None:
+        """(token, exchange) of the index / stock behind an option trade; looked up once from the signal row."""
+        if "option" not in str(t.get("kind", "")) and not str(t.get("symbol", "")).endswith(("CE", "PE")):
+            return None
+        if not t.get("u_token"):
+            r = self._row_for(t)
+            if r.get("u_token"):
+                t["u_token"], t["u_ex"] = str(r["u_token"]), r.get("u_ex") or "NSE"
+            else:
+                sym = str(t.get("symbol", "")).upper()
+                for st in ((self.get_payload() or {}).get("recommendations") or {}).get("index_status") or []:
+                    for nm in (st.get("fno"), st.get("key")):
+                        nm = str(nm or "").upper() if isinstance(nm, str) else ""
+                        if nm and st.get("u_token") and sym.startswith(nm) and sym[len(nm):len(nm) + 1].isdigit():
+                            t["u_token"], t["u_ex"] = str(st["u_token"]), st.get("u_ex") or "NSE"
+                            break
+                    if t.get("u_token"):
+                        break
+        return (t["u_token"], t.get("u_ex") or "NSE") if t.get("u_token") else None
+
+    def _model_price(self, t: dict, prices: dict, bk: dict) -> float | None:
+        """Option that hardly trades (no trade for 2+ min and an empty bid or ask): value it from the live
+        index / stock price with Black-Scholes, using the volatility implied by the entry price.
+        Kept inside the bid / ask that exists, so it never shows more than you could really sell for."""
+        u = self._underlying(t)
+        spot = prices.get(u[0]) if u else None
+        if spot:
+            t["u_ltp"] = spot
+        if not spot or t["state"] != "OPEN" or not t.get("entry_price"):
+            return None
+        from trader.strategy import optmodel
+        if not t.get("iv"):
+            t["iv"] = optmodel.calibrate(t["symbol"], t["entry_price"], spot)
+            t["u_entry"] = spot
+            if not t["iv"]:
+                return None
+        bid, ask = bk.get("bid"), bk.get("ask")
+        ltt = bk.get("last_trade_ts")
+        stale = ltt is None or time.time() - ltt > 120
+        if not stale or (bid and ask and ask >= bid and (ask - bid) / ask <= 0.05):
+            return None                                   # a real, fresh price or a tight two-sided book is better
+        fair = optmodel.fair(t["symbol"], spot, t["iv"])
+        if fair is None:
+            return None
+        if ask:
+            fair = min(fair, ask)
+        if bid:
+            fair = max(fair, bid)
+        t["mark_src"] = "model"
+        return round(fair, 2)
 
     def _tick_armed(self, t: dict, ltp: float | None) -> None:
         sgn = self._sign(t)
@@ -825,6 +906,9 @@ class TradeManager:
                 by_ex: dict[str, list[str]] = {"NSE": [nifty_tok, vix_tok]}
                 for t in active:
                     by_ex.setdefault(t["exchange"], []).append(t["token"])
+                    u = self._underlying(t)
+                    if u:                                   # index / stock price, to value options that hardly trade
+                        by_ex.setdefault(u[1], []).append(u[0])
                 errs = []
                 for ex, toks in by_ex.items():              # one exchange failing must not freeze the others
                     try:
@@ -870,6 +954,10 @@ class TradeManager:
             t["last_traded"] = ltp
             t["book"] = bk
             ltp = mark_price(ltp, bk)             # illiquid contract: value at the live bid/ask, not a stale last trade
+            t["mark_src"] = "ltp" if ltp == t["last_traded"] else "mid"
+        model = self._model_price(t, prices, bk or {})
+        if model is not None:
+            ltp = model
         if ltp:
             if t.get("ltp") and ltp != t["ltp"]:
                 t["prev_ltp"] = t["ltp"]                 # for the up / down arrow and flash on the dashboard
