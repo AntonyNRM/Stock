@@ -228,6 +228,9 @@ MCX_MARGIN = {"GOLD": 0.10, "GOLDM": 0.10, "SILVER": 0.12, "SILVERM": 0.12, "CRU
               "NATURALGAS": 0.30, "COPPER": 0.10, "ZINC": 0.10, "LEAD": 0.10, "ALUMINIUM": 0.10}
 
 
+LIQUID_MCX_OPTIONS = {"CRUDEOIL", "NATURALGAS", "GOLD", "SILVER"}
+
+
 def order_info(kind: str, symbol: str, token: str, exchange: str, lot: int, tick: float, side: str,
                mult: float = 1.0) -> dict:
     """Everything the order ticket needs to place this trade. mult = rupees per point per unit of quantity
@@ -302,7 +305,10 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
     fno = [s for s in scored if s.u.fno and s.action != "WAIT"]
     idx = [s for s in fno if s.u.category == "index"]
     stk = sorted([s for s in fno if s.u.category == "stock"], key=lambda s: -abs(s.final))[:8]
-    com = [s for s in scored if s.u.category == "commodity" and s.action != "WAIT"]
+    # commodities: every BUY / SELL signal, plus the busiest MCX option markets even on WAIT (option BUYING only,
+    # in the direction the score leans, marked low confidence) so the tab always has the main contracts
+    com = [s for s in scored if s.u.category == "commodity" and (s.action != "WAIT" or s.u.key in LIQUID_MCX_OPTIONS)]
+    lean = lambda s: s.action if s.action != "WAIT" else ("BUY" if s.final >= 0 else "SELL")
     picks = idx + stk + com
 
     futs: dict[str, dict] = {}
@@ -323,11 +329,11 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
                 continue
             strikes = sorted({strike_of(i) for i in chain})
             atm = min(strikes, key=lambda k: abs(k - s.price))
-            want = "CE" if s.action == "BUY" else "PE"
+            want = "CE" if lean(s) == "BUY" else "PE"
             o = next((i for i in chain if strike_of(i) == atm and option_type(i) == want), None)
             if o:
                 opt_specs.append((s, "buy", o, exp))
-            if n:                                     # sell side: nearest expiry only
+            if n or s.action == "WAIT":               # sell side: nearest expiry, real signals only
                 continue
             d_atr = _daily_atr(s)
             if s.action == "BUY":   # bullish -> sell put below price
@@ -415,8 +421,8 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
             extra |= {"units": round(units), "mult": mult}
         row = _base_row(s)
         if side == "buy":
-            under = levels(s.price, _atr30(s), s.action)
-            up = "UP" if s.action == "BUY" else "DOWN"
+            under = levels(s.price, _atr30(s), lean(s))
+            up = "UP" if lean(s) == "BUY" else "DOWN"
             row["order"] = order_info("option_buy", o["symbol"], o["token"], ex, lot, tick_of(o), "BUY", mult)
             row |= {"what": f"BUY {o['symbol']}", "strike": strike_of(o), "type": option_type(o),
                     "expiry": o.get("expiry"), "lot": lot, "premium": prem,
@@ -429,6 +435,10 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
                 floor = 0.5 if days == 0 else 0.6               # expiry day: tighter stop, decay is brutal
                 row |= {"entry": round(prem, 2), "stop": round(max(prem * floor, prem - move_s), 2),
                         "target": round(prem + move_t, 2), "capital": round(prem * units)}
+            if s.action == "WAIT":
+                row["lean"] = True
+                row["plain"] = (f"LOW CONFIDENCE: the signal is WAIT, only leaning {up}. Shown because this is one of the "
+                                f"busiest MCX option markets. Small size only. " + row["plain"])
             dest = "index_options_buy" if is_idx else "commodity_options_buy" if is_com else "options_buy"
         else:
             k = strike_of(o)

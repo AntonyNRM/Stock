@@ -227,3 +227,28 @@ def test_commodity_options_and_money_per_lot():
     assert abs(lead["contract_value"] - lead["price"] * 5000) < 100 and lead["margin_approx"] > 0
     crude = next(r for r in recs["commodities"] if r["key"] == "CRUDEOIL")
     assert crude["units"] == 100 and crude["order"]["mult"] == 1
+
+
+def test_busy_commodity_options_shown_on_wait():
+    from trader.strategy import recommend as R
+    instr = list(INSTR) + [
+        {"token": "cr", "symbol": "CRUDEOIL18DEC26FUT", "name": "CRUDEOIL", "instrumenttype": "FUTCOM", "exch_seg": "MCX",
+         "expiry": "18DEC2026", "strike": "-1", "lotsize": "100"}]
+    for k in range(1000, 1300, 50):
+        for typ in ("CE", "PE"):
+            instr.append({"token": f"co{k}{typ}", "symbol": f"CRUDEOIL15DEC26{k}{typ}", "name": "CRUDEOIL",
+                          "instrumenttype": "OPTFUT", "exch_seg": "MCX", "expiry": "15DEC2026",
+                          "strike": f"{k * 100}.000000", "lotsize": "100"})
+    uni = build_universe(instr, TODAY, stock_symbols=["RELIANCE"])
+    techs, prices = {}, {}
+    for u in uni:
+        b = base(0.0, 1100); techs[u.key] = analyse_all(build_timeframes(b)); prices[u.key] = b["5m"][-1][4]
+    from trader.news.aggregate import SymbolNews
+    scored = [score(u, techs[u.key], SymbolNews(u.key), 0.0, prices[u.key]) for u in uni]
+    for s in scored:
+        if s.u.key == "CRUDEOIL":
+            s.action, s.final = "WAIT", -0.1
+    recs = build(scored, instr, TODAY, lambda ex: {t: {"ltp": 30.0} for toks in ex.values() for t in toks}, 20000)
+    cb = [r for r in recs["commodity_options_buy"] if r["underlying"] == "CRUDEOIL"]
+    assert cb and cb[0]["type"] == "PE" and cb[0].get("lean") and "LOW CONFIDENCE" in cb[0]["plain"]
+    assert not [r for r in recs["commodity_options_sell"] if r["underlying"] == "CRUDEOIL"]
