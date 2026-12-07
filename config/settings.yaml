@@ -32,6 +32,7 @@ trading:
   max_order_value_inr: 200000 # refuse any single real order bigger than this
   limit_buffer_pct: 0.3       # limit price = live price +/- this % (SEBI bans market orders for API)
   monitor_seconds: 3          # how often open trades are checked (live P&L)
+  min_chase_profit_inr: 2000  # auto order: if price jumps past the entry, buy at market only if this much (after charges) is still left to the target
   default_max_loss_pct:       # smart stop: exit when loss reaches this % (editable per trade)
     stock: 5
     holding: 8

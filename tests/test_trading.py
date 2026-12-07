@@ -692,3 +692,63 @@ def test_old_paper_exit_repriced_from_angel_candles(tmp_path, monkeypatch):
     assert round(t["pnl"], 2) == round((105.5 - t["entry_price"]) * 20, 2)
     assert list(tmp_path.glob("trades.before-angel-check-*.json"))
     assert tm.verify_paper_prices() == 0                       # only once
+
+
+class Clock:
+    def __init__(self, t=1_796_700_000.0):
+        self.t = t
+    def __call__(self):
+        return self.t
+
+
+def _armed(tmp_path, monkeypatch, row_extra=None, req_extra=None):
+    row = {"key": "RELIANCE", "action": "BUY", "entry": 100.0, "target": 110.0, "stop": 96.0, "est": {"win_prob": 60},
+           "order": {"token": ORDER["token"], "side": "BUY"}} | (row_extra or {})
+    payload = {"recommendations": {"stocks": [row], "all": [row]}}
+    tm, b = make(tmp_path, monkeypatch, payload=payload)
+    clk = Clock(); monkeypatch.setattr(M.time, "time", clk)
+    b.price = 100.5
+    a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 500, "entry_mode": "auto"} | (req_extra or {}))
+    return tm, b, a, clk, payload
+
+
+def test_auto_order_chases_a_jump_with_room_left(tmp_path, monkeypatch):
+    tm, b, a, clk, _ = _armed(tmp_path, monkeypatch)
+    for px in (100.5, 101.0, 101.6, 102.2):            # jumps past the 100 entry and keeps rising
+        b.price = px; tm.tick(); clk.t += 70
+    assert a["state"] == "FIRED" and "market price" in " ".join(map(str, a["log"]))
+
+
+def test_auto_order_cancels_when_the_jump_fades(tmp_path, monkeypatch):
+    tm, b, a, clk, _ = _armed(tmp_path, monkeypatch)
+    for px in (100.5, 108.0, 107.5):                    # jumped almost to the target: too little left to chase
+        b.price = px; tm.tick(); clk.t += 70
+        if a["state"] != "ARMED":
+            break
+    assert a["state"] == "CANCELLED" and "Not chasing" in str(a["log"][-1])
+
+
+def test_auto_order_cancels_below_stop_and_when_signal_goes(tmp_path, monkeypatch):
+    tm, b, a, clk, payload = _armed(tmp_path, monkeypatch)
+    b.price = 95.5; tm.tick()
+    assert a["state"] == "CANCELLED" and "through the stop" in str(a["log"][-1])
+    tm2, b2, a2, clk2, p2 = _armed(tmp_path / "x", monkeypatch)
+    p2["recommendations"]["stocks"][0]["action"] = "SELL"; p2["recommendations"]["stocks"][0]["order"]["side"] = "SELL"
+    tm2.tick(); assert a2["state"] == "ARMED"
+    clk2.t += 61; tm2.tick()
+    assert a2["state"] == "CANCELLED" and "no longer supports" in str(a2["log"][-1])
+
+
+def test_open_trade_exits_when_outlook_only_falls(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    clk = Clock(); monkeypatch.setattr(M.time, "time", clk)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 101, "max_loss_pct": 10,
+                  "target": 110, "stop": 95})
+    assert t["state"] == "OPEN"
+    monkeypatch.setattr(M.estimate, "open_trade", lambda tr, base, live: {"win_prob": 30, "expected": -40, "to_target": 50,
+                                                                          "to_stop": 60, "adj_pts": 0, "notes": []})
+    for px in (100, 100, 99.8, 99.5, 99.2):
+        b.price = px; tm.tick(); clk.t += 70
+        if t["state"] != "OPEN":
+            break
+    assert t["state"] == "CLOSED" and "outlook turned down" in t["exit_reason"]

@@ -711,6 +711,45 @@ class TradeManager:
         t["mark_src"] = "model"
         return round(fair, 2)
 
+    def _momentum(self, t: dict, ltp: float | None) -> float | None:
+        """% move over the last ~3 minutes (positive = rising). Samples are kept on the trade every ~10 s."""
+        if not ltp:
+            return None
+        now = time.time()
+        h = t.setdefault("px_hist", [])
+        if not h or now - h[-1][0] >= 10:
+            h.append([now, ltp])
+        while h and now - h[0][0] > 900:
+            h.pop(0)
+        old = next((p for ts, p in h if now - ts <= 200), None)
+        first = h[0]
+        if now - first[0] < 60 or not old:
+            return None
+        return round((ltp - old) / old * 100, 2)
+
+    def _plan_from(self, t: dict, row: dict, ltp: float) -> dict:
+        """What buying (or selling) right now at `ltp` is worth: rupees to the target and to the stop, win chance,
+        charges and the expected result, using the signal's own levels (option premium for options)."""
+        sgn = self._sign(t)
+        ar = t.get("arm_req") or {}
+        tgt = t.get("target") or ar.get("target") or row.get("target")
+        stp = t.get("soft_stop") or ar.get("stop") or row.get("stop")
+        lot = int(t.get("lot") or (row.get("order") or {}).get("lot") or 1)
+        qty = t.get("qty") or lot
+        units = qty * float(t.get("mult") or (row.get("order") or {}).get("mult") or 1)
+        p = ((row.get("est") or {}).get("win_prob") or 50) / 100
+        up = max(0.0, (tgt - ltp) * sgn) * units if tgt else 0.0
+        down = max(0.0, (ltp - stp) * sgn) * units if stp else ltp * units * 0.3
+        try:
+            ch = CH.compute(t["kind"], t.get("product") or "INTRADAY", t["exchange"], t["side"], units, ltp,
+                            tgt or ltp, self.charge_cfg)["total"]
+        except Exception:
+            ch = 0.0
+        known = bool(tgt and stp)
+        return {"target": tgt, "stop": stp, "up": round(up), "down": round(down), "p": p, "charges": round(ch),
+                "net_up": round(up - ch) if tgt else None,
+                "expected": round(p * up - (1 - p) * down - ch) if known else None}
+
     def _tick_armed(self, t: dict, ltp: float | None) -> None:
         sgn = self._sign(t)
         now = now_ist()
@@ -754,22 +793,73 @@ class TradeManager:
             t["watch"] = {"status": "holding off: news is against this trade", "reasons": why + [f"fresh news mood {news:+.2f}"]}
             return
         want = t.get("want_price")
+        lvl_ = want or row.get("entry")
+        est = (row.get("est") or {})
+        recs = (self.get_payload() or {}).get("recommendations")
+        sig_ok = (row.get("order") or {}).get("side") == t["side"] and row.get("action") in ("BUY", "SELL")
+        mom = self._momentum(t, ltp)
+        plan = self._plan_from(t, row, ltp)
+        t["plan"] = plan
+        rising = mom is None or mom * sgn >= 0
+        min_chase = float(self.cfg.get("min_chase_profit_inr", 2000))
+        t.setdefault("arm_px", ltp)
+        ev_ok = plan["expected"] is None or plan["expected"] > 0
+        nums = ((f"from {ltp}: ₹{plan['net_up']:,} to the target after charges vs ₹{plan['down']:,} to the stop, "
+                 f"win chance {round(plan['p'] * 100)}%, expected {plan['expected']:+,}") if plan["expected"] is not None
+                else f"price {ltp}, win chance {round(plan['p'] * 100)}%") \
+            + (f", price {'rising' if mom * sgn > 0 else 'falling' if mom * sgn < 0 else 'flat'} {mom:+.2f}% in 3 min"
+               if mom is not None else "")
+
+        # 1) the signal behind the order is gone or flipped (checked twice, a minute apart, to ignore a flicker)
+        if recs is not None and not want and not sig_ok:
+            t.setdefault("bad_since", time.time())
+            if time.time() - t["bad_since"] >= 60:
+                t["state"] = "CANCELLED"
+                self._note(t, "Auto order cancelled: the signal no longer supports this trade, so it won't buy into a "
+                              f"move that has turned ({nums})")
+                return
+        else:
+            t.pop("bad_since", None)
+        # 2) price already broke through the stop level: buying now would be buying a drop
+        if plan["stop"] and (ltp - plan["stop"]) * sgn <= 0:
+            t["state"] = "CANCELLED"
+            self._note(t, f"Auto order cancelled: price {ltp} is already through the stop {plan['stop']}. It is falling, "
+                          "so entering now would start with a loss.")
+            return
+        # 3) price already jumped past the planned entry
+        jumped = lvl_ and (ltp - lvl_) * sgn > lvl_ * 0.002 and (ltp - t["arm_px"]) * sgn > lvl_ * 0.003
+        if jumped and plan["expected"] is not None:
+            if plan["target"] and (plan["target"] - ltp) * sgn <= 0:
+                t["state"] = "CANCELLED"
+                self._note(t, f"Auto order cancelled: the move happened without us. Price {ltp} is already past the "
+                              f"target {plan['target']}, nothing left to gain.")
+                return
+            if plan["net_up"] >= min_chase and plan["p"] >= 0.5 and plan["expected"] > 0 and rising and (sig_ok or want):
+                self._fire(t, ltp, f"price jumped past the entry {lvl_} but there is still room: {nums}. "
+                                   "Buying at the market price now instead of waiting for a pull-back that may not come.")
+                return
+            if plan["expected"] <= 0 or plan["net_up"] < min_chase * 0.5 or (mom is not None and mom * sgn < -0.3):
+                t["state"] = "CANCELLED"
+                self._note(t, f"Auto order cancelled: price ran past the entry {lvl_} and what is left is not worth it "
+                              f"({nums}). Not chasing it, so a drop from here can't hurt you.")
+                return
+            t["watch"] = {"status": f"price ran past the entry {lvl_}: watching whether it is still worth buying",
+                          "reasons": [nums, f"buys at market if ₹{min_chase:,.0f}+ is still left to the target with "
+                                      "50%+ win chance and the price still moving our way; cancels if it fades"]}
+            return
         if want:
             hit = ltp <= want if sgn > 0 else ltp >= want
-            t["watch"] = {"status": f"waiting for {want}", "reasons": why + [f"price now {ltp}"]}
-            if hit:
-                self._fire(t, want, f"price reached your entry {want}")
+            t["watch"] = {"status": f"waiting for {want}", "reasons": why + [nums]}
+            if hit and ev_ok:
+                self._fire(t, want, f"price reached your entry {want}; {nums}")
             return
-        sig_ok = (row.get("order") or {}).get("side") == t["side"] and row.get("action") in ("BUY", "SELL")
-        lvl_ = row.get("entry")
-        est = (row.get("est") or {})
         good_price = lvl_ is None or (ltp <= lvl_ * 1.002 if sgn > 0 else ltp >= lvl_ * 0.998)
         good_odds = not est or est.get("win_prob", 50) >= 50
         why += [f"signal {'still ' + row.get('action', '') if sig_ok else 'not in favour now'}",
-                f"price {ltp} vs signal entry {lvl_}", f"win chance {est.get('win_prob', '–')}%"]
+                f"price {ltp} vs signal entry {lvl_}", nums]
         t["watch"] = {"status": "waiting for the right moment", "reasons": why}
-        if sig_ok and good_price and good_odds:
-            self._fire(t, ltp, "signal still valid, price at the entry level, no bad news")
+        if sig_ok and good_price and good_odds and ev_ok:
+            self._fire(t, ltp, f"signal still valid, price at the entry level, no bad news; {nums}")
 
     def _fire(self, t: dict, price: float, why: str) -> None:
         req = dict(t["arm_req"])
@@ -1298,6 +1388,21 @@ class TradeManager:
                 f"Win chance from here {est['win_prob']}%, ₹{est['to_target']:,} still to gain vs ₹{est['to_stop']:,} "
                 f"to lose. Changes: {'; '.join(est.get('notes') or []) or 'none'}"]), daemon=True).start()
 
+        # 5e) outlook only down from here (rule-based, when Claude is not deciding): get out before it becomes a loss
+        mom = self._momentum(t, ltp)
+        claude_deciding = (t.get("ai_manage") or t.get("stop_mode") == "claude") and self._ai_on()
+        if est and mom is not None and not claude_deciding and time.time() - (t.get("opened_ts") or time.time()) > 180:
+            falling = mom * sgn <= -0.3
+            if falling and est.get("win_prob", 50) <= 35 and est.get("expected", 0) < 0 \
+                    and t.get("pnl_pct", 0) > -t["max_loss_pct"] * 0.5:
+                self._exit(t, f"outlook turned down: price falling {mom:+.2f}% in 3 min, win chance from here "
+                              f"{est['win_prob']}%, expected {est['expected']:+,}. Exiting now (P&L {t['pnl_pct']:+.1f}%) "
+                              "before it turns into a bigger loss", ltp)
+                return
+            if t.get("pnl", 0) > 0 and est.get("win_prob", 50) >= 50 and mom * sgn >= 0:
+                t["hold_why"] = (f"holding: still {est['win_prob']}% win chance with ₹{est.get('to_target', 0):,} left "
+                                 f"to the target and the price moving our way ({mom:+.2f}% in 3 min)")
+
         # 6) smart stop
         if not t.get("smart_stop"):
             t["watch"] = {"status": "monitoring off", "reasons": []}
@@ -1308,7 +1413,8 @@ class TradeManager:
             return
         below = t.get("soft_stop") and ((ltp < t["soft_stop"]) if sgn > 0 else (ltp > t["soft_stop"]))
         if not below:
-            t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]}
+            t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]
+                          + ([t.pop("hold_why")] if t.get("hold_why") else [])}
             return
         verdict, reasons = self._diagnose(t)
         t["watch"] = {"status": f"WATCHING: {verdict}", "reasons": reasons,
