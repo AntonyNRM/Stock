@@ -90,10 +90,22 @@ class LocalModels:
         pipe = self.chronos()
         if not pipe:
             return None
+        try:
+            return self._forecast(pipe, closes, steps)
+        except Exception as e:
+            self.errors["chronos_run"] = f"Chronos forecast failed: {str(e)[:120]}"
+            return None
+
+    def _forecast(self, pipe, closes: list[float], steps: int) -> dict:
         import torch
-        q, _mean = pipe.predict_quantiles(context=torch.tensor(closes[-512:], dtype=torch.float32),
+        # first argument by position: chronos-forecasting 1.x calls it `context`, 2.x / 3.x call it `inputs`
+        q, _mean = pipe.predict_quantiles(torch.tensor(closes[-512:], dtype=torch.float32),
                                           prediction_length=steps, quantile_levels=[0.1, 0.5, 0.9])
-        lo, mid, hi = (float(x) for x in q[0, -1].tolist())
+        if isinstance(q, (list, tuple)):
+            q = q[0]
+        while getattr(q, "ndim", 2) > 2:                 # (batch, [variates,] steps, quantiles) -> (steps, quantiles)
+            q = q[0]
+        lo, mid, hi = (float(x) for x in q[-1].tolist())
         last = closes[-1]
         return {"model": "Chronos-Bolt", "horizon": f"{steps * 5} min", "last": last, "low_10": round(lo, 2),
                 "median": round(mid, 2), "high_90": round(hi, 2), "median_move_pct": round((mid - last) / last * 100, 2)}

@@ -97,3 +97,25 @@ def test_ollama_started_when_installed_and_fix_shown_when_not(monkeypatch):
     monkeypatch.setattr(L.requests, "get", lambda *a, **k: R())
     la._have = (0.0, set())
     assert "gemma3:4b" in la.installed() and la.last_error is None and la.ollama_state == "running"
+
+
+def test_chronos_forecast_works_with_new_inputs_argument(monkeypatch):
+    """chronos-forecasting 2.x / 3.x renamed `context` to `inputs`: pass it by position."""
+    import sys, types
+    import trader.ai.local as L
+
+    class T(list):
+        ndim = property(lambda self: 1 + (self[0].ndim if self and hasattr(self[0], "ndim") else 0))
+        def tolist(self):
+            return list(self)
+    fake_torch = types.SimpleNamespace(float32="f32", tensor=lambda x, dtype=None: list(x))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    class Pipe:
+        def predict_quantiles(self, inputs, prediction_length=None, quantile_levels=None):   # no `context` keyword
+            step = T([90.0, 100.0, 110.0])
+            return T([T([step] * prediction_length)]), None
+    m = L.LocalModels({}, log=lambda x: None)
+    monkeypatch.setattr(m, "chronos", lambda: Pipe())
+    f = m.forecast([100.0] * 40)
+    assert f["median"] == 100.0 and f["low_10"] == 90.0 and f["high_90"] == 110.0

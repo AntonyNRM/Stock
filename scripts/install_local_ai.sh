@@ -23,7 +23,7 @@ pipeline("text-classification", model="ProsusAI/finbert")
 import torch
 from chronos import BaseChronosPipeline
 p = BaseChronosPipeline.from_pretrained("amazon/chronos-bolt-small", device_map="cpu", torch_dtype=torch.float32)
-q, m = p.predict_quantiles(context=torch.arange(60, dtype=torch.float32), prediction_length=12, quantile_levels=[0.1, 0.5, 0.9])
+q, m = p.predict_quantiles(torch.arange(60, dtype=torch.float32), prediction_length=12, quantile_levels=[0.1, 0.5, 0.9])
 print("Chronos OK, forecast shape", tuple(q.shape))
 PY
 echo "Done. In the dashboard top bar choose: Engine: Local (on this Mac)."
