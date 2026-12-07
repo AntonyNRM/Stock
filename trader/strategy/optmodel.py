@@ -13,16 +13,26 @@ from datetime import datetime, timedelta, timezone
 IST = timezone(timedelta(hours=5, minutes=30))
 RATE = 0.065
 _SYM = re.compile(r"(\d{2})([A-Z]{3})(\d{2})(\d+(?:\.\d+)?)(CE|PE)$")
+_WEEKLY = re.compile(r"[A-Z](\d{2})([1-9OND])(\d{2})(\d+(?:\.\d+)?)(CE|PE)$")
 _MON = {m: i for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1)}
 
 
 def parse(symbol: str) -> dict | None:
     """'NIFTYNXT5029DEC2673400CE' -> strike 73400, call, expiry 29 Dec 2026 15:30 IST."""
-    m = _SYM.search(str(symbol or "").upper())
-    if not m or m.group(2) not in _MON:
-        return None
-    exp = datetime(2000 + int(m.group(3)), _MON[m.group(2)], int(m.group(1)), 15, 30, tzinfo=IST)
-    return {"strike": float(m.group(4)), "call": m.group(5) == "CE", "expiry": exp}
+    sym = str(symbol or "").upper()
+    m = _SYM.search(sym)
+    if m and m.group(2) in _MON:
+        exp = datetime(2000 + int(m.group(3)), _MON[m.group(2)], int(m.group(1)), 15, 30, tzinfo=IST)
+        return {"strike": float(m.group(4)), "call": m.group(5) == "CE", "expiry": exp}
+    w = _WEEKLY.search(sym)                      # weekly style: SENSEX26D1083900CE = 10 Dec 2026, strike 83900
+    if w:
+        mon = {"O": 10, "N": 11, "D": 12}.get(w.group(2)) or int(w.group(2))
+        try:
+            exp = datetime(2000 + int(w.group(1)), mon, int(w.group(3)), 15, 30, tzinfo=IST)
+        except ValueError:
+            return None
+        return {"strike": float(w.group(4)), "call": w.group(5) == "CE", "expiry": exp}
+    return None
 
 
 def _cdf(x: float) -> float:

@@ -339,7 +339,7 @@ class TradeManager:
             q = c.quotes({exchange: [str(token)]}, "FULL")
             if q and q[0].get("ltp"):
                 bk = book_of(q[0])
-                self.book[str(token)] = bk
+                self.book[f"{exchange}:{token}"] = bk
                 return float(q[0]["ltp"]), bk
         except Exception:
             pass
@@ -598,7 +598,7 @@ class TradeManager:
         index / stock price with Black-Scholes, using the volatility implied by the entry price.
         Kept inside the bid / ask that exists, so it never shows more than you could really sell for."""
         u = self._underlying(t)
-        spot = prices.get(u[0]) if u else None
+        spot = (prices.get(f"{u[1]}:{u[0]}") or prices.get(u[0])) if u else None
         if spot:
             t["u_ltp"] = spot
         if not spot or t["state"] != "OPEN" or not t.get("entry_price"):
@@ -847,6 +847,16 @@ class TradeManager:
             self._note(t, f"Estimate at exit: win chance {e['win_prob']}%, ₹{e['to_target']:,} left to gain vs "
                           f"₹{e['to_stop']:,} to lose, expected {e['expected']:+,} if held")
         if t["mode"] == "paper":
+            # a paper exit fills like a real one would: a sell at the best bid, a buy-back at the best ask
+            bk = self.book.get(f'{t["exchange"]}:{t["token"]}') or self.book.get(t["token"]) or {}
+            px = bk.get("bid") if t["side"] == "BUY" else bk.get("ask")
+            if px and ltp and abs(px - ltp) / ltp <= 0.05:
+                self._note(t, f"Paper exit at the {'bid' if t['side'] == 'BUY' else 'ask'} {px} "
+                              f"(last trade {t.get('last_traded')}, valued at {ltp}, {t.get('mark_src') or 'ltp'})")
+                ltp = px
+            else:
+                self._note(t, f"Paper exit at {ltp} ({t.get('mark_src') or 'ltp'}; bid {bk.get('bid')} / ask {bk.get('ask')}, "
+                              f"last trade {t.get('last_traded')})")
             self._close(t, ltp, reason)
             return
         c = self.get_client()
@@ -924,8 +934,10 @@ class TradeManager:
                         for q in c.quotes({ex: sorted(set(toks))}, "FULL"):
                             tok = str(q.get("symbolToken"))
                             if q.get("ltp"):
-                                prices[tok] = float(q["ltp"])
-                                self.book[tok] = book_of(q)
+                                # keyed by exchange too: the same token number can be a different instrument
+                                # on NSE, BSE, NFO and BFO
+                                prices[f"{ex}:{tok}"] = float(q["ltp"])
+                                self.book[f"{ex}:{tok}"] = book_of(q)
                             if tok == nifty_tok and q.get("percentChange") is not None:
                                 self.market_change = float(q["percentChange"])
                             if tok == vix_tok and q.get("ltp"):
@@ -957,8 +969,9 @@ class TradeManager:
         return (getattr(self, "orders", {}) or {}).get(str(oid), {}) if oid else {}
 
     def _tick_trade(self, t: dict, prices: dict) -> None:
-        ltp = prices.get(t["token"])
-        bk = self.book.get(t["token"])
+        k = f'{t["exchange"]}:{t["token"]}'
+        ltp = prices.get(k, prices.get(t["token"]))
+        bk = self.book.get(k) or self.book.get(t["token"])
         if ltp and bk:
             t["last_traded"] = ltp
             t["book"] = bk
