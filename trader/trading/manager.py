@@ -57,6 +57,7 @@ class TradeManager:
         self.funds_cache: tuple[float, dict] = (0.0, {})
         self.market_change: float | None = None
         self.vix: float | None = None
+        self.last_price_ts: float | None = None
         self.last_tick = None
         self.last_tick_error: str | None = None
         self._ai_busy: set[str] = set()
@@ -269,7 +270,7 @@ class TradeManager:
             "daily_max_loss": float(self.cfg.get("daily_max_loss_inr", 500)),
             "max_open": int(self.cfg.get("max_open_trades", 3)),
             "default_max_loss": DEFAULT_MAX_LOSS | (self.cfg.get("default_max_loss_pct") or {}),
-            "last_tick": self.last_tick, "last_tick_error": self.last_tick_error,
+            "last_tick": self.last_tick, "last_tick_error": self.last_tick_error, "last_price_ts": self.last_price_ts,
             "market_change": self.market_change,
             "ai": self.analyst.status() if self.analyst else {"enabled": False},
             "claude": self.claude_cfg(),
@@ -787,8 +788,9 @@ class TradeManager:
                 by_ex: dict[str, list[str]] = {"NSE": [nifty_tok, vix_tok]}
                 for t in active:
                     by_ex.setdefault(t["exchange"], []).append(t["token"])
-                try:
-                    for ex, toks in by_ex.items():
+                errs = []
+                for ex, toks in by_ex.items():              # one exchange failing must not freeze the others
+                    try:
                         for q in c.quotes({ex: sorted(set(toks))}, "FULL"):
                             tok = str(q.get("symbolToken"))
                             if q.get("ltp"):
@@ -797,9 +799,10 @@ class TradeManager:
                                 self.market_change = float(q["percentChange"])
                             if tok == vix_tok and q.get("ltp"):
                                 self.vix = float(q["ltp"])
-                    self.last_tick_error = None
-                except Exception as e:
-                    self.last_tick_error = f"price feed: {e}"
+                    except Exception as e:
+                        errs.append(f"{ex}: {e}")
+                self.last_tick_error = f"price feed: {'; '.join(errs)}" if errs else None
+                self.last_price_ts = time.time() if len(errs) < len(by_ex) else self.last_price_ts
             self.orders = {}
             if c and any(t["mode"] == "real" for t in active):
                 try:
@@ -825,7 +828,10 @@ class TradeManager:
     def _tick_trade(self, t: dict, prices: dict) -> None:
         ltp = prices.get(t["token"])
         if ltp:
+            if t.get("ltp") and ltp != t["ltp"]:
+                t["prev_ltp"] = t["ltp"]                 # for the up / down arrow and flash on the dashboard
             t["ltp"] = ltp
+            t["ltp_ts"] = time.time()
         ltp = t.get("ltp")
         sgn = self._sign(t)
 

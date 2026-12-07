@@ -99,6 +99,12 @@ tr.det td{background:#f6efe3;padding:12px}tr.det{display:none}tr.det.open{displa
 .rc .pair{grid-column:1/-1;display:grid;grid-template-columns:34px 1fr 1fr;gap:3px;align-items:center}.rc .pair span{color:var(--mute)}
 .tb .cb{color:#fff;background:#a4562a;border-color:#a4562a;font-weight:700}.tb .cs{color:#fff;background:#7a3b22;border-color:#7a3b22;font-weight:700}
 .tb .armed{background:#f6e6c0;color:#92400e;border-color:#e0b96a;grid-column:1/-1}
+tr.pos.win>td{background:rgba(61,122,54,.09)}tr.pos.lose>td{background:rgba(163,59,43,.09)}tr.pos.win>td:first-child{box-shadow:inset 5px 0 0 #3d7a36}tr.pos.lose>td:first-child{box-shadow:inset 5px 0 0 #a33b2b}
+.lt{display:inline-block;padding:1px 6px;border-radius:5px;font-weight:800;font-size:14px}.lt.u{color:var(--buy)}.lt.d{color:var(--sell)}
+.lt.fu{animation:fu 1.6s ease-out}.lt.fd{animation:fd 1.6s ease-out}@keyframes fu{0%{background:#9fd08a}100%{background:transparent}}@keyframes fd{0%{background:#f0a08a}100%{background:transparent}}
+.pl{font-weight:800;font-size:14px}.pl small{display:block;font-weight:600;font-size:11px}
+.fresh{font-size:11px;color:var(--mute)}.fresh.stale{color:var(--sell);font-weight:700}
+#cpanel .ct.win{box-shadow:inset 5px 0 0 #3d7a36;background:rgba(61,122,54,.06)}#cpanel .ct.lose{box-shadow:inset 5px 0 0 #a33b2b;background:rgba(163,59,43,.06)}
 #cpanel{position:fixed;right:14px;bottom:14px;width:330px;max-height:72vh;overflow:auto;background:var(--card);border:1px solid #d9c6a6;border-radius:12px;box-shadow:0 8px 28px rgba(58,48,39,.18);z-index:40;display:none;font-size:12px}
 #cpanel .ch{position:sticky;top:0;background:#a4562a;color:#fff;padding:8px 12px;font-weight:700;display:flex;justify-content:space-between;align-items:center;cursor:pointer;border-radius:12px 12px 0 0}
 #cpanel .ct{padding:9px 12px;border-bottom:1px solid var(--line)}#cpanel .ct:last-child{border-bottom:0}
@@ -273,18 +279,26 @@ async function claudeClick(el,id,side){const r=ROWS[id];const cur=claudeFor(r.or
 async function claudeMoney(){const C=TR.account.claude;const c=prompt('Money Claude may use for Claude buy / Claude sell (₹). It is split over the rows you tick:',C.capital);if(c===null)return;
  const m=TR.account.allow_live&&confirm('Use REAL money for Claude buy / sell?\nOK = REAL orders, Cancel = paper');
  try{await api('/api/switches',{claude:{capital:+c,mode:m?'real':'paper'}});pollTrades()}catch(e){alert(e.message)}}
+const LTPSEEN={};
+function ltpCell(t,w){const k=(w||'p')+t.id,prev=LTPSEEN[k],now=t.ltp;let fl='';if(prev!=null&&now!=null&&now!==prev)fl=now>prev?'fu':'fd';LTPSEEN[k]=now;
+ const ref=t.prev_ltp,dir=now==null||ref==null?'':now>ref?'u':now<ref?'d':'';
+ return `<span class="lt ${dir} ${fl}" title="${t.ltp_ts?'updated '+Math.round(Date.now()/1000-t.ltp_ts)+'s ago':''}">${dir==='u'?'▲':dir==='d'?'▼':''} ${num(now)}</span>`}
+function plCell(t){const e=t.entry_price,sg=t.side==='BUY'?1:-1;if(!e||t.ltp==null)return '–';const pts=(t.ltp-e)*sg,c=t.pnl>=0?'up':'down';
+ return `<span class="pl ${c}">${t.pnl>=0?'+':'−'}₹${num(Math.abs(t.pnl),0)}<small>${pts>=0?'+':''}${num(pts)} pts · ${pct(t.pnl_pct)}</small></span>`}
+function freshness(){const A=TR.account;const age=A.last_price_ts?Math.round(Date.now()/1000-A.last_price_ts):null;
+ return `<span class="fresh ${age==null||age>60?'stale':''}">${age==null?'Live prices not received yet'+(A.last_tick_error?' ('+esc(A.last_tick_error)+')':''):'Prices updated '+age+'s ago'+(age>60?' · price feed stalled'+(A.last_tick_error?': '+esc(A.last_tick_error):''):'')}</span>`}
 function drawCPanel(){const el=document.getElementById('cpanel');if(!el||!TR)return;const today=(TR.open[0]||{}).created;
  const rows=[...TR.open.filter(t=>t.claude_full),...TR.history.filter(t=>t.claude_full&&t.state==='CLOSED').slice(0,3)];
  document.body.classList.toggle('cp',rows.length>0);if(!rows.length){el.style.display='none';return}el.style.display='block';const C=TR.account.claude||{};
  const tot=rows.filter(t=>t.state==='OPEN').reduce((a,t)=>a+(t.pnl||0),0);
- el.innerHTML=`<div class="ch" onclick="this.parentNode.classList.toggle('min')"><span>Claude trades · ${esc((C.mode||'paper').toUpperCase())} · ₹${num(C.capital,0)}</span><span class="${tot>=0?'':''}">${rows.some(t=>t.state==='OPEN')?(tot>=0?'+':'−')+'₹'+num(Math.abs(tot),0):''} ▾</span></div>`+rows.map(t=>{
+ el.innerHTML=`<div class="ch" onclick="this.parentNode.classList.toggle('min')"><span>Claude trades · ${esc((C.mode||'paper').toUpperCase())} · ₹${num(C.capital,0)}<br><small style="font-weight:500;opacity:.85">${freshness().replace(/<[^>]+>/g,'')}</small></span><span class="${tot>=0?'':''}">${rows.some(t=>t.state==='OPEN')?(tot>=0?'+':'−')+'₹'+num(Math.abs(tot),0):''} ▾</span></div>`+rows.map(t=>{
   const e=t.entry_price,l=t.state==='CLOSED'?t.exit_price:t.ltp,sg=t.side==='BUY'?1:-1;const pts=e&&l?(l-e)*sg:null;const ai=t.ai||{};
   const head=`<div style="display:flex;justify-content:space-between"><b>${esc(t.side==='BUY'?'Claude buy':'Claude sell')} · ${esc(t.symbol)}</b><span class="mode ${t.mode}">${t.mode.toUpperCase()}</span></div>`;
   if(t.state==='ARMED')return `<div class="ct">${head}<div class="sub" style="margin:4px 0"><b>Watching for the right price</b>${t.ltp?' · LTP '+num(t.ltp):''}</div><div class="sub">${esc(ai.reason||(t.watch&&t.watch.reasons||[])[0]||'first check running…')}</div><button class="btn" style="margin-top:6px" onclick="cancelArm('${t.id}')">Cancel</button></div>`;
   if(t.state==='PENDING')return `<div class="ct">${head}<div class="sub" style="margin-top:4px">Limit ${t.side.toLowerCase()} ${t.qty} @ ${num(t.entry_limit)} sent, waiting for the fill · LTP ${num(t.ltp)}</div></div>`;
   const col=pts>=0?'up':'down';
-  return `<div class="ct">${head}<div class="sub">${t.state==='CLOSED'?'Closed '+esc((t.closed||'').slice(11,16))+': '+esc(cut(t.exit_reason||'',80)):`${esc(t.side==='BUY'?'Bought':'Sold')} ${t.qty} @ ${num(e)} at ${esc(t.opened||'')}`}</div>
-  <div class="g"><div><span class="k">Entry</span><b>${num(e)}</b></div><div><span class="k">${t.state==='CLOSED'?'Exit':'LTP now'}</span><b>${num(l)}</b></div><div><span class="k">Points</span><b class="${col}">${pts==null?'–':(pts>=0?'+':'')+num(pts)}</b></div>
+  return `<div class="ct ${(t.pnl||0)>=0?'win':'lose'}">${head}<div class="sub">${t.state==='CLOSED'?'Closed '+esc((t.closed||'').slice(11,16))+': '+esc(cut(t.exit_reason||'',80)):`${esc(t.side==='BUY'?'Bought':'Sold')} ${t.qty} @ ${num(e)} at ${esc(t.opened||'')}`}</div>
+  <div class="g"><div><span class="k">Entry</span><b>${num(e)}</b></div><div><span class="k">${t.state==='CLOSED'?'Exit':'LTP now'}</span><b>${t.state==='CLOSED'?num(l):ltpCell(t,'c')}</b></div><div><span class="k">Points</span><b class="${col}">${pts==null?'–':(pts>=0?'+':'')+num(pts)}</b></div>
   <div><span class="k">%</span><b class="${col}">${pct(t.pnl_pct)}</b></div><div><span class="k">P&L ₹</span><b class="${col}">${inr(t.pnl)}</b></div><div><span class="k">Net ₹</span><b class="${(t.net_pnl??t.pnl)>=0?'up':'down'}">${inr(t.net_pnl??t.pnl)}</b></div></div>
   ${t.state!=='CLOSED'?`<div class="sub">Claude's plan: SL ${num(t.soft_stop)} · target ${num(t.target)} · max loss ${t.max_loss_pct}%</div>${ai.reason?`<div class="sub" style="margin-top:3px"><b>Claude ${esc(ai.decision||'')}:</b> ${esc(cut(ai.reason,140))}</div>`:''}<button class="btn danger" style="margin-top:6px" onclick="exitTrade('${t.id}')">Exit now</button>`:''}</div>`}).join('')}
 function armedFor(o){return ((TR&&TR.open)||[]).filter(t=>t.state==='ARMED'&&String(t.token)===String(o.token))}
@@ -407,9 +421,9 @@ function drawTrades(){if(!TR)return;drawDaily();drawCPanel();const A=TR.account,
  ${A.market_change!=null?`<span>Nifty ${pct(A.market_change)}</span>`:''}${A.live_news&&A.live_news.last_run?`<span title="World news and news for your open trades are pulled every ${A.live_news.every_seconds}s">Live news: ${Math.round(Date.now()/1000-A.live_news.last_run)}s ago</span>`:''}
  <button class="btn kill ${A.kill_switch?'on':''}" onclick="kill(${!A.kill_switch})">${A.kill_switch?'KILL SWITCH ON (click to turn off)':'Kill switch'}</button>`;
  const pos=document.getElementById('pos');if(pos){const rows=TR.open;
-  pos.innerHTML=`<h2>Open trades (${rows.length})</h2><p class="note">Checked every 15 seconds. The smart stop exits at your max loss %, and explains every drop.</p>`+(rows.length?`<table><thead><tr><th>Mode</th><th>Trade</th><th class="n">Entry</th><th class="n">Now</th><th class="n">P&L</th><th>Loss vs max</th><th class="n">Target</th><th class="n">Soft stop</th><th>Status · why</th><th></th></tr></thead><tbody>`+
-  rows.map(t=>{const lp=Math.max(0,-t.pnl_pct),w=Math.min(100,lp/t.max_loss_pct*100);return `<tr><td><span class="mode ${t.mode}">${t.mode.toUpperCase()}</span></td><td><b>${esc(t.side)} ${esc(t.symbol)}</b><div class="sub">${t.qty} qty · ${esc(t.product)} · ${esc(t.state)}</div></td>
-  <td class="n">${num(t.entry_price||t.entry_limit)}</td><td class="n">${num(t.ltp)}</td><td class="n">${inr(t.pnl)}<br>${pct(t.pnl_pct)}${netCell(t)}</td>
+  pos.innerHTML=`<h2>Open trades (${rows.length})</h2><p class="note">${freshness()} · Green = in profit, red = in loss; ▲▼ shows the last price move and flashes on every change. Checked every 15 seconds. The smart stop exits at your max loss %, and explains every drop.</p>`+(rows.length?`<table><thead><tr><th>Mode</th><th>Trade</th><th class="n">Entry</th><th class="n">Now</th><th class="n">P&L</th><th>Loss vs max</th><th class="n">Target</th><th class="n">Soft stop</th><th>Status · why</th><th></th></tr></thead><tbody>`+
+  rows.map(t=>{const lp=Math.max(0,-t.pnl_pct),w=Math.min(100,lp/t.max_loss_pct*100);return `<tr class="pos ${t.state==='OPEN'?(t.pnl>=0?'win':'lose'):''}"><td><span class="mode ${t.mode}">${t.mode.toUpperCase()}</span></td><td><b>${esc(t.side)} ${esc(t.symbol)}</b><div class="sub">${t.qty} qty · ${esc(t.product)} · ${esc(t.state)}</div></td>
+  <td class="n">${num(t.entry_price||t.entry_limit||t.want_price)}</td><td class="n">${ltpCell(t)}</td><td class="n">${t.state==='OPEN'?plCell(t):'–'}${netCell(t)}</td>
   <td><span class="lossbar"><i style="width:${w}%;background:${w>66?'#c0503a':w>33?'#f59e0b':'#5a9a4a'}"></i></span><div class="sub">-${num(lp,1)}% of max ${t.max_loss_pct}%</div></td>
   <td class="n">${num(t.target)}</td><td class="n">${num(t.soft_stop)}</td>
   <td>${t.est?`<div class="est" style="margin-bottom:4px"><span class="tag">estimate from here</span> <b class="${t.est.expected>=0?'up':'down'}">${sinr(t.est.expected)}</b> <span class="sub">win ${t.est.win_prob}% · +₹${num(t.est.to_target,0)} to target / −₹${num(t.est.to_stop,0)} to stop</span></div>`:''}<b>${esc(t.watch&&t.watch.status)}</b>${(t.watch&&t.watch.reasons||[]).map(x=>`<div class="sub">${esc(x)}</div>`).join('')}${t.ai?`<div class="sub"><b>Claude:</b> ${esc(t.ai.decision)} (${t.ai.confidence}%) ${esc(t.ai.reason)}${t.ai.estimate_view?`<br><b>Claude on the estimate:</b> ${esc(t.ai.estimate_view)}`:''}</div>`:''}<div class="sub" style="margin-top:4px">${(t.log||[]).slice(-2).map(l=>esc(l.t+' '+l.msg)).join('<br>')}</div></td>
