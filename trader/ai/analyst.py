@@ -6,6 +6,7 @@ It only advises. It never places orders by itself unless you tick "Let AI exit" 
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import os
 import threading
 import time
@@ -280,8 +281,9 @@ class Analyst:
                 self._save_usage()
                 self.last_error = "Anthropic credit balance is too low. Top up, then enter the new balance."
             return None
-        except anthropic.APIConnectionError:
-            self.last_error = "Cannot reach Claude API (network)"
+        except anthropic.APIConnectionError as e:
+            why = "timed out" if isinstance(e, anthropic.APITimeoutError) else (str(e.__cause__ or e) or "network")[:80]
+            self.last_error = f"Cannot reach Claude API ({why}) at {datetime.now().strftime('%H:%M')}, will retry"
             return None
         with self.lock:
             tin = getattr(resp.usage, "input_tokens", 0) or 0

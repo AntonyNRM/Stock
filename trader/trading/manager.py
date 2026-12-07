@@ -269,7 +269,15 @@ class TradeManager:
                 continue
             d = days.setdefault(str(t.get("created", ""))[:10], {})
             m = d.setdefault(t["mode"], {"trades": 0, "open": 0, "wins": 0, "gross": 0.0, "charges": 0.0,
-                                         "parts": {k: 0.0 for k in CH.NAMES}})
+                                         "parts": {k: 0.0 for k in CH.NAMES}, "items": []})
+            c0 = (t.get("charges") or {}).get("total") or 0
+            m["items"].append({
+                "id": t["id"], "time_in": str(t.get("created", ""))[11:16], "time_out": str(t.get("closed") or "")[11:16],
+                "symbol": t["symbol"], "kind": t.get("kind"), "side": t["side"], "qty": t["qty"], "state": t["state"],
+                "entry": t.get("entry_price"), "exit": t.get("exit_price") if t["state"] == "CLOSED" else t.get("ltp"),
+                "gross": round(t.get("pnl") or 0, 2), "charges": round(c0, 2), "net": round((t.get("pnl") or 0) - c0, 2),
+                "pnl_pct": t.get("pnl_pct"), "reason": t.get("exit_reason") or ("open" if t["state"] != "CLOSED" else ""),
+                "how": "Claude" if t.get("claude_full") else ""})
             m["trades"] += 1
             m["open"] += t["state"] != "CLOSED"
             m["wins"] += t["state"] == "CLOSED" and (t.get("net_pnl", t.get("pnl")) or 0) > 0
@@ -290,7 +298,8 @@ class TradeManager:
                 tax = CH.income_tax(net, self.tax_cfg)
                 row[mode] = {"trades": m["trades"], "open": m["open"], "wins": m["wins"], "gross": round(m["gross"], 2),
                              "charges": round(m["charges"], 2), "parts": {k: round(v, 2) for k, v in m["parts"].items()},
-                             "net": round(net, 2), "income_tax": tax, "take_home": round(net - tax, 2)}
+                             "net": round(net, 2), "income_tax": tax, "take_home": round(net - tax, 2),
+                             "items": sorted(m["items"], key=lambda i: i["net"])}
             out.append(row)
         return out
 
