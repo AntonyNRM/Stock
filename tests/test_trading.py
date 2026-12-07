@@ -551,3 +551,34 @@ def test_claude_tick_boxes_split_capital(tmp_path, monkeypatch):
     assert tm.account()["claude"] == {"capital": 100000.0, "mode": "paper"}
     with pytest.raises(ValueError):
         tm.set_switches({"claude": {"mode": "real"}})          # real switch is off
+
+
+def test_illiquid_contract_valued_at_bid_ask_mid():
+    import time as _t
+    from trader.trading.manager import book_of, mark_price
+    old = datetime.fromtimestamp(_t.time() - 3600, M.IST).strftime("%d-%b-%Y %H:%M:%S")
+    q = {"ltp": 1738.55, "tradeVolume": 50, "exchTradeTime": old,
+         "depth": {"buy": [{"price": 1700.0, "quantity": 25}], "sell": [{"price": 1760.0, "quantity": 25}]}}
+    bk = book_of(q)
+    assert bk["bid"] == 1700 and bk["ask"] == 1760 and bk["last_trade_ts"]
+    assert mark_price(1738.55, bk) == 1730.0                 # last trade an hour old -> mid of bid/ask
+    fresh = dict(bk, last_trade_ts=_t.time() - 5)
+    assert mark_price(1738.55, fresh) == 1738.55             # fresh trade inside the spread -> LTP
+
+
+def test_paper_buy_fills_at_ask_and_moves_with_book(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    tm.book[ORDER["token"]] = {"bid": 99.0, "ask": 101.0, "last_trade_ts": None, "volume": 10}
+    orig = b.quotes
+    def quotes(ex, mode="FULL"):
+        out = orig(ex, mode)
+        for q in out:
+            if q["symbolToken"] == ORDER["token"]:
+                q["depth"] = {"buy": [{"price": b.bid}], "sell": [{"price": b.ask}]}
+        return out
+    b.quotes, b.bid, b.ask = quotes, 99.0, 101.0
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 102, "max_loss_pct": 20})
+    assert t["state"] == "OPEN" and t["entry_price"] == 101.0          # filled at the ask, not a stale LTP
+    b.bid, b.ask = 103.0, 105.0                                          # book moves up, LTP (100) does not
+    tm.tick()
+    assert t["ltp"] == 104.0 and t["pnl"] == 30.0 and t["last_traded"] == 100

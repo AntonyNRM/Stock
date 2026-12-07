@@ -39,6 +39,42 @@ def round_tick(price: float, tick: float, up: bool | None = None) -> float:
     return round(n * tick, 2)
 
 
+def book_of(q: dict) -> dict:
+    """Best bid / ask and last-trade time from an Angel FULL quote."""
+    def best(side):
+        for lvl in ((q.get("depth") or {}).get(side) or []):
+            try:
+                p = float(lvl.get("price") or 0)
+            except (TypeError, ValueError):
+                p = 0
+            if p > 0:
+                return p
+        return None
+    ltt = None
+    for k in ("exchTradeTime", "lastTradeTime"):
+        try:
+            ltt = datetime.strptime(str(q.get(k)), "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST).timestamp()
+            break
+        except (TypeError, ValueError):
+            pass
+    try:
+        vol = float(q.get("tradeVolume") or 0)
+    except (TypeError, ValueError):
+        vol = 0.0
+    return {"bid": best("buy"), "ask": best("sell"), "last_trade_ts": ltt, "volume": vol}
+
+
+def mark_price(ltp: float, bk: dict) -> float:
+    """Price used for P&L and exits. LTP while it is fresh and inside the bid/ask; otherwise the mid of bid and ask."""
+    bid, ask = bk.get("bid"), bk.get("ask")
+    if not bid or not ask or ask < bid:
+        return ltp
+    stale = bk.get("last_trade_ts") is None or time.time() - bk["last_trade_ts"] > 120
+    if stale or not (bid <= ltp <= ask):
+        return round((bid + ask) / 2, 2)
+    return ltp
+
+
 class TradeManager:
     def __init__(self, settings: dict, data_dir: Path, get_client, get_payload, analyst=None, log=print):
         self.cfg = settings.get("trading", {}) or {}
@@ -58,6 +94,7 @@ class TradeManager:
         self.market_change: float | None = None
         self.vix: float | None = None
         self.last_price_ts: float | None = None
+        self.book: dict[str, dict] = {}       # token -> bid / ask / last trade time (from the FULL quote)
         self.last_tick = None
         self.last_tick_error: str | None = None
         self._ai_busy: set[str] = set()
@@ -795,6 +832,7 @@ class TradeManager:
                             tok = str(q.get("symbolToken"))
                             if q.get("ltp"):
                                 prices[tok] = float(q["ltp"])
+                                self.book[tok] = book_of(q)
                             if tok == nifty_tok and q.get("percentChange") is not None:
                                 self.market_change = float(q["percentChange"])
                             if tok == vix_tok and q.get("ltp"):
@@ -827,6 +865,11 @@ class TradeManager:
 
     def _tick_trade(self, t: dict, prices: dict) -> None:
         ltp = prices.get(t["token"])
+        bk = self.book.get(t["token"])
+        if ltp and bk:
+            t["last_traded"] = ltp
+            t["book"] = bk
+            ltp = mark_price(ltp, bk)             # illiquid contract: value at the live bid/ask, not a stale last trade
         if ltp:
             if t.get("ltp") and ltp != t["ltp"]:
                 t["prev_ltp"] = t["ltp"]                 # for the up / down arrow and flash on the dashboard
@@ -844,8 +887,10 @@ class TradeManager:
             if t["mode"] == "paper":
                 if not self._exchange_open(t["exchange"]):
                     t["watch"] = {"status": "market closed - paper order will fill at open if price allows", "reasons": []}
-                elif ltp and (ltp <= t["entry_limit"] if sgn > 0 else ltp >= t["entry_limit"]):
-                    t["entry_price"] = round(min(ltp, t["entry_limit"]) if sgn > 0 else max(ltp, t["entry_limit"]), 2)
+                elif ltp and (px := ((bk or {}).get("ask") if sgn > 0 else (bk or {}).get("bid")) or ltp) and \
+                        (px <= t["entry_limit"] if sgn > 0 else px >= t["entry_limit"]):
+                    # paper fills like a real order would: a buy at the ask, a sell at the bid
+                    t["entry_price"] = round(min(px, t["entry_limit"]) if sgn > 0 else max(px, t["entry_limit"]), 2)
                     self._opened(t)
             else:
                 o = self._order(t.get("entry_order_id"))

@@ -190,3 +190,12 @@ def test_index_options_nse_bse_and_expiry_day():
     assert st["SENSEX"]["expiry_today"] and st["SENSEX"]["weekly"] == "Thursday" and st["NIFTY"]["weekly"] == "Tuesday"
     from trader.trading.charges import compute
     assert compute("option_buy", "INTRADAY", "BFO", "BUY", 20, 30, 40)["segment"] == "bse_options"
+    # illiquid contracts are left out (no trades today / wide spread)
+    def thin(ex):
+        return {t: {"ltp": 30.0, "tradeVolume": 0 if t.startswith("S0") else 900,
+                    "depth": {"buy": [{"price": 29.8}], "sell": [{"price": 30.2 if not t.startswith("S1") else 40.0}]}}
+                for toks in ex.values() for t in toks}
+    r2 = build(scored, instr, TODAY, thin, 20000)
+    assert not any(r["underlying"] == "SENSEX" for r in r2["index_options_buy"])
+    assert any("no trades" in x["why"] for x in r2["skipped_illiquid"]) and any("spread" in x["why"] for x in r2["skipped_illiquid"])
+    assert any(r["underlying"] == "NIFTY" for r in r2["index_options_buy"])

@@ -258,7 +258,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
         return row
 
     out = {"stocks": [], "commodities": [], "futures": [], "options_buy": [], "options_sell": [],
-           "index_options_buy": [], "index_options_sell": [], "index_status": [], "all": []}
+           "index_options_buy": [], "index_options_sell": [], "index_status": [], "skipped_illiquid": [], "all": []}
     for s in scored:
         out["all"].append(_base_row(s))
 
@@ -356,7 +356,30 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
                     "plain": PLAIN[("future", s.action)]}
             out["futures"].append(est(row, s, quotes.get(str(f["token"]))))
 
+    def illiquid(q: dict | None) -> str | None:
+        """No trades today or a wide bid/ask spread: P&L will not move and exits are costly. Skip it."""
+        if not q or "tradeVolume" not in q:
+            return None                               # no depth data (offline / test): can't judge
+        try:
+            vol = float(q.get("tradeVolume") or 0)
+        except (TypeError, ValueError):
+            vol = 0.0
+        d = q.get("depth") or {}
+        bid = next((float(x["price"]) for x in d.get("buy") or [] if float(x.get("price") or 0) > 0), None)
+        ask = next((float(x["price"]) for x in d.get("sell") or [] if float(x.get("price") or 0) > 0), None)
+        if vol <= 0:
+            return "no trades today"
+        if not bid or not ask:
+            return "no buyers or sellers in the order book"
+        if (ask - bid) / ask > 0.05:
+            return f"bid/ask spread {(ask - bid) / ask * 100:.0f}%"
+        return None
+
     for s, side, o, exp in opt_specs:
+        bad = illiquid(quotes.get(str(o["token"])))
+        if bad:
+            out["skipped_illiquid"].append({"symbol": o["symbol"], "why": bad})
+            continue
         is_idx = s.u.category == "index"
         ex = o.get("exch_seg") or "NFO"
         prem = ltp(o)
