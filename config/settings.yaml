@@ -72,7 +72,7 @@ risk:                  # used from step 6 onwards
 server:
   host: 127.0.0.1      # use 0.0.0.0 to open the dashboard from your phone on the same Wi-Fi
   port: 8000
-  refresh_minutes_open: 5      # how often to re-analyse while markets are open
+  refresh_minutes_open: 5      # how often to re-analyse while markets are open (prices update every 2 s, see live_quotes)
   refresh_minutes_closed: 30   # and when they're closed
 
 news:
@@ -85,3 +85,7 @@ news:
     - https://www.moneycontrol.com/rss/marketreports.xml
     - https://www.livemint.com/rss/markets
     - https://www.business-standard.com/rss/markets-106.rss
+
+live_quotes:                  # live prices on every tab (LTP, day change, bid/ask), independent of the 5-minute analysis
+  seconds: 2                  # while the market is open
+  closed_seconds: 30          # while it is closed

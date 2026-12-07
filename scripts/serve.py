@@ -158,6 +158,9 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                            "application/json")
             elif self.path.startswith("/api/status"):
                 self._send(200, json.dumps(state.status, default=str).encode(), "application/json")
+            elif self.path.startswith("/api/live"):
+                lq = getattr(state, "live", None)
+                self._send(200, json.dumps(lq.snapshot() if lq else {"quotes": {}}, default=str).encode(), "application/json")
             elif self.path.startswith("/api/estimates"):
                 self._send(200, json.dumps(tm.live_estimates(), default=str).encode(), "application/json")
             elif self.path.startswith("/api/trades"):
@@ -248,6 +251,22 @@ def main() -> int:
         tm.live = live
         threading.Thread(target=live.loop, daemon=True).start()
     threading.Thread(target=monitor, args=(tm, settings, log), daemon=True).start()
+    from trader.data.livequotes import LiveQuotes, tokens_from_payload
+
+    def live_tokens():
+        extra = [("NSE", "99926000"), ("NSE", "99926017")]                 # Nifty 50, India VIX
+        extra += [(t["exchange"], t["token"]) for t in tm.snapshot()["open"]]
+        return tokens_from_payload(state.payload, extra)
+
+    def ex_open(ex):
+        m = market_status()
+        return m["mcx_open"] if ex == "MCX" else m["nse_open"]
+    lq_cfg = settings.get("live_quotes") or {}
+    lq = LiveQuotes(lambda: pipe.client, live_tokens, ex_open, float(lq_cfg.get("seconds", 2)),
+                    float(lq_cfg.get("closed_seconds", 30)), log=log)
+    state.live = lq
+    if not pipe.offline:
+        threading.Thread(target=lq.loop, daemon=True).start()
     token = secrets.token_hex(16)
     allow_orders = host in ("127.0.0.1", "localhost") or bool((settings.get("trading") or {}).get("allow_remote_orders"))
     server = ThreadingHTTPServer((host, port), make_handler(state, tm, token, allow_orders))

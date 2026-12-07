@@ -99,6 +99,9 @@ tr.det td{background:#f6efe3;padding:12px}tr.det{display:none}tr.det.open{displa
 .rc .pair{grid-column:1/-1;display:grid;grid-template-columns:34px 1fr 1fr;gap:3px;align-items:center}.rc .pair span{color:var(--mute)}
 .tb .cb{color:#fff;background:#a4562a;border-color:#a4562a;font-weight:700}.tb .cs{color:#fff;background:#7a3b22;border-color:#7a3b22;font-weight:700}
 .tb .armed{background:#f6e6c0;color:#92400e;border-color:#e0b96a;grid-column:1/-1}
+.lq{white-space:nowrap;display:inline-block;padding:1px 5px;border-radius:5px}.lq b{font-weight:800}.lq small{font-size:11px;margin-left:4px;font-weight:700}
+.lq.u small,.lq.u .ar{color:var(--buy)}.lq.d small,.lq.d .ar{color:var(--sell)}.lq.fu{animation:fu 1.4s ease-out}.lq.fd{animation:fd 1.4s ease-out}
+.lqs{display:block;font-size:10px;color:var(--mute)}
 tr.pos.win>td{background:rgba(61,122,54,.09)}tr.pos.lose>td{background:rgba(163,59,43,.09)}tr.pos.win>td:first-child{box-shadow:inset 5px 0 0 #3d7a36}tr.pos.lose>td:first-child{box-shadow:inset 5px 0 0 #a33b2b}
 .lt{display:inline-block;padding:1px 6px;border-radius:5px;font-weight:800;font-size:14px}.lt.u{color:var(--buy)}.lt.d{color:var(--sell)}
 .lt.fu{animation:fu 1.6s ease-out}.lt.fd{animation:fd 1.6s ease-out}@keyframes fu{0%{background:#9fd08a}100%{background:transparent}}@keyframes fd{0%{background:#f0a08a}100%{background:transparent}}
@@ -203,14 +206,16 @@ const C={act:{h:'Action',f:r=>act(r.action)},
  conf:{h:'Confidence',f:r=>conf(r.confidence)},tf:{h:striph,f:r=>strip(r.timeframes)}};
 C.trade={h:'Trade',f:r=>tradeBtns(r)};
 C.est={h:'Est. profit / lot',n:1,f:r=>estCell(r)};
+C.ltp={h:'Live',n:1,f:r=>{const o=r.order||{};const opt=/option/.test(o.kind||'')||o.kind==='future';
+ return (o.token?lq(o.exchange,o.token,r.premium||r.price):lq(r.u_ex,r.u_token,r.price))+(opt&&r.u_token?`<span class="lqs">${esc(r.underlying||r.key)} ${lq(r.u_ex,r.u_token,r.price)}</span>`:'')}};
 const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["options","Stock options"],["news","News"],["all","All data"]];
 function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
  if(!ST){el.innerHTML='<span><span class="dot starting"></span>Connecting…</span>';return}
  const nx=ST.next_update_ts?Math.max(0,Math.round((ST.next_update_ts-Date.now()/1000)/60)):null;
  const lbl={live:'Live',updating:'Updating now…',error:'Last update failed',starting:'Starting…'}[ST.state]||ST.state;
- el.innerHTML=`<span><span class="dot ${ST.state}"></span>${lbl}</span><span>Updated ${ago(ST.last_update_ts)}</span>${ST.state!=='updating'&&nx!=null?`<span>Next update in ${nx} min</span>`:''}<span>${esc(ST.market&&ST.market.label)}</span>${D?`<span>${esc(D.data_note)}</span>`:''}<button class="btn" id="rf">Refresh now</button>${ST.last_error?`<span class="flag">${esc(ST.last_error)}</span>`:''}`;
- document.getElementById('rf').onclick=async()=>{await fetch('/api/refresh',{method:'POST'});ST.state='updating';drawStatus()}}
+ el.innerHTML=`<span><span class="dot ${ST.state}"></span>${lbl}</span><span>Updated ${ago(ST.last_update_ts)}</span>${ST.state!=='updating'&&nx!=null?`<span>Next update in ${nx} min</span>`:''}<span>${esc(ST.market&&ST.market.label)}</span>${D?`<span>${esc(D.data_note)}</span>`:''}<span id="lqst"></span><button class="btn" id="rf" title="Re-run the full analysis (charts, news, signals). Prices update by themselves every 2 seconds.">Refresh analysis</button>${ST.last_error?`<span class="flag">${esc(ST.last_error)}</span>`:''}`;
+ document.getElementById('rf').onclick=async()=>{await fetch('/api/refresh',{method:'POST'});ST.state='updating';drawStatus()};applyLive()}
 function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recommendations,H=R.holdings||[];EK.length=0;
  ['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell'].forEach(c=>(R[c]||[]).forEach(r=>{r._ek=c+':'+r.key+':'+r.what;r._ei=null}));
  document.getElementById('nav').innerHTML=TABS.map(([k,l])=>`<button data-t="${k}" class="${k===tab?'on':''}">${l}${k==='holdings'&&H.length?' ('+H.length+')':''}</button>`).join('');
@@ -218,39 +223,39 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  const best=k=>[...R.stocks].filter(r=>r.action===k).sort((a,b)=>k==='BUY'?b.score-a.score:a.score-b.score)[0];
  const b=best('BUY'),s=best('SELL');const world=(D.market_news&&D.market_news.world)||[];let M='';
  M+=`<section id="overview">`+(D.warnings&&D.warnings.length?`<div class="warnbox">${D.warnings.map(esc).join('<br>')}</div>`:'')+`<div class="tiles">
- <div class="tile"><div class="k">Market mood (Nifty 50)</div><div class="v">${nifty?act(nifty.action)+' '+num(nifty.price):'–'}</div><div class="d">${nifty?'score '+nifty.score+' · world/market news '+(D.market_news?D.market_news.score:'–'):''}</div></div>
+ <div class="tile"><div class="k">Market mood (Nifty 50)</div><div class="v">${nifty?act(nifty.action)+' '+lq(nifty.u_ex||'NSE',nifty.u_token||'99926000',nifty.price):'–'}</div><div class="d">${nifty?'score '+nifty.score+' · world/market news '+(D.market_news?D.market_news.score:'–'):''}</div></div>
  <div class="tile"><div class="k">Best stock to BUY</div><div class="v">${b?esc(b.key):'None now'}</div><div class="d">${b?'entry '+num(b.entry)+' · stop '+num(b.stop)+' · target '+num(b.target):''}</div></div>
  <div class="tile"><div class="k">Best stock to SELL (short)</div><div class="v">${s?esc(s.key):'None now'}</div><div class="d">${s?'entry '+num(s.entry)+' · stop '+num(s.stop)+' · target '+num(s.target):''}</div></div>
  <div class="tile"><div class="k">My holdings</div><div class="v">${H.length} stocks</div><div class="d">${H.filter(h=>/SELL|BOOK/.test(h.verdict)).length} to sell · ${H.filter(h=>/BUY|AVERAGE/.test(h.verdict)).length} to add · ${H.filter(h=>/HOLD/.test(h.verdict)).length} hold</div></div>
  <div class="tile"><div class="k">News checked</div><div class="v">${D.news.trusted.length} trusted</div><div class="d">${D.news.flagged.length} flagged as unreliable and ignored</div></div></div>
  <div class="cols"><div><h2>Top signals in each category</h2><p class="note">Click a row for all the reasons.</p>`+
- table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2),...(R.index_options_buy||[]).slice(0,2)],[C.act,C.what,C.entry,C.stop,C.target,C.est,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
+ table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2),...(R.index_options_buy||[]).slice(0,2)],[C.act,C.what,C.ltp,C.entry,C.stop,C.target,C.est,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
  `</div><div>${D.ai&&D.ai.market_view?`<h2>Claude's market view</h2><div class="item">${esc(D.ai.market_view)}</div>`:''}<h2>World events now</h2><p class="note">These move the whole market.</p>${world.length?world.map(n=>`<div class="item">${link(n)}<div class="meta">${esc(n.source)} · ${n.age_h}h ago · ${sent(n.sentiment)}</div></div>`).join(''):'<div class="empty">No major world news picked up.</div>'}</div></div></section>`;
  M+=`<section id="analysis"><div id="ana"><div class="empty">Loading sector analysis…</div></div></section>`;
  M+=`<section id="daily"><div id="dpl"></div></section><section id="positions"><div id="pos"></div></section><section id="journal"><div id="jrn"></div></section>`;
  M+=`<section id="holdings"><h2>My holdings: hold, sell, buy more or average down</h2><p class="note">From your Angel One account. Updated every cycle. Click a row for the full reasons.</p>`+
- table('h',H,[{h:'Verdict',f:r=>act(r.verdict)},{h:'Stock · why',f:r=>`<div class="what">${esc(r.key)}</div><div class="plain">${esc(r.plain)}</div><div class="vline"><b>Show all reasons ▾</b></div>`},{h:'Qty',n:1,f:r=>r.qty},{h:'Avg',n:1,f:r=>num(r.avg)},{h:'Now',n:1,f:r=>num(r.ltp)},{h:'P&L',n:1,f:r=>inr(r.pnl)+'<br>'+pct(r.pnl_pct)},{h:'Stop-loss',n:1,f:r=>num(r.stop)},
+ table('h',H,[{h:'Verdict',f:r=>act(r.verdict)},{h:'Stock · why',f:r=>`<div class="what">${esc(r.key)}</div><div class="plain">${esc(r.plain)}</div><div class="vline"><b>Show all reasons ▾</b></div>`},{h:'Qty',n:1,f:r=>r.qty},{h:'Avg',n:1,f:r=>num(r.avg)},{h:'Now',n:1,f:r=>lq(r.order.exchange,r.order.token,r.ltp)},{h:'P&L',n:1,f:r=>inr(r.pnl)+'<br>'+pct(r.pnl_pct)},{h:'Stop-loss',n:1,f:r=>num(r.stop)},
  {h:'Revenue (latest FY)',n:1,f:r=>{const f=r.fund;if(!f||!f.years||!f.years.length)return '–';const y=f.years[0];return (y.revenue?'₹'+num(y.revenue/1e7,0)+' Cr':'–')+'<br>'+pct(f.revenue_growth_pct)}},
  {h:'Profit YoY',n:1,f:r=>pct(r.fund&&r.fund.profit_growth_pct)},C.trade,C.tf],'No holdings found in your Angel One account.')+`</section>`;
  M+=`<section id="stocks"><h2>Stocks: buy or sell (intraday, cash)</h2><p class="note">Qty shown for ₹${num(D.capital_per_trade,0)} per trade (change in config/settings.yaml).</p>`+
- table('s',R.stocks,[C.act,C.what,C.entry,C.stop,C.target,{h:'Qty',n:1,f:r=>r.qty},{h:'Capital',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade,C.tf],'No stock signals right now.')+`</section>`;
+ table('s',R.stocks,[C.act,C.what,C.ltp,C.entry,C.stop,C.target,{h:'Qty',n:1,f:r=>r.qty},{h:'Capital',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade,C.tf],'No stock signals right now.')+`</section>`;
  M+=`<section id="commodities"><h2>Commodities: buy or sell (MCX futures)</h2><p class="note">MCX margin varies. Check it in the Angel One app before trading.</p>`+
- table('c',R.commodities,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},C.est,C.conf,C.trade,C.tf],'No commodity signals right now.')+`</section>`;
+ table('c',R.commodities,[C.act,C.what,C.ltp,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},C.est,C.conf,C.trade,C.tf],'No commodity signals right now.')+`</section>`;
  M+=`<section id="futures"><h2>Futures: buy or sell</h2><p class="note">Margin is a rough estimate. Check the exact figure in the app.</p>`+
- table('f',R.futures,[C.act,C.what,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No futures signals right now.')+`</section>`;
+ table('f',R.futures,[C.act,C.what,C.ltp,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No futures signals right now.')+`</section>`;
  const IS=R.index_status||[],XB=R.index_options_buy||[],XS=R.index_options_sell||[];
  const expTag=r=>r.expiry_day?'<span class="flag" style="font-weight:800">EXPIRY TODAY</span>':`<span class="sub">${r.days_to_expiry}d · ${esc(r.expiry_kind||'')}</span>`;
  M+=`<section id="indexopt"><h2>Index options: NSE and BSE</h2><p class="note">Every index Angel One offers options on. Weekly expiries now exist only for Nifty (Tuesday) and Sensex (Thursday); the others are monthly (last Tuesday on NSE, last Thursday on BSE). On an expiry day the same-day contract is shown along with the next one.</p>
- <div class="tiles">${IS.map(x=>`<div class="tile"><div class="k">${esc(x.name)} · ${x.exchange==='BFO'?'BSE':'NSE'}</div><div class="v">${act(x.action)} ${num(x.price)}</div><div class="d">${x.fno?'':'<span class="flag">no options found in the instrument list</span> '}${x.expiry_today?'<b class="flag">Expiry today</b> · ':''}${x.weekly?'weekly ('+x.weekly+')':'monthly'} · next: ${esc((x.expiries||[]).slice(0,2).join(', ')||'–')}</div></div>`).join('')}</div>
+ <div class="tiles">${IS.map(x=>`<div class="tile"><div class="k">${esc(x.name)} · ${x.exchange==='BFO'?'BSE':'NSE'}</div><div class="v">${act(x.action)} ${lq(x.u_ex,x.u_token,x.price)}</div><div class="d">${x.fno?'':'<span class="flag">no options found in the instrument list</span> '}${x.expiry_today?'<b class="flag">Expiry today</b> · ':''}${x.weekly?'weekly ('+x.weekly+')':'monthly'} · next: ${esc((x.expiries||[]).slice(0,2).join(', ')||'–')}</div></div>`).join('')}</div>
  ${(R.skipped_illiquid||[]).length?`<div class="warnbox">Not shown because they hardly trade (price would not move and exits are costly): ${R.skipped_illiquid.slice(0,12).map(x=>esc(x.symbol)+' ('+esc(x.why)+')').join(', ')}</div>`:''}
  <h2>Index option buying</h2><p class="note">You pay the premium; that is the most you can lose. Entry, stop and target are premium prices. Expiry-day contracts get a tighter stop because time decay is fastest on the last day.</p>`+
- table('xb',XB,[{h:'Action',f:r=>act('BUY')},C.what,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No index option-buying signals right now: the indices are on WAIT. Waiting is also a position.')+
+ table('xb',XB,[{h:'Action',f:r=>act('BUY')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No index option-buying signals right now: the indices are on WAIT. Waiting is also a position.')+
  `<h2>Index option selling (needs big margin)</h2><p class="note">You receive the premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
- table('xs',XS,[{h:'Action',f:r=>act('SELL')},C.what,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No index option-selling signals right now.')+`</section>`;
+ table('xs',XS,[{h:'Action',f:r=>act('SELL')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No index option-selling signals right now.')+`</section>`;
  M+=`<section id="options"><h2>Stock option buying (small capital)</h2><p class="note">You pay a premium. The most you can lose is what you pay. Entry, stop and target are option premium prices.</p>`+
- table('ob',R.options_buy,[{h:'Action',f:r=>act('BUY')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No option-buying signals right now.')+
+ table('ob',R.options_buy,[{h:'Action',f:r=>act('BUY')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No option-buying signals right now.')+
  `<h2>Stock option selling (needs big margin)</h2><p class="note">You receive a premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
- table('os',R.options_sell,[{h:'Action',f:r=>act('SELL')},C.what,{h:'Expiry',f:r=>esc(r.expiry)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No option-selling signals right now.')+`</section>`;
+ table('os',R.options_sell,[{h:'Action',f:r=>act('SELL')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No option-selling signals right now.')+`</section>`;
  const ni=a=>`<div class="item">${link(a)}<div class="meta">${esc(a.source)} · trust ${Math.round(a.trust*100)}% · ${sent(a.sentiment)} ${a.symbols.length?'· '+a.symbols.map(esc).join(', '):''}</div>${a.flags.length?`<div class="meta flag">${a.flags.map(esc).join(' · ')}</div>`:''}</div>`;
  M+=`<section id="news"><p class="note">News is the main input. Items below the trust bar are not used. ${D.news.errors.length?'Sources that failed this round: '+D.news.errors.map(esc).join(', '):''}</p><div class="news"><div><h2>Trusted news used (${D.news.trusted.length})</h2>${D.news.trusted.slice(0,80).map(ni).join('')||'<div class="empty">None</div>'}</div><div><h2>Flagged as fake / unreliable (${D.news.flagged.length})</h2>${D.news.flagged.slice(0,80).map(ni).join('')||'<div class="empty">None</div>'}</div></div></section>`;
  const q0=document.getElementById('q'),c0=document.getElementById('cat'),a0=document.getElementById('ac');const qv=q0?q0.value:'',cv=c0?c0.value:'',av=a0?a0.value:'';
@@ -259,9 +264,9 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  document.getElementById('cat').value=cv;document.getElementById('ac').value=av;
  function drawAll(){const q=document.getElementById('q').value.toUpperCase(),c=document.getElementById('cat').value,a=document.getElementById('ac').value;
   const rows=R.all.filter(r=>(!q||r.key.includes(q))&&(!c||r.category===c)&&(!a||r.action===a)).sort((x,y)=>y.score-x.score);
-  document.getElementById('alltbl').innerHTML=table('a',rows,[{h:'Name',f:r=>`<b>${esc(r.name)}</b><div class="sub">${r.category}</div>`},{h:'Price',n:1,f:r=>num(r.price)},C.act,{h:'Score',n:1,f:r=>r.score},{h:'Chart',n:1,f:r=>r.tech},{h:'News',n:1,f:r=>r.news+` <span class="sub">(${r.news_count})</span>`},{h:'Social',n:1,f:r=>r.social+` <span class="sub">(${r.social_count})</span>`},C.trade,C.tf],'Nothing matches.')}
+  document.getElementById('alltbl').innerHTML=table('a',rows,[{h:'Name',f:r=>`<b>${esc(r.name)}</b><div class="sub">${r.category}</div>`},{h:'Price',n:1,f:r=>lq(r.u_ex,r.u_token,r.price)},C.act,{h:'Score',n:1,f:r=>r.score},{h:'Chart',n:1,f:r=>r.tech},{h:'News',n:1,f:r=>r.news+` <span class="sub">(${r.news_count})</span>`},{h:'Social',n:1,f:r=>r.social+` <span class="sub">(${r.social_count})</span>`},C.trade,C.tf],'Nothing matches.')}
  ['q','cat','ac'].forEach(id=>document.getElementById(id).addEventListener('input',drawAll));drawAll();
- drawTrades();drawAnalysis();showTab(tab)}
+ drawTrades();drawAnalysis();showTab(tab);applyLive()}
 function showTab(t){tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
 document.addEventListener('click',e=>{const nb=e.target.closest('nav button');if(nb){showTab(nb.dataset.t);return}
  if(e.target.closest('a,button,input,select,label,.rc'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
@@ -280,6 +285,15 @@ async function claudeClick(el,id,side){const r=ROWS[id];const cur=claudeFor(r.or
 async function claudeMoney(){const C=TR.account.claude;const c=prompt('Money Claude may use for Claude buy / Claude sell (₹). It is split over the rows you tick:',C.capital);if(c===null)return;
  const m=TR.account.allow_live&&confirm('Use REAL money for Claude buy / sell?\nOK = REAL orders, Cancel = paper');
  try{await api('/api/switches',{claude:{capital:+c,mode:m?'real':'paper'}});pollTrades()}catch(e){alert(e.message)}}
+let LQ={},LQTS=null,LQERR=null;const LQSEEN={};
+function lq(ex,tok,fb,opt){const k=ex+':'+tok,q=LQ[k];const v=q?q.ltp:fb;
+ return `<span class="lq ${q&&q.pct!=null?(q.pct>=0?'u':'d'):''}" data-q="${esc(k)}"><span class="ar">${q&&q.pct!=null?(q.pct>=0?'▲':'▼'):''}</span><b>${num(v)}</b><small>${q&&q.pct!=null?(q.pct>=0?'+':'')+q.pct.toFixed(2)+'%':''}</small></span>`}
+function applyLive(){document.querySelectorAll('[data-q]').forEach(el=>{const k=el.dataset.q,q=LQ[k];if(!q||q.ltp==null)return;const prev=LQSEEN[k+'|'+(el.dataset.i||(el.dataset.i=Math.random().toString(36).slice(2)))];
+  const u=q.pct==null?'':q.pct>=0?'u':'d';el.className='lq '+u;el.querySelector('b').textContent=num(q.ltp);el.querySelector('.ar').textContent=q.pct==null?'':q.pct>=0?'▲':'▼';
+  el.querySelector('small').textContent=q.pct==null?'':(q.pct>=0?'+':'')+q.pct.toFixed(2)+'%';
+  if(prev!=null&&prev!==q.ltp){void el.offsetWidth;el.classList.add(q.ltp>prev?'fu':'fd')}LQSEEN[k+'|'+el.dataset.i]=q.ltp});
+ const st=document.getElementById('lqst');if(st){const age=LQTS?Math.round(Date.now()/1000-LQTS):null;st.innerHTML=age==null?`<span class="flag">Live prices: waiting${LQERR?' ('+esc(LQERR)+')':''}</span>`:`<span class="${age>15?'flag':''}">Live prices ${age}s ago${age>15&&LQERR?' · '+esc(LQERR):''}</span>`}}
+async function pollLive(){if(!LIVE)return;try{const r=await (await fetch('/api/live',{cache:'no-store'})).json();LQ=r.quotes||{};LQTS=r.ts;LQERR=r.error;applyLive()}catch(e){}}
 const LTPSEEN={};
 function ltpCell(t,w){const k=(w||'p')+t.id,prev=LTPSEEN[k],now=t.ltp;let fl='';if(prev!=null&&now!=null&&now!==prev)fl=now>prev?'fu':'fd';LTPSEEN[k]=now;
  const ref=t.prev_ltp,dir=now==null||ref==null?'':now>ref?'u':now<ref?'d':'';
@@ -492,5 +506,5 @@ async function pollEst(){if(!LIVE||!D)return;try{LE=await (await fetch('/api/est
  document.querySelectorAll('.est[data-ei]').forEach(el=>{const k=EK[+el.dataset.ei];const r=k&&['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell'].flatMap(c=>D.recommendations[c]||[]).find(x=>x._ek===k);if(r)el.outerHTML=estCell(r)})}catch(e){}}
 async function poll(){try{const s=await (await fetch('/api/status',{cache:'no-store'})).json();const changed=!ST||s.last_update_ts!==ST.last_update_ts;ST=s;
  if(changed&&s.last_update_ts){D=await (await fetch('/api/signals',{cache:'no-store'})).json();draw()}}catch(e){ST={state:'error',last_error:'Dashboard server not reachable. Is serve.py running?'}}drawStatus()}
-if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,5000);setInterval(pollEst,30000);pollAnalysis();setInterval(pollAnalysis,60000)}else{draw();drawStatus()}
+if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,3000);pollLive();setInterval(pollLive,2000);setInterval(pollEst,30000);pollAnalysis();setInterval(pollAnalysis,60000)}else{draw();drawStatus()}
 </script></body></html>"""

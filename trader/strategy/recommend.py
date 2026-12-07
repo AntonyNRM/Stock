@@ -210,6 +210,7 @@ def flow(s: Scored) -> dict:
 
 def _base_row(s: Scored) -> dict:
     return {"why": explain(s), "key": s.u.key, "name": s.u.display, "category": s.u.category, "action": s.action,
+            "u_token": str(s.u.token), "u_ex": s.u.exchange,
             "score": s.final, "confidence": s.confidence, "price": round(s.price, 2),
             "tech": round(s.tech.score, 2), "news": round(s.news.news_score, 2),
             "social": round(s.news.social_score, 2), "news_count": s.news.trusted_count,
@@ -427,6 +428,7 @@ def build(scored: list[Scored], instruments: list[dict], today: date, quote_fn: 
         exps = option_expiries(instruments, s.u.key, today, s.u.fno_ex, include_today=True)[:3]
         out["index_status"].append({
             "key": s.u.key, "name": s.u.display, "exchange": s.u.fno_ex, "action": s.action, "score": s.final,
+            "u_token": str(s.u.token), "u_ex": s.u.exchange,
             "confidence": s.confidence, "price": round(s.price, 2),
             "weekly": WEEKLY_INDEX.get(s.u.key), "expiries": [e.strftime("%d %b %Y") for e in exps],
             "expiry_today": bool(exps) and exps[0] == today, "fno": s.u.fno})
