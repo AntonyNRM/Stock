@@ -91,3 +91,17 @@ live_quotes:                  # live prices on every tab (LTP, day change, bid/a
   stream: true                # Angel WebSocket streaming: every tick, no request limits (REST fills gaps)
   seconds: 3                  # REST refresh while the market is open (Angel caps requests; 1 call/s max is enforced)
   closed_seconds: 300         # REST refresh for a closed exchange
+
+local_ai:                     # the "Engine: Local" choice in the top bar (runs on this Mac, no API credit)
+  enabled: true
+  ollama_url: http://localhost:11434
+  model: gemma3:4b            # main LLM (Ollama). 8 GB Mac: 3-4B models; 16 GB: qwen3:8b; 24 GB+: qwen3:14b
+  second_model: llama3.2:3b   # second opinion; Ollama swaps models on an 8 GB Mac (a few seconds each)
+  finbert: ProsusAI/finbert   # news sentiment (needs: pip install -r requirements-local.txt)
+  chronos: amazon/chronos-bolt-small   # price forecast from 5-minute candles
+  timeout_s: 120
+  num_ctx: 8192
+  review: true                # second opinion on the top signals each cycle (max review_max rows)
+  review_max: 4
+  sector_outlook: false       # long, slow jobs stay on Claude unless turned on here
+  relations: false

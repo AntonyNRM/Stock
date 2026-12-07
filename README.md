@@ -214,3 +214,17 @@ It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/
    - a pump or fear campaign is flagged while the trade is losing
    - the loss reaches 60% of the max loss and the win chance from here is 30% or lower
 5. The **Claude trades** panel on the right shows each trade live: entry, LTP, points, %, ₹ P&L and net.
+
+## Local AI engine (no API credit)
+
+Top bar → **Engine: Claude / Local (on this Mac)**. With Local, four models work together on every
+Claude buy / SL / exit decision and in Auto Trade:
+
+1. **gemma3:4b** (Ollama): main reasoning model; same questions and answers as Claude.
+2. **llama3.2:3b** (Ollama): independent second opinion.
+3. **FinBERT**: scores the trade's news headlines.
+4. **Chronos-Bolt**: forecasts the next hour from 5-minute candles (10/50/90% range).
+
+They vote; the reason on the trade names each model's view. Missing models are skipped.
+Install once: `./scripts/install_local_ai.sh` (pulls the two LLMs, PyTorch, FinBERT and Chronos; ~6 GB disk).
+Models and limits are in `config/settings.yaml` → `local_ai`.

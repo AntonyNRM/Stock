@@ -204,10 +204,10 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 elif self.path.startswith("/api/autotrade"):
                     res = tm.autotrade(body)
                 elif self.path.startswith("/api/switches"):
+                    if "ai_engine" in body:
+                        tm.analyst.set_engine(body["ai_engine"])
                     res = tm.set_switches({k: body[k] for k in ("allow_live", "ai_on", "rules", "claude") if k in body})
                 elif self.path.startswith("/api/ai/balance"):
-                    if not tm.analyst:
-                        raise ValueError("Claude analyst not available")
                     res = tm.analyst.set_balance(body.get("balance_usd"), body.get("daily_budget_usd"))
                 else:
                     return self._send(404, b"not found", "text/plain")
@@ -236,9 +236,17 @@ def main() -> int:
         logging.info(msg)
 
     state = State()
-    analyst = Analyst(settings, log=log)
-    log(f"Claude analyst: {'ON (' + analyst.model + ')' if analyst.enabled else 'off (no ANTHROPIC_API_KEY)'}")
+    claude = Analyst(settings, log=log)
+    log(f"Claude analyst: {'ON (' + claude.model + ')' if claude.enabled else 'off (no ANTHROPIC_API_KEY)'}")
+    # Claude or the local engine (Ollama + FinBERT + Chronos), switched from the top bar
+    from trader.ai.local import AIRouter, LocalAnalyst
+    pipe_ref = {}
+    local = LocalAnalyst(settings, get_client=lambda: pipe_ref["p"].client if "p" in pipe_ref else None, log=log) \
+        if (settings.get("local_ai") or {}).get("enabled", True) else None
+    analyst = AIRouter(claude, local, ROOT / "data" / "ai_engine.json", log=log)
+    log(f"AI engine: {analyst.engine}")
     pipe = Pipeline(settings, offline="--offline" in sys.argv, log=log, analyst=analyst)
+    pipe_ref["p"] = pipe
     eng = SectorEngine(settings, ROOT, pipe.cache, analyst=analyst, log=log)
     pipe.archive = eng.archive                   # every article the dashboard reads is archived
     tm = TradeManager(settings, ROOT / "data" / "trades", lambda: pipe.client, lambda: state.payload, analyst, log)

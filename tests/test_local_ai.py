@@ -1,0 +1,71 @@
+import json
+
+from trader.ai.local import AIRouter, LocalAnalyst
+
+
+class FakeResp:
+    def __init__(self, j):
+        self._j = j
+    def json(self):
+        return self._j
+
+
+def make_local(monkeypatch, answers, tags=("gemma3:4b", "llama3.2:3b")):
+    calls = []
+    def get(url, timeout=0):
+        return FakeResp({"models": [{"name": t} for t in tags]})
+    def post(url, json=None, timeout=0):
+        calls.append(json["model"])
+        return FakeResp({"message": {"content": __import__("json").dumps(answers[json["model"]])}, "eval_count": 10})
+    monkeypatch.setattr("trader.ai.local.requests.get", get)
+    monkeypatch.setattr("trader.ai.local.requests.post", post)
+    la = LocalAnalyst({"local_ai": {}})
+    return la, calls
+
+
+TRADE = {"symbol": "CRUDEOIL16DEC267750PE", "kind": "option_buy", "side": "BUY", "entry_price": 216, "ltp": 210,
+         "pnl_pct": -2.7, "exchange": "MCX", "token": "1"}
+
+
+def test_four_models_vote_exit(monkeypatch):
+    la, calls = make_local(monkeypatch, {
+        "gemma3:4b": {"decision": "EXIT", "confidence": 70, "reason": "trend broke", "estimate_view": "risk ₹600"},
+        "llama3.2:3b": {"decision": "HOLD", "confidence": 55, "reason": "shakeout", "estimate_view": ""}})
+    monkeypatch.setattr(la.models, "news_sentiment", lambda titles: {"mood": 0.5, "headlines": 3, "view": "positive"})
+    # the series is the option premium itself: a falling premium is against a bought option
+    monkeypatch.setattr(la.models, "forecast", lambda closes: {"median_move_pct": -1.2, "horizon": "60 min", "median": 1,
+                                                              "low_10": 0, "high_90": 2, "last": 1})
+    monkeypatch.setattr(la, "_closes", lambda t: [1.0] * 40)
+    out = la.watch(TRADE, {"news": {"latest_live": [("Crude jumps", "x", 0.5, "t")]}})
+    assert calls == ["gemma3:4b", "llama3.2:3b"]
+    # gemma EXIT + Chronos EXIT (premium falling) + FinBERT EXIT (crude up is bad for a PE) vs llama HOLD -> EXIT
+    assert out["decision"] == "EXIT" and "Local models 3/4" in out["reason"] and "Chronos" in out["reason"]
+    assert set(la.last_votes["votes"]) == {"gemma3:4b", "llama3.2:3b", "Chronos", "FinBERT"}
+
+
+def test_missing_models_are_skipped_and_router_switches(monkeypatch, tmp_path):
+    la, calls = make_local(monkeypatch, {"gemma3:4b": {"decision": "ENTER_NOW", "limit_price": 100, "stop_price": 95,
+                                                        "target_price": 110, "max_loss_pct": 20, "confidence": 70,
+                                                        "reason": "setup holds"}}, tags=("gemma3:4b",))
+    monkeypatch.setattr(la, "_signals", lambda t, c: {"forecast_chronos": {"median_move_pct": -1.0, "horizon": "60 min",
+                                                                            "low_10": 90, "high_90": 101}})
+    out = la.entry(dict(TRADE, kind="stock", symbol="RELIANCE-EQ"), {})
+    assert out["decision"] == "WAIT" and "Held back" in out["reason"]          # forecast vetoes the LLM
+    assert calls == ["gemma3:4b"]                                               # llama not installed: skipped
+    st = la.status()
+    assert "not installed" in st["models"]["second LLM"] and st["approx_cost_usd"] == 0
+
+    class FakeClaude:
+        enabled, paused, model = True, False, "claude-opus-5-5"
+        active = True
+        def status(self):
+            return {"enabled": True, "balance_left_usd": 1.0}
+        def watch(self, *a, **k):
+            return {"decision": "HOLD", "engine": "claude"}
+    r = AIRouter(FakeClaude(), la, tmp_path / "e.json")
+    assert r.engine == "claude" and r.watch({}, {})["engine"] == "claude"
+    r.set_engine("local")
+    assert r.status()["engine"] == "local" and json.loads((tmp_path / "e.json").read_text())["engine"] == "local"
+    assert AIRouter(FakeClaude(), la, tmp_path / "e.json").engine == "local"     # remembered after a restart
+    r.paused = True
+    assert la.paused and not r.active
