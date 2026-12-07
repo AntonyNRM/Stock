@@ -61,7 +61,27 @@ def book_of(q: dict) -> dict:
         vol = float(q.get("tradeVolume") or 0)
     except (TypeError, ValueError):
         vol = 0.0
-    return {"bid": best("buy"), "ask": best("sell"), "last_trade_ts": ltt, "volume": vol}
+    try:
+        ltp = float(q.get("ltp") or 0) or None
+    except (TypeError, ValueError):
+        ltp = None
+    return {"bid": best("buy"), "ask": best("sell"), "last_trade_ts": ltt, "volume": vol, "ltp": ltp,
+            "fetched": time.time()}
+
+
+def angel_stamp(price: float, what: str, bk: dict) -> dict:
+    """Proof of where a fill price came from: the Angel One quote it was taken from, with exact times."""
+    lt = bk.get("last_trade_ts")
+    return {"price": price, "source": what, "bid": bk.get("bid"), "ask": bk.get("ask"), "ltp": bk.get("ltp"),
+            "last_trade": datetime.fromtimestamp(lt, IST).strftime("%H:%M:%S") if lt else None,
+            "quoted_at": datetime.fromtimestamp(bk.get("fetched") or time.time(), IST).strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def _order_time(o: dict) -> str | None:
+    for k in ("exchtime", "exchorderupdatetime", "updatetime"):
+        if o.get(k):
+            return str(o[k])
+    return None
 
 
 def mark_price(ltp: float, bk: dict) -> float:
@@ -236,6 +256,60 @@ class TradeManager:
         t["net_pnl"] = round((t.get("pnl") or 0) - c["total"], 2)
         t["income_tax_est"] = CH.income_tax(t["net_pnl"], self.tax_cfg)
 
+    def _angel_price_at(self, c, t: dict, when: str) -> tuple[float, str] | None:
+        """Last price Angel One printed for this contract at or before `when` (from its 1-minute candles).
+        A candle labelled 15:14 ends at 15:15:00, so it is the last full minute before an exit at 15:15:01."""
+        at = datetime.strptime(when, "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+        rows = c.candles(t["exchange"], t["token"], "ONE_MINUTE", at - timedelta(minutes=60), at + timedelta(minutes=1))
+        best = None
+        for r in rows or []:
+            try:
+                ts = datetime.fromisoformat(str(r[0]))
+            except ValueError:
+                continue
+            if ts + timedelta(minutes=1) <= at + timedelta(seconds=1) and float(r[4]) > 0:
+                best = (float(r[4]), ts.strftime("%H:%M"))
+        return best
+
+    def verify_paper_prices(self) -> int:
+        """Older paper trades closed before fills were stamped with an Angel quote: re-price their exit from
+        Angel One's own 1-minute data at the exact exit time. Runs once at start-up; keeps a backup."""
+        c = self.get_client()
+        if not c or not hasattr(c, "candles"):
+            return 0
+        cutoff = (now_ist() - timedelta(days=25)).strftime("%Y-%m-%d")
+        todo = [t for t in self.state["trades"] if t["mode"] == "paper" and t["state"] == "CLOSED" and not t.get("exit_quote")
+                and t.get("closed") and str(t["closed"]) >= cutoff and t.get("entry_price")]
+        if not todo:
+            return 0
+        backup = self.file.with_name(f"trades.before-angel-check-{now_ist().strftime('%Y%m%d-%H%M%S')}.json")
+        backup.write_text(self.file.read_text() if self.file.exists() else json.dumps(self.state, default=str))
+        n = 0
+        for t in todo:
+            try:
+                got = self._angel_price_at(c, t, str(t["closed"])[:19])
+                time.sleep(0.4)                                  # Angel allows ~3 candle requests a second
+            except Exception as e:
+                self.log(f"Angel check {t['symbol']}: {e}")
+                continue
+            if not got:
+                t["exit_quote"] = {"price": t["exit_price"], "source": "not re-checked (no Angel trade data)", "quoted_at": t["closed"]}
+                continue
+            px, minute = got
+            old = t["exit_price"]
+            t["exit_quote"] = {"price": px, "source": f"Angel 1-min close {minute}", "quoted_at": t["closed"],
+                               "corrected": f"was {old}" if abs(px - old) > 1e-6 else None}
+            if abs(px - old) > 1e-6:
+                t["exit_price"] = round(px, 2)
+                t["pnl"], t["pnl_pct"] = self._pnl(t, px)
+                self._costs(t, px)
+                self._note(t, f"Exit re-priced from Angel One data: {old} -> {px} (last trade in the {minute} minute, "
+                              f"before the {str(t['closed'])[11:19]} exit). Net P&L now ₹{t.get('net_pnl', 0):,.2f}")
+                n += 1
+        self._save()
+        self.log(f"Angel price check: {n} paper exits corrected (backup {backup.name})")
+        return n
+
     def _today_trades(self, mode: str) -> list[dict]:
         today = now_ist().strftime("%Y-%m-%d")
         return [t for t in self.state["trades"] if t["mode"] == mode and str(t.get("created", "")).startswith(today)
@@ -272,7 +346,9 @@ class TradeManager:
                                          "parts": {k: 0.0 for k in CH.NAMES}, "items": []})
             c0 = (t.get("charges") or {}).get("total") or 0
             m["items"].append({
-                "id": t["id"], "time_in": str(t.get("created", ""))[11:16], "time_out": str(t.get("closed") or "")[11:16],
+                "id": t["id"], "time_in": (t.get("entry_quote") or {}).get("quoted_at", "")[11:] or str(t.get("opened") or t.get("created", "")[11:]),
+                "time_out": str(t.get("closed") or "")[11:19], "entry_src": (t.get("entry_quote") or {}).get("source"),
+                "exit_src": (t.get("exit_quote") or {}).get("source"), "entry_q": t.get("entry_quote"), "exit_q": t.get("exit_quote"),
                 "symbol": t["symbol"], "kind": t.get("kind"), "side": t["side"], "qty": t["qty"], "state": t["state"],
                 "entry": t.get("entry_price"), "exit": t.get("exit_price") if t["state"] == "CLOSED" else t.get("ltp"),
                 "gross": round(t.get("pnl") or 0, 2), "charges": round(c0, 2), "net": round((t.get("pnl") or 0) - c0, 2),
@@ -861,7 +937,9 @@ class TradeManager:
                 self._note(t, f"Paper exit at the {'bid' if t['side'] == 'BUY' else 'ask'} {px} "
                               f"(last trade {t.get('last_traded')}, valued at {ltp}, {t.get('mark_src') or 'ltp'})")
                 ltp = px
+                t["exit_quote"] = angel_stamp(px, "Angel bid" if t["side"] == "BUY" else "Angel ask", bk)
             else:
+                t["exit_quote"] = angel_stamp(ltp, "Angel last trade" if fresh else "last known price (Angel quote failed)", bk)
                 self._note(t, f"Paper exit at {ltp} ({t.get('mark_src') or 'ltp'}; bid {bk.get('bid')} / ask {bk.get('ask')}, "
                               f"last trade {t.get('last_traded')})")
             self._close(t, ltp, reason)
@@ -924,6 +1002,12 @@ class TradeManager:
     # ---- monitor ------------------------------------------------------------
     def tick(self) -> None:
         with self.lock:
+            if not getattr(self, "_verified", False) and self.get_client():
+                self._verified = True
+                try:
+                    self.verify_paper_prices()
+                except Exception as e:
+                    self.log(f"Angel price check failed: {e}")
             active = [t for t in self.state["trades"] if t["state"] not in DONE]
             c = self.get_client()
             prices: dict[str, float] = {}
@@ -1006,14 +1090,26 @@ class TradeManager:
                     t["watch"] = {"status": "market closed - paper order will fill at open if price allows", "reasons": []}
                 elif ltp and (px := ((bk or {}).get("ask") if sgn > 0 else (bk or {}).get("bid")) or ltp) and \
                         (px <= t["entry_limit"] if sgn > 0 else px >= t["entry_limit"]):
-                    # paper fills like a real order would: a buy at the ask, a sell at the bid
-                    t["entry_price"] = round(min(px, t["entry_limit"]) if sgn > 0 else max(px, t["entry_limit"]), 2)
-                    self._opened(t)
+                    # paper fills like a real order would: a buy at the ask, a sell at the bid, taken from a
+                    # fresh Angel One quote at this exact moment
+                    f_ltp, fbk = self._quote_book(t["exchange"], t["token"])
+                    fpx = (fbk.get("ask") if sgn > 0 else fbk.get("bid")) if fbk else None
+                    if fpx:
+                        px = fpx
+                    elif f_ltp:
+                        px = f_ltp
+                    if (px <= t["entry_limit"]) if sgn > 0 else (px >= t["entry_limit"]):
+                        t["entry_price"] = round(px, 2)
+                        t["entry_quote"] = angel_stamp(t["entry_price"], ("Angel ask" if sgn > 0 else "Angel bid") if fpx
+                                                       else "Angel last trade", fbk or bk or {})
+                        self._opened(t)
             else:
                 o = self._order(t.get("entry_order_id"))
                 st = (o.get("status") or o.get("orderstatus") or "").lower()
                 if st == "complete":
                     t["entry_price"] = float(o.get("averageprice") or t["entry_limit"])
+                    t["entry_quote"] = {"price": t["entry_price"], "source": "Angel order fill (average price)",
+                                        "quoted_at": _order_time(o), "order_id": t.get("entry_order_id")}
                     self._opened(t)
                 elif st in ("rejected", "cancelled"):
                     t["state"] = "REJECTED" if st == "rejected" else "CANCELLED"
@@ -1025,6 +1121,8 @@ class TradeManager:
             o = self._order(t.get("exit_order_id"))
             st = (o.get("status") or o.get("orderstatus") or "").lower()
             if st == "complete":
+                t["exit_quote"] = {"price": float(o.get("averageprice") or ltp), "source": "Angel order fill (average price)",
+                                   "quoted_at": _order_time(o), "order_id": t.get("exit_order_id")}
                 self._close(t, float(o.get("averageprice") or ltp), t.get("exit_reason", "exit"))
             elif st in ("rejected", "cancelled") or (st == "open" and time.time() - t.get("exit_sent_at", 0) > 45):
                 if st == "open":
@@ -1073,6 +1171,8 @@ class TradeManager:
                 o = self._order(t["target_order_id"])
                 st = (o.get("status") or o.get("orderstatus") or "").lower()
                 if st == "complete":
+                    t["exit_quote"] = {"price": float(o.get("averageprice") or t["target"]), "source": "Angel order fill (average price)",
+                                       "quoted_at": _order_time(o)}
                     self._close(t, float(o.get("averageprice") or t["target"]), "target hit")
                     return
                 if st in ("rejected", "cancelled") and t.get("target_state") == "open":

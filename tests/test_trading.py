@@ -656,3 +656,39 @@ def test_weekly_symbol_parse():
     o = optmodel.parse("SENSEX26D1083900CE")
     assert o["strike"] == 83900 and o["call"] and o["expiry"].day == 10 and o["expiry"].month == 12
     assert optmodel.parse("NIFTY2611325000PE")["expiry"].month == 1
+
+
+def test_fills_are_stamped_with_angel_quote(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    orig = b.quotes
+    def quotes(ex, mode="FULL"):
+        out = orig(ex, mode)
+        for q in out:
+            if q["symbolToken"] == ORDER["token"]:
+                q["depth"] = {"buy": [{"price": b.bid}], "sell": [{"price": b.ask}]}
+                q["exchTradeTime"] = "07-Dec-2026 11:00:05"
+        return out
+    b.quotes, b.bid, b.ask = quotes, 99.9, 100.1
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 101, "max_loss_pct": 50})
+    assert t["entry_price"] == 100.1 and t["entry_quote"]["source"] == "Angel ask" and t["entry_quote"]["last_trade"] == "11:00:05"
+    b.bid, b.ask = 102.0, 102.2
+    tm.exit(t["id"], "manual")
+    assert t["exit_quote"]["source"] == "Angel bid" and t["exit_price"] == 102.0
+    item = tm.daily()[0]["paper"]["items"][0]
+    assert item["exit_src"] == "Angel bid" and item["entry_src"] == "Angel ask"
+
+
+def test_old_paper_exit_repriced_from_angel_candles(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 20, "price": 101, "max_loss_pct": 50})
+    b.price = 110; tm.tick(); tm.exit(t["id"], "intraday square-off before close")
+    t.pop("exit_quote", None); t["closed"] = "2026-12-07 10:55:01"; t["exit_price"] = 110.0
+    b.candles = lambda ex, tok, iv, a, z: [["2026-12-07T10:53:00+05:30", 0, 0, 0, 107.0, 5],
+                                            ["2026-12-07T10:54:00+05:30", 0, 0, 0, 105.5, 5],
+                                            ["2026-12-07T10:55:00+05:30", 0, 0, 0, 120.0, 5]]
+    monkeypatch.setattr(M.time, "sleep", lambda s: None)
+    assert tm.verify_paper_prices() == 1
+    assert t["exit_price"] == 105.5 and t["exit_quote"]["corrected"] == "was 110.0"
+    assert round(t["pnl"], 2) == round((105.5 - t["entry_price"]) * 20, 2)
+    assert list(tmp_path.glob("trades.before-angel-check-*.json"))
+    assert tm.verify_paper_prices() == 0                       # only once
