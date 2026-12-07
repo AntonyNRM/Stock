@@ -796,3 +796,60 @@ def test_auto_trade_stops_at_max_loss_and_kill_switch(tmp_path, monkeypatch):
     assert not tm.snapshot()["bots"]["futures"]["on"]
     with pytest.raises(ValueError, match="Real trading is off"):
         tm.autotrade({"cat": "stocks", "on": True, "max_trades": 1, "max_loss": 100, "profit_target": 100, "mode": "real"})
+
+
+def _est(p):
+    return lambda tr, base, live: {"win_prob": p, "expected": 100, "to_target": 5000, "to_stop": 3000, "adj_pts": 0, "notes": []}
+
+
+def _auto_trade(tm):
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 500, "price": 100, "max_loss_pct": 10,
+                  "target": 120, "stop": 95})
+    t["auto_from"] = "auto"
+    return t
+
+
+def test_profit_booked_at_4000_when_chance_is_low(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = _auto_trade(tm)
+    monkeypatch.setattr(M.estimate, "open_trade", _est(55))
+    b.price = 105; tm.tick()                                     # net about ₹2,400: keep going
+    assert t["state"] == "OPEN" and "to go" in t["watch"]["reasons"][-1]
+    b.price = 109; tm.tick()                                     # net above ₹4,000, chance 55% < 60%: book it
+    assert t["state"] == "CLOSED" and t["exit_reason"].startswith("profit booked") and t["net_pnl"] >= 4000
+
+
+def test_profit_held_when_chance_high_then_protected(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = _auto_trade(tm)
+    monkeypatch.setattr(M.estimate, "open_trade", _est(75))
+    b.price = 109; tm.tick()
+    assert t["state"] == "OPEN" and "Holding past" in t["watch"]["reasons"][-1]
+    b.price = 116; tm.tick()                                     # best net about ₹7,900, floor 75% of it
+    assert t["state"] == "OPEN"
+    b.price = 114.5; tm.tick()                                   # small dip, still above the floor
+    assert t["state"] == "OPEN"
+    b.price = 111; tm.tick()                                     # gave back more than 25%: book it
+    assert t["state"] == "CLOSED" and t["exit_reason"].startswith("profit protected")
+
+
+def test_borderline_chance_exits_when_back_at_4000(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = _auto_trade(tm)
+    monkeypatch.setattr(M.estimate, "open_trade", _est(65))
+    b.price = 109.5; tm.tick()
+    assert t["state"] == "OPEN" and "borderline" in t["watch"]["reasons"][-1]
+    b.price = 108.4; tm.tick()                                   # below 90% of the best net
+    assert t["state"] == "CLOSED" and t["exit_reason"].startswith("profit protected")
+
+
+def test_manual_trade_not_booked_unless_scope_all(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 500, "price": 100, "max_loss_pct": 10,
+                  "target": 120, "stop": 95})
+    monkeypatch.setattr(M.estimate, "open_trade", _est(40))
+    b.price = 109; tm.tick()
+    assert t["state"] == "OPEN"
+    tm.set_switches({"rules": {"book_scope": "all"}})
+    tm.tick()
+    assert t["state"] == "CLOSED" and t["exit_reason"].startswith("profit booked")

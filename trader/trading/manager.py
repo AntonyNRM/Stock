@@ -151,7 +151,10 @@ class TradeManager:
         r = {"max_trades_per_day": int(self.cfg.get("max_trades_per_day", 3)),
              "daily_profit_target_inr": float(self.cfg.get("daily_profit_target_inr", 10000)),
              "exit_on_target": bool(self.cfg.get("exit_on_target", False)),
-             "target_basis": self.cfg.get("daily_target_basis", "after_tax")}
+             "target_basis": self.cfg.get("daily_target_basis", "after_tax"),
+             "book_profit_inr": float(self.cfg.get("book_profit_inr", 4000)),
+             "book_hold_prob": int(self.cfg.get("book_hold_prob", 70)),
+             "book_scope": self.cfg.get("book_scope", "auto")}
         r.update(self.state.get("rules") or {})
         return r
 
@@ -191,7 +194,8 @@ class TradeManager:
             if "rules" in fields:
                 cur = self.state.setdefault("rules", {})
                 for k, cast in (("max_trades_per_day", int), ("daily_profit_target_inr", float), ("exit_on_target", bool),
-                                ("target_basis", str)):
+                                ("target_basis", str), ("book_profit_inr", float), ("book_hold_prob", int),
+                                ("book_scope", str)):
                     if k in fields["rules"] and fields["rules"][k] not in (None, ""):
                         cur[k] = cast(fields["rules"][k])
                 self.log(f"Daily rules: {self.rules()}")
@@ -1052,6 +1056,7 @@ class TradeManager:
             return
         t["state"] = "FIRED"
         t["fired_id"] = new["id"]
+        new["auto_from"] = t["entry_mode"]
         self._note(t, f"Entered: {why}. Order {new['id']} @ {new['entry_limit']}")
         self._note(new, f"Placed by {'Claude' if t['entry_mode'] == 'claude' else 'Auto'} {t['side'].lower()}: {why}")
 
@@ -1458,6 +1463,13 @@ class TradeManager:
                     t["target_state"] = st
                     self._note(t, f"Target order {st}: {o.get('text', '')}")
 
+        # 3b) profit booking (Antony's rule for automated trades): once net profit after charges reaches
+        #     book_profit_inr (₹4,000), take it and move on, unless the chance of reaching the target is high.
+        why = self._book_profit(t)
+        if why:
+            self._exit(t, why, ltp)
+            return
+
         # 4) intraday square-off before the exchange closes
         now = now_ist().time()
         close_at = dtime(23, 15) if t["exchange"] == "MCX" else dtime(15, 15)
@@ -1570,9 +1582,12 @@ class TradeManager:
         below = t.get("soft_stop") and ((ltp < t["soft_stop"]) if sgn > 0 else (ltp > t["soft_stop"]))
         if not below:
             t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]
+                          + ([t["book_why"]] if t.get("book_why") else [])
                           + ([t.pop("hold_why")] if t.get("hold_why") else [])}
             return
         verdict, reasons = self._diagnose(t)
+        if t.get("book_why"):
+            reasons = list(reasons) + [t["book_why"]]
         t["watch"] = {"status": f"WATCHING: {verdict}", "reasons": reasons,
                       "since": t.get("watch", {}).get("since") or now_ist().strftime("%H:%M")}
         if verdict == "REAL BAD NEWS" and t.get("exit_on_bad_news"):
@@ -1604,6 +1619,57 @@ class TradeManager:
     def live_inputs(self, key: str | None, direction: int, category: str | None = None) -> dict:
         return {"vix": self.vix, "nifty_change": self.market_change, "news_score": self._news_now(key),
                 "direction": direction, "follows_market": category != "commodity"}
+
+    def _automated(self, t: dict) -> bool:
+        """Placed or managed by the app: Auto Trade, Auto/Claude buy-sell, Claude SL/exit."""
+        return bool(t.get("bot") or t.get("auto_from") or t.get("ai_manage") or t.get("claude_full")
+                    or t.get("stop_mode") == "claude"
+                    or any(str(x.get("msg", "")).startswith("Placed by ") for x in t.get("log") or []))
+
+    def _book_profit(self, t: dict) -> str | None:
+        """Book about ₹4,000 net (after charges, before income tax) and look for the next trade.
+        Hold past it only when the chance of reaching the target is high:
+          chance >= 70%  hold, but exit if net falls to 75% of its best (never below ₹4,000)
+          60-69%         borderline: hold, exit if net falls to 90% of its best (never below ₹4,000)
+          below 60%      exit now
+        Once net has been above ₹4,000, falling back to ₹4,000 always exits (give-back guard).
+        Returns the exit reason, or None (and sets t["book_why"] for the row)."""
+        r = self.rules()
+        book = float(r.get("book_profit_inr") or 0)
+        t.pop("book_why", None)
+        if book <= 0 or (r.get("book_scope", "auto") != "all" and not self._automated(t)):
+            return None
+        net = t.get("net_pnl")
+        if net is None:
+            return None
+        hold_p = int(r.get("book_hold_prob") or 70)
+        border_p = max(0, hold_p - 10)
+        peak = t["peak_net"] = max(float(t.get("peak_net") or net), net)
+        est = t.get("est") or {}
+        chance = est.get("win_prob")
+        if peak < book:
+            t["book_why"] = f"Profit booking at ₹{book:,.0f} net after charges: ₹{book - net:,.0f} to go (net now ₹{net:,.0f})."
+            return None
+        ctxt = f"{chance}%" if chance is not None else "unknown"
+        if chance is None or chance < border_p:
+            return (f"profit booked: net ₹{net:,.0f} after charges reached ₹{book:,.0f}, and the chance of reaching the "
+                        f"target is only {ctxt} (below {border_p}%). Took the profit to look for the next trade")
+        keep = 0.75 if (chance or 0) >= hold_p else 0.90
+        floor = max(book, round(peak * keep))
+        if net <= floor and peak > net:
+            return (f"profit protected: net fell from ₹{peak:,.0f} to ₹{net:,.0f} (floor ₹{floor:,.0f}), "
+                    f"win chance {ctxt}. Booked it before it faded")
+        if net < book:
+            return f"profit protected: net fell back below ₹{book:,.0f} (best ₹{peak:,.0f}). Booked it"
+        zone = "high" if chance >= hold_p else "borderline"
+        if not t.get("book_noted") or t["book_noted"] != zone:
+            t["book_noted"] = zone
+            self._note(t, f"Net ₹{net:,.0f} passed ₹{book:,.0f}. Win chance {chance}% is {zone} "
+                          f"({'≥' if zone == 'high' else 'between'} {hold_p if zone == 'high' else f'{border_p}-{hold_p}'}%), so holding "
+                          f"with a profit floor at {int(keep * 100)}% of the best net.")
+        t["book_why"] = (f"Holding past ₹{book:,.0f}: win chance {chance}% ({zone}). Exits if net falls to ₹{floor:,.0f} "
+                         f"({int(keep * 100)}% of best ₹{peak:,.0f}, never below ₹{book:,.0f}).")
+        return None
 
     def _estimate(self, t: dict) -> None:
         sig = t.get("signal") or {}
