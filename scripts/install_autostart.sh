@@ -3,6 +3,8 @@
 # and restart by itself if it ever crashes.
 #   Install:    ./scripts/install_autostart.sh
 #   Remove:     ./scripts/install_autostart.sh --remove
+#   No start at login (start it yourself with ./start.sh):   ./scripts/install_autostart.sh --login-off
+#   Start at login again:                                    ./scripts/install_autostart.sh --login-on
 #   Logs:       logs/server.out  and  logs/server.log
 set -e
 cd "$(dirname "$0")/.."
@@ -16,6 +18,11 @@ if [ "$1" == "--remove" ]; then
   echo "Auto-start removed. The dashboard is stopped."
   exit 0
 fi
+
+mkdir -p data
+if [ "$1" == "--login-off" ]; then touch data/.no_login_start; fi
+if [ "$1" == "--login-on" ]; then rm -f data/.no_login_start; fi
+if [ -f data/.no_login_start ]; then RUNATLOAD="<false/>"; else RUNATLOAD="<true/>"; fi
 
 [ -d .venv ] || python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt
@@ -31,8 +38,8 @@ cat > "$PLIST" <<PLIST
     <string>$DIR/scripts/serve.py</string>
   </array>
   <key>WorkingDirectory</key><string>$DIR</string>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key>$RUNATLOAD
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
   <key>StandardOutPath</key><string>$DIR/logs/server.out</string>
   <key>StandardErrorPath</key><string>$DIR/logs/server.out</string>
@@ -41,5 +48,10 @@ PLIST
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "Installed. The dashboard is running and will start on every login."
+launchctl kickstart "gui/$(id -u)/$LABEL" 2>/dev/null || true
+if [ -f data/.no_login_start ]; then
+  echo "Installed. The dashboard is running now, but will NOT start at login. Use ./start.sh and ./stop.sh."
+else
+  echo "Installed. The dashboard is running and will start on every login. Stop it any time with ./stop.sh"
+fi
 echo "Open: http://localhost:8000"

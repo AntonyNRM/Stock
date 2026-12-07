@@ -103,9 +103,13 @@ local_ai:                     # the "Engine: Local" choice in the top bar (runs 
   second_model: llama3.2:3b   # second opinion; Ollama swaps models on an 8 GB Mac (a few seconds each)
   finbert: ProsusAI/finbert   # news sentiment (needs: pip install -r requirements-local.txt)
   chronos: amazon/chronos-bolt-small   # price forecast from 5-minute candles
+  low_power: true             # 8 GB Mac: one LLM in memory, second LLM only to confirm an EXIT, reuse answers for min_watch_seconds
+  min_watch_seconds: 180      # low power: ask the local models about the same open trade at most every 3 min (urgent checks still run)
+  keep_alive: 3m              # unload the main LLM from memory after 3 idle minutes
+  cpu_threads: 2              # FinBERT / Chronos use at most 2 CPU cores
   timeout_s: 120
-  num_ctx: 8192
-  review: true                # second opinion on the top signals each cycle (max review_max rows)
-  review_max: 4
+  num_ctx: 4096
+  review: false               # second opinion on the top signals each cycle (heavy on an 8 GB Mac; Claude does it better)
+  review_max: 2
   sector_outlook: false       # long, slow jobs stay on Claude unless turned on here
   relations: false

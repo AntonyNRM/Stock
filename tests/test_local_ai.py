@@ -119,3 +119,15 @@ def test_chronos_forecast_works_with_new_inputs_argument(monkeypatch):
     monkeypatch.setattr(m, "chronos", lambda: Pipe())
     f = m.forecast([100.0] * 40)
     assert f["median"] == 100.0 and f["low_10"] == 90.0 and f["high_90"] == 110.0
+
+
+def test_low_power_one_llm_and_reuses_answer(monkeypatch):
+    la, calls = make_local(monkeypatch, {
+        "gemma3:4b": {"decision": "HOLD", "confidence": 60, "reason": "fine", "estimate_view": ""},
+        "llama3.2:3b": {"decision": "HOLD", "confidence": 55, "reason": "fine", "estimate_view": ""}})
+    monkeypatch.setattr(la, "_signals", lambda t, c: {})
+    out = la.watch(TRADE, {"why_asking": "PERIODIC REVIEW"})
+    assert out["decision"] == "HOLD" and calls == ["gemma3:4b"]          # main said HOLD: second LLM not loaded
+    assert la.watch(TRADE, {"why_asking": "PERIODIC REVIEW"}) is out and calls == ["gemma3:4b"]   # reused for 3 min
+    la.watch(TRADE, {"why_asking": "BREAKING NEWS"})                       # urgent: asks again
+    assert calls == ["gemma3:4b", "gemma3:4b"]

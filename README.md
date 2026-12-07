@@ -215,6 +215,15 @@ It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/
    - the loss reaches 60% of the max loss and the win chance from here is 30% or lower
 5. The **Claude trades** panel on the right shows each trade live: entry, LTP, points, %, ₹ P&L and net.
 
+## Start and stop everything (Mac)
+
+1. Start: `./start.sh` (dashboard in the background, plus Ollama if Engine is Local). Open http://localhost:8000
+2. Stop: `./stop.sh` (stops the dashboard, unloads the Ollama models, quits Ollama)
+3. Don't start at login: `./scripts/install_autostart.sh --login-off` (back on: `--login-on`)
+4. Run in this Terminal window instead: `./start.sh --here` (Ctrl+C stops it)
+
+On an 8 GB Mac the Local engine runs in low-power mode (`local_ai.low_power`): one LLM in memory at a time, the second LLM only to confirm an exit, the same trade re-checked at most every 3 minutes, FinBERT/Chronos limited to 2 CPU cores.
+
 ## Local AI engine (no API credit)
 
 The dashboard opens Ollama by itself when Engine is Local and Ollama is installed but not running (also at login, since the dashboard auto-starts). If Ollama is not installed, the top bar says so and points to `./scripts/install_local_ai.sh`.

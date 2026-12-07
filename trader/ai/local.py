@@ -32,6 +32,15 @@ from trader.ai.analyst import SYSTEM, WATCH_SCHEMA, Analyst
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
+def _limit_threads(cfg: dict) -> None:
+    """Keep FinBERT / Chronos to a couple of CPU cores so the Mac stays usable."""
+    try:
+        import torch
+        torch.set_num_threads(int(cfg.get("cpu_threads", 2)))
+    except Exception:
+        pass
+
+
 class LocalModels:
     """FinBERT + Chronos, loaded lazily (they need torch; skipped with a clear note if it is missing)."""
 
@@ -48,6 +57,7 @@ class LocalModels:
         if self._finbert is None and "finbert" not in self.errors:
             with self.lock:
                 try:
+                    _limit_threads(self.cfg)
                     from transformers import pipeline
                     self._finbert = pipeline("text-classification", model=self.cfg.get("finbert", "ProsusAI/finbert"),
                                              top_k=None, truncation=True)
@@ -74,6 +84,7 @@ class LocalModels:
         if self._chronos is None and "chronos" not in self.errors:
             with self.lock:
                 try:
+                    _limit_threads(self.cfg)
                     import torch
                     from chronos import BaseChronosPipeline
                     dev = "mps" if torch.backends.mps.is_available() else "cpu"
@@ -174,6 +185,9 @@ class LocalAnalyst(Analyst):
         self.log_dir = cfg.get("log_dir")
         self._start_at = 0.0
         self.ollama_state = "unknown"
+        self.low_power = bool(cfg.get("low_power", True))
+        self._llm_lock = threading.Lock()                 # one LLM answer at a time
+        self._recent: dict[str, dict] = {}                # symbol -> last watch answer (low-power reuse)
 
     # ---- what is installed ---------------------------------------------------------------
     def installed(self) -> set:
@@ -248,22 +262,25 @@ class LocalAnalyst(Analyst):
     def _llm(self, model: str, prompt: str, schema: dict, max_tokens: int = 1200) -> dict | None:
         if not self._has(model):
             return None
+        # low power: the second LLM is unloaded right after its answer, so only one model sits in memory
+        keep = 0 if (self.low_power and model == self.fast_model and model != self.model) else self.cfg.get("keep_alive", "3m")
         try:
-            r = requests.post(f"{self.host}/api/chat", timeout=float(self.cfg.get("timeout_s", 120)), json={
-                "model": model, "stream": False, "format": schema, "keep_alive": self.cfg.get("keep_alive", "10m"),
-                "options": {"temperature": 0.2, "num_ctx": int(self.cfg.get("num_ctx", 8192)), "num_predict": max_tokens},
-                "messages": [{"role": "system", "content": SYSTEM + " Answer only with the JSON asked for."},
-                             {"role": "user", "content": prompt}]})
-            j = r.json()
-            if "error" in j:
-                self.last_error = f"{model}: {j['error'][:120]}"
-                return None
-            self.calls += 1
-            self.today["calls"] += 1
-            self.today["tokens_in"] += j.get("prompt_eval_count", 0)
-            self.today["tokens_out"] += j.get("eval_count", 0)
-            self.last_error = None
-            return json.loads(j["message"]["content"])
+            with self._llm_lock:
+                r = requests.post(f"{self.host}/api/chat", timeout=float(self.cfg.get("timeout_s", 120)), json={
+                    "model": model, "stream": False, "format": schema, "keep_alive": keep,
+                    "options": {"temperature": 0.2, "num_ctx": int(self.cfg.get("num_ctx", 4096)), "num_predict": max_tokens},
+                    "messages": [{"role": "system", "content": SYSTEM + " Answer only with the JSON asked for."},
+                                 {"role": "user", "content": prompt}]})
+                j = r.json()
+                if "error" in j:
+                    self.last_error = f"{model}: {j['error'][:120]}"
+                    return None
+                self.calls += 1
+                self.today["calls"] += 1
+                self.today["tokens_in"] += j.get("prompt_eval_count", 0)
+                self.today["tokens_out"] += j.get("eval_count", 0)
+                self.last_error = None
+                return json.loads(j["message"]["content"])
         except Exception as e:
             self.last_error = f"{model}: {str(e)[:120]}"
             return None
@@ -325,11 +342,20 @@ class LocalAnalyst(Analyst):
     def watch(self, trade: dict, context: dict, fast: bool = False) -> dict | None:
         if not self.active:
             return None
+        # low power: reuse the last answer for this trade for a few minutes (urgent checks still run)
+        key = str(trade.get("id") or trade.get("symbol"))
+        last = self._recent.get(key)
+        urgent = str(context.get("why_asking", "")).upper() in ("TARGET REACHED", "NEWS AGAINST A FRESH ENTRY", "BREAKING NEWS",
+                                                                 "ESTIMATE TURNED AGAINST THE TRADE")
+        if self.low_power and last and not urgent and time.time() - last["at"] < float(self.cfg.get("min_watch_seconds", 180)):
+            return last
         sig = self._signals(trade, context)
         ctx = dict(context, local_models=sig)
         main = super().watch(trade, ctx, fast=False)          # main LLM (Analyst.watch -> self._ask)
         second = None
-        if not fast and self.fast_model != self.model:
+        # low power: the second LLM is asked only to confirm an EXIT (saves loading a second model each time)
+        want_second = not self.low_power or (main or {}).get("decision") == "EXIT"
+        if not fast and self.fast_model != self.model and want_second:
             second = self._llm(self.fast_model, "Second opinion. " + self._watch_prompt(trade, ctx), WATCH_SCHEMA, 800)
         d = self._direction(trade)
         votes = {}
@@ -356,8 +382,10 @@ class LocalAnalyst(Analyst):
         conf = round(agree / len(votes) * 100 * 0.7 + (main or {}).get("confidence", 50) * 0.3)
         reason = f"Local models {agree}/{len(votes)} say {decision}. " + " | ".join(f"{k}: {v[0]} ({v[2][:140]})" for k, v in votes.items())
         self.last_votes = {"at": time.time(), "symbol": trade.get("symbol"), "decision": decision, "votes": votes}
-        return {"decision": decision, "confidence": conf, "reason": reason,
-                "estimate_view": (main or {}).get("estimate_view", ""), "engine": "local", "at": time.time()}
+        out = {"decision": decision, "confidence": conf, "reason": reason,
+               "estimate_view": (main or {}).get("estimate_view", ""), "engine": "local", "at": time.time()}
+        self._recent[key] = out
+        return out
 
     def _watch_prompt(self, trade: dict, ctx: dict) -> str:
         return ("Decide HOLD or EXIT for this open trade now. Use the news, the chart, the market, the estimate and the "
@@ -398,7 +426,7 @@ class LocalAnalyst(Analyst):
         return super().relations(stocks) if self.cfg.get("relations") else None
 
     def review(self, rows, market):
-        return super().review(rows[:int(self.cfg.get("review_max", 4))], market) if self.cfg.get("review", True) else {}
+        return super().review(rows[:int(self.cfg.get("review_max", 2))], market) if self.cfg.get("review", False) else {}
 
 
 
