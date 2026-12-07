@@ -605,10 +605,13 @@ class TradeManager:
             return None
         from trader.strategy import optmodel
         if not t.get("iv"):
+            if t.get("iv_tried"):
+                return None
+            t["iv_tried"] = True                          # calibrate once, at the first price after the fill
             t["iv"] = optmodel.calibrate(t["symbol"], t["entry_price"], spot)
-            t["u_entry"] = spot
             if not t["iv"]:
                 return None
+            t["u_entry"] = spot
         bid, ask = bk.get("bid"), bk.get("ask")
         ltt = bk.get("last_trade_ts")
         stale = ltt is None or time.time() - ltt > 120
@@ -848,7 +851,11 @@ class TradeManager:
                           f"₹{e['to_stop']:,} to lose, expected {e['expected']:+,} if held")
         if t["mode"] == "paper":
             # a paper exit fills like a real one would: a sell at the best bid, a buy-back at the best ask
-            bk = self.book.get(f'{t["exchange"]}:{t["token"]}') or self.book.get(t["token"]) or {}
+            fresh, fbk = self._quote_book(t["exchange"], t["token"])      # never exit on a price that is minutes old
+            if fresh and fbk:
+                ltp = mark_price(fresh, fbk)
+                t["last_traded"], t["book"] = fresh, fbk
+            bk = fbk or self.book.get(f'{t["exchange"]}:{t["token"]}') or self.book.get(t["token"]) or {}
             px = bk.get("bid") if t["side"] == "BUY" else bk.get("ask")
             if px and ltp and abs(px - ltp) / ltp <= 0.05:
                 self._note(t, f"Paper exit at the {'bid' if t['side'] == 'BUY' else 'ask'} {px} "

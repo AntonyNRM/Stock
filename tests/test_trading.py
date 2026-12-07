@@ -632,3 +632,27 @@ def test_market_order_uses_best_ask_and_blocks_wide_book(tmp_path, monkeypatch):
     import pytest
     with pytest.raises(ValueError, match="Market buy blocked|No seller"):
         tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 5, "order_type": "MARKET"})
+
+
+def test_paper_exit_uses_fresh_bid_not_stale_last_trade(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    orig = b.quotes
+    def quotes(ex, mode="FULL"):
+        out = orig(ex, mode)
+        for q in out:
+            if q["symbolToken"] == ORDER["token"]:
+                q["depth"] = {"buy": [{"price": b.bid}], "sell": [{"price": b.ask}]}
+        return out
+    b.quotes, b.bid, b.ask = quotes, 99.9, 100.1
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 101, "max_loss_pct": 50})
+    tm.tick()
+    b.bid, b.ask = 103.4, 103.6                 # market moved; the last trade (b.price=100) is stale
+    tm.exit(t["id"], "intraday square-off before close")
+    assert t["exit_price"] == 103.4 and any("bid" in n for n in map(str, t["log"]))
+
+
+def test_weekly_symbol_parse():
+    from trader.strategy import optmodel
+    o = optmodel.parse("SENSEX26D1083900CE")
+    assert o["strike"] == 83900 and o["call"] and o["expiry"].day == 10 and o["expiry"].month == 12
+    assert optmodel.parse("NIFTY2611325000PE")["expiry"].month == 1
