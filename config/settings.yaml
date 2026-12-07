@@ -98,6 +98,7 @@ live_quotes:                  # live prices on every tab (LTP, day change, bid/a
 local_ai:                     # the "Engine: Local" choice in the top bar (runs on this Mac, no API credit)
   enabled: true
   ollama_url: http://localhost:11434
+  auto_start_ollama: true     # the dashboard opens Ollama by itself if it is installed but not running
   model: gemma3:4b            # main LLM (Ollama). 8 GB Mac: 3-4B models; 16 GB: qwen3:8b; 24 GB+: qwen3:14b
   second_model: llama3.2:3b   # second opinion; Ollama swaps models on an 8 GB Mac (a few seconds each)
   finbert: ProsusAI/finbert   # news sentiment (needs: pip install -r requirements-local.txt)

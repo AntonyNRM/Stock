@@ -241,6 +241,8 @@ def main() -> int:
     # Claude or the local engine (Ollama + FinBERT + Chronos), switched from the top bar
     from trader.ai.local import AIRouter, LocalAnalyst
     pipe_ref = {}
+    (ROOT / "logs").mkdir(exist_ok=True)
+    settings.setdefault("local_ai", {}).setdefault("log_dir", str(ROOT / "logs"))
     local = LocalAnalyst(settings, get_client=lambda: pipe_ref["p"].client if "p" in pipe_ref else None, log=log) \
         if (settings.get("local_ai") or {}).get("enabled", True) else None
     analyst = AIRouter(claude, local, ROOT / "data" / "ai_engine.json", log=log)

@@ -217,6 +217,8 @@ It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/
 
 ## Local AI engine (no API credit)
 
+The dashboard opens Ollama by itself when Engine is Local and Ollama is installed but not running (also at login, since the dashboard auto-starts). If Ollama is not installed, the top bar says so and points to `./scripts/install_local_ai.sh`.
+
 Top bar → **Engine: Claude / Local (on this Mac)**. With Local, four models work together on every
 Claude buy / SL / exit decision and in Auto Trade:
 

@@ -17,6 +17,10 @@ turns (Ollama loads one at a time); FinBERT and Chronos are small and stay in me
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -99,6 +103,38 @@ class LocalModels:
                 "chronos": "loaded" if self._chronos else self.errors.get("chronos", "loads on first use")}
 
 
+
+# ---- Ollama: find it and start it when the dashboard needs it -----------------------------
+OLLAMA_APP = "/Applications/Ollama.app"
+OLLAMA_BINS = ("/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/Applications/Ollama.app/Contents/Resources/ollama")
+FIX_INSTALL = "In Terminal run ./scripts/install_local_ai.sh once (installs Ollama + the models), then pick Engine: Local again."
+
+
+def find_ollama() -> tuple[str, str] | None:
+    """('app', path) for the Mac app, ('cli', path) for the command line server, or None if not installed."""
+    if sys.platform == "darwin" and os.path.isdir(OLLAMA_APP):
+        return "app", OLLAMA_APP
+    p = shutil.which("ollama") or next((b for b in OLLAMA_BINS if os.path.exists(b)), None)
+    return ("cli", p) if p else None
+
+
+def start_ollama(log_dir=None) -> str:
+    """Start Ollama in the background. Returns what happened, in words."""
+    found = find_ollama()
+    if not found:
+        return "not installed"
+    kind, path = found
+    try:
+        if kind == "app":
+            subprocess.Popen(["open", "-g", "-a", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            out = open(os.path.join(log_dir, "ollama.log"), "ab") if log_dir else subprocess.DEVNULL
+            subprocess.Popen([path, "serve"], stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+        return "starting"
+    except Exception as e:
+        return f"could not start ({str(e)[:60]})"
+
+
 class LocalAnalyst(Analyst):
     """Same questions as the Claude analyst, answered by local models (Ollama + FinBERT + Chronos)."""
 
@@ -122,6 +158,10 @@ class LocalAnalyst(Analyst):
         self._have: tuple[float, set] = (0.0, set())
         self.today = {"calls": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
         self.last_votes: dict | None = None
+        self.auto_start = bool(cfg.get("auto_start_ollama", True))
+        self.log_dir = cfg.get("log_dir")
+        self._start_at = 0.0
+        self.ollama_state = "unknown"
 
     # ---- what is installed ---------------------------------------------------------------
     def installed(self) -> set:
@@ -131,11 +171,45 @@ class LocalAnalyst(Analyst):
             r = requests.get(f"{self.host}/api/tags", timeout=3)
             names = {m["name"] for m in r.json().get("models", [])}
             names |= {n.split(":")[0] + ":latest" for n in names if ":" not in n}
-        except Exception as e:
+        except Exception:
+            names = None
+        if names is None:
             names = set()
-            self.last_error = f"Ollama not running ({str(e)[:60]}). Open the Ollama app."
+            self.last_error = self._wake_ollama()
+            self._have = (time.time() - 50, names)        # look again in ~10 s while it starts
+            return names
+        self.ollama_state = "running"
+        missing = [m for m in (self.model, self.fast_model) if not (m in names or f"{m}:latest" in names)]
+        if self.last_error and self.last_error.startswith(("Ollama", "Starting Ollama", "Model ")):
+            self.last_error = None
+        if missing and not self.last_error:
+            self.last_error = (f"Model {', '.join(missing)} not downloaded yet. {FIX_INSTALL}"
+                               if len(missing) == 2 else None)
         self._have = (time.time(), names)
         return names
+
+    def _wake_ollama(self) -> str:
+        """Ollama did not answer: start it if it is installed, else say how to install it."""
+        if not find_ollama():
+            self.ollama_state = "not installed"
+            return f"Ollama is not installed on this Mac. {FIX_INSTALL}"
+        if not self.auto_start:
+            self.ollama_state = "stopped"
+            return "Ollama is installed but not running. Open the Ollama app (auto start is off in settings)."
+        if time.time() - self._start_at > 60:
+            self._start_at = time.time()
+            what = start_ollama(self.log_dir)
+            self.log(f"Local AI: Ollama was not running, {what}")
+            if what.startswith("could not"):
+                self.ollama_state = "error"
+                return f"Ollama {what}. Open the Ollama app yourself."
+        self.ollama_state = "starting"
+        return "Starting Ollama on this Mac... (takes a few seconds)"
+
+    def warm_up(self) -> None:
+        """Called once at dashboard start when the Local engine is picked: start Ollama early."""
+        self._have = (0.0, set())
+        threading.Thread(target=self.installed, daemon=True).start()
 
     def _has(self, model: str) -> bool:
         have = self.installed()
@@ -149,7 +223,7 @@ class LocalAnalyst(Analyst):
                 "topup_url": "", "last_error": self.last_error,
                 "models": {"main LLM": f"{self.model} ({'ready' if self._has(self.model) else 'not installed'})",
                            "second LLM": f"{self.fast_model} ({'ready' if self._has(self.fast_model) else 'not installed'})",
-                           "ollama": "running" if have else "not running", **self.models.status()},
+                           "ollama": self.ollama_state, **self.models.status()},
                 "last_votes": self.last_votes}
 
     def set_balance(self, usd=None, daily_budget=None) -> dict:
@@ -328,6 +402,8 @@ class AIRouter:
             self.engine = "local" if (claude is None or not claude.enabled) and local else "claude"
         if self.engine == "local" and not local:
             self.engine = "claude"
+        if self.engine == "local":
+            local.warm_up()
 
     @property
     def current(self):
@@ -341,6 +417,8 @@ class AIRouter:
         elif self.local is not None and self.claude is not None:
             self.claude.paused = self.local.paused
         self.engine = engine
+        if engine == "local":
+            self.local.warm_up()
         try:
             self.state_file.write_text(json.dumps({"engine": engine}))
         except OSError:

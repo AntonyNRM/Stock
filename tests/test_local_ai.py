@@ -69,3 +69,31 @@ def test_missing_models_are_skipped_and_router_switches(monkeypatch, tmp_path):
     assert AIRouter(FakeClaude(), la, tmp_path / "e.json").engine == "local"     # remembered after a restart
     r.paused = True
     assert la.paused and not r.active
+
+
+def test_ollama_started_when_installed_and_fix_shown_when_not(monkeypatch):
+    import trader.ai.local as L
+
+    def down(*a, **k):
+        raise ConnectionError("refused")
+    monkeypatch.setattr(L.requests, "get", down)
+    started = []
+    monkeypatch.setattr(L, "start_ollama", lambda d=None: started.append(1) or "starting")
+    monkeypatch.setattr(L, "find_ollama", lambda: ("app", "/Applications/Ollama.app"))
+    la = L.LocalAnalyst({"local_ai": {}}, log=lambda m: None)
+    assert la.installed() == set() and started == [1]
+    assert la.last_error.startswith("Starting Ollama") and la.ollama_state == "starting"
+    la._have = (0.0, set()); la.installed()
+    assert started == [1]                                   # not started twice within a minute
+
+    monkeypatch.setattr(L, "find_ollama", lambda: None)
+    la2 = L.LocalAnalyst({"local_ai": {}}, log=lambda m: None)
+    la2.installed()
+    assert "not installed" in la2.last_error and "install_local_ai.sh" in la2.last_error
+
+    class R:
+        def json(self):
+            return {"models": [{"name": "gemma3:4b"}, {"name": "llama3.2:3b"}]}
+    monkeypatch.setattr(L.requests, "get", lambda *a, **k: R())
+    la._have = (0.0, set())
+    assert "gemma3:4b" in la.installed() and la.last_error is None and la.ollama_state == "running"
