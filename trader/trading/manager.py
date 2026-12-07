@@ -251,7 +251,8 @@ class TradeManager:
         e = t.get("entry_price")
         if not e or not price:
             return
-        c = CH.compute(t["kind"], t.get("product"), t.get("exchange"), t["side"], t["qty"], e, price, self.charge_cfg)
+        c = CH.compute(t["kind"], t.get("product"), t.get("exchange"), t["side"], t["qty"] * (t.get("mult") or 1), e, price,
+                       self.charge_cfg)
         t["charges"] = c
         t["net_pnl"] = round((t.get("pnl") or 0) - c["total"], 2)
         t["income_tax_est"] = CH.income_tax(t["net_pnl"], self.tax_cfg)
@@ -443,7 +444,7 @@ class TradeManager:
 
     def _pnl(self, t: dict, price: float) -> tuple[float, float]:
         e = t.get("entry_price") or t["entry_limit"]
-        pnl = (price - e) * t["qty"] * self._sign(t)
+        pnl = (price - e) * t["qty"] * (t.get("mult") or 1) * self._sign(t)
         pct = (price - e) / e * 100 * self._sign(t) if e else 0.0
         return round(pnl, 2), round(pct, 2)
 
@@ -453,7 +454,7 @@ class TradeManager:
             m = c.margin_required(t["exchange"], t["token"], t["qty"], price, t["product"], t["side"])
             if m:
                 return m
-        value = price * t["qty"]
+        value = price * t["qty"] * (t.get("mult") or 1)
         k = t["kind"]
         if k in ("option_buy",) or t["product"] == "DELIVERY":
             return value
@@ -523,7 +524,7 @@ class TradeManager:
             price = round_tick(price, tick, up=(side == "BUY"))
             if abs(price - ltp) / ltp > 0.05:
                 raise ValueError(f"Limit price {price} is more than 5% away from live price {ltp}")
-            value = price * qty
+            value = price * qty * float(o.get("mult") or 1)
             if mode == "real" and value > float(self.cfg.get("max_order_value_inr", 200000)):
                 raise ValueError(f"Order value ₹{value:,.0f} is above your max order value setting")
 
@@ -541,6 +542,7 @@ class TradeManager:
                 "id": uuid.uuid4().hex[:10], "created": now_ist().strftime("%Y-%m-%d %H:%M:%S"),
                 "mode": mode, "kind": kind, "key": req.get("key") or o["symbol"], "symbol": o["symbol"],
                 "token": str(o["token"]), "exchange": o["exchange"], "tick": tick, "lot": lot, "side": side,
+                "mult": float(o.get("mult") or 1),
                 "qty": qty, "product": self._product(kind, req.get("product"), o["exchange"]),
                 "entry_limit": price, "order_type": "MARKET" if market else "LIMIT", "target": target, "soft_stop": stop, "max_loss_pct": max_loss,
                 "auto_target": bool(req.get("auto_target", True)), "smart_stop": bool(req.get("smart_stop", True)),
@@ -634,7 +636,7 @@ class TradeManager:
     def _claude_share(self, t: dict) -> float:
         """Capital for this Claude trade: what is left of your Claude capital, split over the Claude orders still waiting."""
         cap = self.claude_cfg()["capital"]
-        used = sum((x.get("entry_limit") or 0) * x["qty"] if x["kind"] in ("stock", "holding", "option_buy") else (x.get("capital") or 0)
+        used = sum((x.get("entry_limit") or 0) * x["qty"] * (x.get("mult") or 1) if x["kind"] in ("stock", "holding", "option_buy") else (x.get("capital") or 0)
                    for x in self.state["trades"]
                    if x.get("claude_full") and x["state"] in ("PENDING", "OPEN", "EXITING") and x["mode"] == t["mode"])
         waiting = sum(1 for x in self.state["trades"] if x.get("claude_full") and x["state"] == "ARMED" and x["mode"] == t["mode"])
@@ -643,7 +645,7 @@ class TradeManager:
     def _row_for(self, t: dict) -> dict:
         recs = (self.get_payload() or {}).get("recommendations") or {}
         for cat in ("stocks", "commodities", "futures", "options_buy", "options_sell", "index_options_buy",
-                    "index_options_sell", "holdings", "all"):
+                    "index_options_sell", "commodity_options_buy", "commodity_options_sell", "holdings", "all"):
             for r in recs.get(cat, []):
                 if str((r.get("order") or {}).get("token")) == t["token"]:
                     return r
@@ -781,7 +783,7 @@ class TradeManager:
             unit = 1 if kind in ("stock", "holding") else lot
             probe = {"mode": "paper", "qty": unit, "kind": kind, "product": t.get("product") or "INTRADAY",
                      "symbol": o.get("symbol", ""), "exchange": o.get("exchange"), "token": o.get("token"), "side": t["side"]}
-            per = price * unit if kind in ("stock", "holding", "option_buy") else (self._required(probe, price) or price * unit)
+            per = price * unit * float(o.get("mult") or 1) if kind in ("stock", "holding", "option_buy") else (self._required(probe, price) or price * unit)
             n = int(share // per) if per else 0
             if n < 1:
                 t["state"] = "CANCELLED"
@@ -1328,7 +1330,7 @@ class TradeManager:
         recs = (self.get_payload() or {}).get("recommendations") or {}
         out = {}
         for cat in ("stocks", "commodities", "futures", "options_buy", "options_sell",
-                    "index_options_buy", "index_options_sell"):
+                    "index_options_buy", "index_options_sell", "commodity_options_buy", "commodity_options_sell"):
             for r in recs.get(cat, []):
                 if not r.get("est"):
                     continue

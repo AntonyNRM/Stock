@@ -66,7 +66,7 @@ def estimate(row: dict, s, mkt: dict, flow: dict | None) -> dict | None:
     if not entry or not stop or not target or s.action not in ("BUY", "SELL"):
         return None
     kind = (row.get("order") or {}).get("kind", "stock")
-    units = row.get("qty") if kind == "stock" else (row.get("lot") or 1)
+    units = row.get("qty") if kind == "stock" else (row.get("units") or row.get("lot") or 1)   # units: MCX contract size
     units = max(1, int(units or 1))
     d = 1 if s.action == "BUY" else -1           # direction of the underlying we are betting on
     flow = flow or {}
@@ -187,8 +187,8 @@ def open_trade(t: dict, base: dict | None, live: dict) -> dict | None:
     if not ltp or not tgt or not stp:
         return None
     sgn = 1 if t["side"] == "BUY" else -1
-    up = max(0.0, (tgt - ltp) * sgn) * t["qty"]
-    down = max(0.0, (ltp - stp) * sgn) * t["qty"]
+    up = max(0.0, (tgt - ltp) * sgn) * t["qty"] * (t.get("mult") or 1)
+    down = max(0.0, (ltp - stp) * sgn) * t["qty"] * (t.get("mult") or 1)
     if up + down <= 0:
         return None
     p = down / (up + down)                                   # pure position between stop and target

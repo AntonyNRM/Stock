@@ -199,3 +199,31 @@ def test_index_options_nse_bse_and_expiry_day():
     assert not any(r["underlying"] == "SENSEX" for r in r2["index_options_buy"])
     assert any("no trades" in x["why"] for x in r2["skipped_illiquid"]) and any("spread" in x["why"] for x in r2["skipped_illiquid"])
     assert any(r["underlying"] == "NIFTY" for r in r2["index_options_buy"])
+
+
+def test_commodity_options_and_money_per_lot():
+    instr = list(INSTR) + [
+        {"token": "cr", "symbol": "CRUDEOIL18DEC26FUT", "name": "CRUDEOIL", "instrumenttype": "FUTCOM", "exch_seg": "MCX",
+         "expiry": "18DEC2026", "strike": "-1", "lotsize": "100"},
+        {"token": "ld", "symbol": "LEAD31DEC26FUT", "name": "LEAD", "instrumenttype": "FUTCOM", "exch_seg": "MCX",
+         "expiry": "31DEC2026", "strike": "-1", "lotsize": "5"}]
+    for k in range(1000, 1300, 50):
+        for typ in ("CE", "PE"):
+            instr.append({"token": f"co{k}{typ}", "symbol": f"CRUDEOIL15DEC26{k}{typ}", "name": "CRUDEOIL",
+                          "instrumenttype": "OPTFUT", "exch_seg": "MCX", "expiry": "15DEC2026",
+                          "strike": f"{k * 100}.000000", "lotsize": "100"})
+    uni = build_universe(instr, TODAY, stock_symbols=["RELIANCE"])
+    techs, prices = {}, {}
+    for u in uni:
+        b = base(0.0008, 1100); techs[u.key] = analyse_all(build_timeframes(b)); prices[u.key] = b["5m"][-1][4]
+    from trader.news.aggregate import SymbolNews
+    scored = [score(u, techs[u.key], SymbolNews(u.key), 0.0, prices[u.key]) for u in uni]
+    recs = build(scored, instr, TODAY, lambda ex: {t: {"ltp": 30.0} for toks in ex.values() for t in toks}, 20000)
+    cb = recs["commodity_options_buy"]
+    assert cb and all(r["order"]["exchange"] == "MCX" and r["underlying"] == "CRUDEOIL" for r in cb)
+    assert cb[0]["capital"] == 3000                                   # premium 30 x 100 barrels
+    lead = next(r for r in recs["commodities"] if r["key"] == "LEAD")
+    assert lead["units"] == 5000 and lead["order"]["mult"] == 1000
+    assert abs(lead["contract_value"] - lead["price"] * 5000) < 100 and lead["margin_approx"] > 0
+    crude = next(r for r in recs["commodities"] if r["key"] == "CRUDEOIL")
+    assert crude["units"] == 100 and crude["order"]["mult"] == 1

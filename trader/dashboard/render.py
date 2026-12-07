@@ -205,10 +205,14 @@ const C={act:{h:'Action',f:r=>act(r.action)},
  entry:{h:'Entry',n:1,f:r=>num(r.entry)},stop:{h:'Stop-loss',n:1,f:r=>num(r.stop)},target:{h:'Target',n:1,f:r=>num(r.target)},
  conf:{h:'Confidence',f:r=>conf(r.confidence)},tf:{h:striph,f:r=>strip(r.timeframes)}};
 C.trade={h:'Trade',f:r=>tradeBtns(r)};
+const lotCol={h:'Lot',n:1,f:r=>`${r.lot}${r.units&&r.units!==r.lot?`<div class="sub" style="font-size:10px">= ${num(r.units,0)} ${esc(unitName(r))}</div>`:''}`};
+function unitName(r){const k=String(r.underlying||r.key||'').toUpperCase();return /^GOLD/.test(k)?'× (price per 10 g)':/^SILVER|^COPPER|^ZINC|^LEAD|^ALUMIN/.test(k)?'kg':/^CRUDE/.test(k)?'barrels':/^NATURALGAS|^NATGAS/.test(k)?'mmBtu':'units'}
+function moneyCell(r){const ex=r.order||{},u=r.units||r.lot||1,v=lqv(ex.exchange,ex.token);const cv=v?Math.round(v*u):r.contract_value;
+ return `<b>${inr(r.margin_approx)}</b><div class="sub" style="font-size:10px">margin ≈</div><div class="sub">value ${inr(cv)}</div>`}
 C.est={h:'Est. profit / lot',n:1,f:r=>estCell(r)};
 C.ltp={h:'Live',n:1,f:r=>{const o=r.order||{};const opt=/option/.test(o.kind||'')||o.kind==='future';
  return (o.token?lq(o.exchange,o.token,r.premium||r.price):lq(r.u_ex,r.u_token,r.price))+(opt&&r.u_token?`<span class="lqs">${esc(r.underlying||r.key)} ${lq(r.u_ex,r.u_token,r.price)}</span>`:'')}};
-const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["options","Stock options"],["news","News"],["all","All data"]];
+const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["comopt","Commodity options"],["options","Stock options"],["news","News"],["all","All data"]];
 function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
  if(!ST){el.innerHTML='<span><span class="dot starting"></span>Connecting…</span>';return}
@@ -217,7 +221,7 @@ function drawStatus(){const el=document.getElementById('status');
  el.innerHTML=`<span><span class="dot ${ST.state}"></span>${lbl}</span><span>Updated ${ago(ST.last_update_ts)}</span>${ST.state!=='updating'&&nx!=null?`<span>Next update in ${nx} min</span>`:''}<span>${esc(ST.market&&ST.market.label)}</span>${D?`<span>${esc(D.data_note)}</span>`:''}<span id="lqst"></span><button class="btn" id="rf" title="Re-run the full analysis (charts, news, signals). Prices update by themselves every 2 seconds.">Refresh analysis</button>${ST.last_error?`<span class="flag">${esc(ST.last_error)}</span>`:''}`;
  document.getElementById('rf').onclick=async()=>{await fetch('/api/refresh',{method:'POST'});ST.state='updating';drawStatus()};applyLive()}
 function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recommendations,H=R.holdings||[];EK.length=0;
- ['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell'].forEach(c=>(R[c]||[]).forEach(r=>{r._ek=c+':'+r.key+':'+r.what;r._ei=null}));
+ ['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell','commodity_options_buy','commodity_options_sell'].forEach(c=>(R[c]||[]).forEach(r=>{r._ek=c+':'+r.key+':'+r.what;r._ei=null}));
  document.getElementById('nav').innerHTML=TABS.map(([k,l])=>`<button data-t="${k}" class="${k===tab?'on':''}">${l}${k==='holdings'&&H.length?' ('+H.length+')':''}</button>`).join('');
  const nifty=R.all.find(r=>r.key==='NIFTY');
  const best=k=>[...R.stocks].filter(r=>r.action===k).sort((a,b)=>k==='BUY'?b.score-a.score:a.score-b.score)[0];
@@ -239,8 +243,8 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  {h:'Profit YoY',n:1,f:r=>pct(r.fund&&r.fund.profit_growth_pct)},C.trade,C.tf],'No holdings found in your Angel One account.')+`</section>`;
  M+=`<section id="stocks"><h2>Stocks: buy or sell (intraday, cash)</h2><p class="note">Qty shown for ₹${num(D.capital_per_trade,0)} per trade (change in config/settings.yaml).</p>`+
  table('s',R.stocks,[C.act,C.what,C.ltp,C.entry,C.stop,C.target,{h:'Qty',n:1,f:r=>r.qty},{h:'Capital',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade,C.tf],'No stock signals right now.')+`</section>`;
- M+=`<section id="commodities"><h2>Commodities: buy or sell (MCX futures)</h2><p class="note">MCX margin varies. Check it in the Angel One app before trading.</p>`+
- table('c',R.commodities,[C.act,C.what,C.ltp,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},C.est,C.conf,C.trade,C.tf],'No commodity signals right now.')+`</section>`;
+ M+=`<section id="commodities"><h2>Commodities: buy or sell (MCX futures)</h2><p class="note">"Money for 1 lot" = the margin Angel blocks to trade one lot (≈, MCX changes it daily; the order ticket shows Angel's exact figure). Contract value = live price × contract size: what one lot is really worth, and what your profit or loss is counted on.</p>`+
+ table('c',R.commodities,[C.act,C.what,C.ltp,C.entry,C.stop,C.target,lotCol,{h:'Money for 1 lot',n:1,f:r=>moneyCell(r)},C.est,C.conf,C.trade,C.tf],'No commodity signals right now.')+`</section>`;
  M+=`<section id="futures"><h2>Futures: buy or sell</h2><p class="note">Margin is a rough estimate. Check the exact figure in the app.</p>`+
  table('f',R.futures,[C.act,C.what,C.ltp,C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No futures signals right now.')+`</section>`;
  const IS=R.index_status||[],XB=R.index_options_buy||[],XS=R.index_options_sell||[];
@@ -252,6 +256,12 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  table('xb',XB,[{h:'Action',f:r=>act('BUY')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No index option-buying signals right now: the indices are on WAIT. Waiting is also a position.')+
  `<h2>Index option selling (needs big margin)</h2><p class="note">You receive the premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
  table('xs',XS,[{h:'Action',f:r=>act('SELL')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No index option-selling signals right now.')+`</section>`;
+ const CB=R.commodity_options_buy||[],CS=R.commodity_options_sell||[];
+ M+=`<section id="comopt"><h2>Commodity options: MCX</h2><p class="note">Options on MCX futures (crude oil, natural gas, gold, silver, copper and more) for every commodity with a BUY or SELL signal. They expire a few days before the future. Cost / lot is premium × contract size (e.g. crude oil 100 barrels). MCX trades till 11:30 PM.</p>
+ <h2>Commodity option buying</h2><p class="note">You pay the premium; that is the most you can lose.</p>`+
+ table('cb',CB,[{h:'Action',f:r=>act('BUY')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},C.entry,C.stop,C.target,lotCol,{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No commodity option-buying signals right now: commodities are on WAIT, or their options hardly trade.')+
+ `<h2>Commodity option selling (needs big margin)</h2><p class="note">You receive the premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
+ table('cs',CS,[{h:'Action',f:r=>act('SELL')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)+'<br>'+expTag(r)},{h:'Premium',n:1,f:r=>num(r.entry)},{h:'Exit if premium hits',n:1,f:r=>num(r.stop)},lotCol,{h:'Max profit / lot',n:1,f:r=>inr(r.max_profit)},{h:'Margin ≈',n:1,f:r=>inr(r.margin_approx)},C.est,C.conf,C.trade],'No commodity option-selling signals right now.')+`</section>`;
  M+=`<section id="options"><h2>Stock option buying (small capital)</h2><p class="note">You pay a premium. The most you can lose is what you pay. Entry, stop and target are option premium prices.</p>`+
  table('ob',R.options_buy,[{h:'Action',f:r=>act('BUY')},C.what,C.ltp,{h:'Expiry',f:r=>esc(r.expiry)},C.entry,C.stop,C.target,{h:'Lot',n:1,f:r=>r.lot},{h:'Cost / lot',n:1,f:r=>inr(r.capital)},C.est,C.conf,C.trade],'No option-buying signals right now.')+
  `<h2>Stock option selling (needs big margin)</h2><p class="note">You receive a premium. Profit is limited, loss can be large. Exit if the premium doubles.</p>`+
@@ -286,6 +296,7 @@ async function claudeMoney(){const C=TR.account.claude;const c=prompt('Money Cla
  const m=TR.account.allow_live&&confirm('Use REAL money for Claude buy / sell?\nOK = REAL orders, Cancel = paper');
  try{await api('/api/switches',{claude:{capital:+c,mode:m?'real':'paper'}});pollTrades()}catch(e){alert(e.message)}}
 let LQ={},LQTS=null,LQERR=null;const LQSEEN={};
+function lqv(ex,tok){const q=LQ[ex+":"+tok];return q?q.ltp:null}
 function lq(ex,tok,fb,opt){const k=ex+':'+tok,q=LQ[k];const v=q?q.ltp:fb;
  return `<span class="lq ${q&&q.pct!=null?(q.pct>=0?'u':'d'):''}" data-q="${esc(k)}"><span class="ar">${q&&q.pct!=null?(q.pct>=0?'▲':'▼'):''}</span><b>${num(v)}</b><small>${q&&q.pct!=null?(q.pct>=0?'+':'')+q.pct.toFixed(2)+'%':''}</small></span>`}
 function applyLive(){document.querySelectorAll('[data-q]').forEach(el=>{const k=el.dataset.q,q=LQ[k];if(!q||q.ltp==null)return;const prev=LQSEEN[k+'|'+(el.dataset.i||(el.dataset.i=Math.random().toString(36).slice(2)))];
@@ -373,7 +384,7 @@ function ticket(id,mode,side,how){const r=ROWS[id];const o=r.order;const A=TR?TR
  <div class="full sum" id="t_sum"></div>
  ${mode==='real'||how?`<label class="chk full" id="t_okl" style="color:var(--sell);${mode==='real'?'':'display:none'}"><input type="checkbox" id="t_ok"> I understand this sends a REAL order with real money${how?', placed automatically without asking me again':''}.</label>`:''}
  </div><div class="ft"><span class="err" id="t_err"></span><button class="btn" onclick="closeT()">Cancel</button><button class="btn ${mode==='real'?'danger':'primary'}" id="t_go">${how?'Start '+(how==='claude'?'Claude ':'auto ')+side.toLowerCase():mode==='real'?'Place REAL order':'Place paper order'}</button></div>`;
- const upd=()=>{const q=+document.getElementById('t_q').value||1,qty=fno?q*o.lot:q,p=+document.getElementById('t_p').value||entry,tg=+document.getElementById('t_t').value,m=+document.getElementById('t_m').value,pr=document.getElementById('t_pr').value;
+ const upd=()=>{const q=+document.getElementById('t_q').value||1,qty=(fno?q*o.lot:q)*(o.mult||1),p=+document.getElementById('t_p').value||entry,tg=+document.getElementById('t_t').value,m=+document.getElementById('t_m').value,pr=document.getElementById('t_pr').value;
   const cap=estCap(o,qty,p,pr),avail=mode==='real'?(A.funds&&A.funds.available):A.paper_balance;const sg=side==='BUY'?1:-1;
   document.getElementById('t_sum').innerHTML=`Order value ${inr(qty*p)} · capital needed ≈ <b>${inr(cap)}</b> · available ${avail!=null?inr(avail):'–'} ${avail!=null&&cap>avail?'<span class="flag">(not enough)</span>':''}<br>
   At target: <span class="up">${tg?inr((tg-p)*qty*sg):'–'}</span> · At max loss ${m}%: <span class="down">${inr(-p*qty*m/100)}</span>`};
@@ -513,7 +524,7 @@ function drawAnalysis(){const el=document.getElementById('ana');if(!el)return;
  h+=`<p class="note" style="margin-top:16px">How the score works: long-term themes count most for 5 and 10 years; price trend, news mood and company results count more for 2 years. ${ai.enabled?'Claude\'s view adds 30% when available.':''} This is research to help you decide, not a guarantee.</p>`;
  el.innerHTML=h}
 async function pollEst(){if(!LIVE||!D)return;try{LE=await (await fetch('/api/estimates',{cache:'no-store'})).json();
- document.querySelectorAll('.est[data-ei]').forEach(el=>{const k=EK[+el.dataset.ei];const r=k&&['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell'].flatMap(c=>D.recommendations[c]||[]).find(x=>x._ek===k);if(r)el.outerHTML=estCell(r)})}catch(e){}}
+ document.querySelectorAll('.est[data-ei]').forEach(el=>{const k=EK[+el.dataset.ei];const r=k&&['stocks','commodities','futures','options_buy','options_sell','index_options_buy','index_options_sell','commodity_options_buy','commodity_options_sell'].flatMap(c=>D.recommendations[c]||[]).find(x=>x._ek===k);if(r)el.outerHTML=estCell(r)})}catch(e){}}
 async function poll(){try{const s=await (await fetch('/api/status',{cache:'no-store'})).json();const changed=!ST||s.last_update_ts!==ST.last_update_ts;ST=s;
  if(changed&&s.last_update_ts){D=await (await fetch('/api/signals',{cache:'no-store'})).json();draw()}}catch(e){ST={state:'error',last_error:'Dashboard server not reachable. Is serve.py running?'}}drawStatus()}
 if(LIVE){poll();setInterval(poll,15000);pollTrades();setInterval(pollTrades,3000);pollLive();setInterval(pollLive,2000);setInterval(pollEst,30000);pollAnalysis();setInterval(pollAnalysis,60000)}else{draw();drawStatus()}

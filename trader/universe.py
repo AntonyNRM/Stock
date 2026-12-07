@@ -37,6 +37,24 @@ INDICES = [
 ]
 WEEKLY_INDEX = {"NIFTY": "Tuesday", "SENSEX": "Thursday"}
 
+# MCX contract size in PRICE units (MCX quotes gold per 10 g, metals per kg, crude per barrel...).
+# Angel's lot size is not always in those units (LEAD shows 5 = 5 tonnes), so P&L and contract value use this.
+MCX_UNITS = {"GOLD": 100, "GOLDM": 10, "GOLDGUINEA": 1, "GOLDPETAL": 1, "GOLDTEN": 1, "SILVER": 30, "SILVERM": 5,
+             "SILVERMIC": 1, "CRUDEOIL": 100, "CRUDEOILM": 10, "NATURALGAS": 1250, "NATGASMINI": 250,
+             "COPPER": 2500, "ZINC": 5000, "LEAD": 5000, "ALUMINIUM": 5000, "ZINCMINI": 1000, "LEADMINI": 1000,
+             "ALUMINI": 1000}
+
+
+def mcx_mult(name: str, angel_lot: float) -> float:
+    """Rupees per 1 point move per 1 unit of Angel order quantity."""
+    units = MCX_UNITS.get(str(name).upper())
+    try:
+        lot = float(angel_lot or 1)
+    except (TypeError, ValueError):
+        lot = 1.0
+    return round(units / lot, 6) if units and lot else 1.0
+
+
 MCX_COMMODITIES = ["GOLD", "GOLDM", "SILVER", "SILVERM", "CRUDEOIL", "CRUDEOILM", "NATURALGAS",
                    "COPPER", "ZINC", "ALUMINIUM", "LEAD"]
 
@@ -141,7 +159,7 @@ def option_chain(instruments: list[dict], name: str, today: date, exchange: str 
         return None, []
     exp = exps[skip]
     return exp, [i for i in instruments if i.get("exch_seg") == exchange and i.get("name") == name
-                 and (i.get("instrumenttype") or "").upper() in {"OPTIDX", "OPTSTK"}
+                 and (i.get("instrumenttype") or "").upper() in {"OPTIDX", "OPTSTK", "OPTFUT", "OPTCOM"}
                  and _parse_expiry(i.get("expiry", "")) == exp]
 
 
@@ -151,7 +169,7 @@ def option_expiries(instruments: list[dict], name: str, today: date, exchange: s
     for inst in instruments:
         if inst.get("exch_seg") != exchange or inst.get("name") != name:
             continue
-        if (inst.get("instrumenttype") or "").upper() not in {"OPTIDX", "OPTSTK"}:
+        if (inst.get("instrumenttype") or "").upper() not in {"OPTIDX", "OPTSTK", "OPTFUT", "OPTCOM"}:
             continue
         exp = _parse_expiry(inst.get("expiry", ""))
         if exp and (exp > today or (include_today and exp == today)):
@@ -212,5 +230,5 @@ def build_universe(instruments: list[dict], today: date, stock_symbols: list[str
         if fut:
             out.append(Underlying(name, f"{name} {fut.get('expiry', '')}", "commodity", "MCX",
                                   fut["symbol"], fut["token"], ALIASES.get(name, []),
-                                  lot_size=int(float(fut.get("lotsize") or 1)), tick=tick_of(fut)))
+                                  lot_size=int(float(fut.get("lotsize") or 1)), tick=tick_of(fut), fno_ex="MCX"))
     return out
