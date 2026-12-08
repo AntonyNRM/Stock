@@ -226,7 +226,7 @@ It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/
 2. `./scripts/install_autostart.sh --login-on`: starts at login, restarts after a crash, and keeps the Mac awake
    (caffeinate) for as long as the dashboard runs. Let it sleep again: `--sleep-ok` (back: `--awake`).
 3. Optional, so the Mac also restarts by itself after a power cut: `sudo pmset -c sleep 0 autorestart 1`.
-4. On the page: tick tabs in **Auto buy best picks**, then tick **Run on schedule** with a start and stop time.
+4. On the page: tick tabs in **Auto buy best picks**, then tick **⏰ Run by itself every trading day** with a start and stop time.
    It switches on every trading day at the start time (when the ticked market is open) and off at the stop time.
    Weekends are skipped; add NSE holidays to `trading.market_holidays` in `config/settings.yaml`.
 5. Angel login is renewed automatically each morning (TOTP from `.env`).
