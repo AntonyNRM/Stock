@@ -1126,6 +1126,77 @@ class TradeManager:
             ch = 0.0
         return gross - ch
 
+    # ---- scheduled Auto buy: on at the start time every trading day, off at the stop time -------------------
+    def best_schedule(self, req: dict) -> dict:
+        """Save the schedule. req: on, start 'HH:MM', stop 'HH:MM', and the panel settings (cats, budget, use_pct,
+        picks, mode, confirm). Real mode needs the Real trading switch and your confirmation when you tick it."""
+        with self.lock:
+            sc = self.state.setdefault("best_schedule", {})
+            if not req.get("on"):
+                sc["on"] = False
+                self.dlog.write("BOT", "Scheduled Auto buy switched OFF", None)
+                self._save()
+                return sc
+            cats = [c for c in (req.get("cats") or []) if c in self.BEST_CATS]
+            if not cats:
+                raise ValueError("Tick at least one tab for Auto buy first")
+            start, stop = str(req.get("start") or "09:15")[:5], str(req.get("stop") or "23:00")[:5]
+            for v in (start, stop):
+                datetime.strptime(v, "%H:%M")
+            if stop <= start:
+                raise ValueError("The stop time must be after the start time")
+            mode = "real" if req.get("mode") == "real" else "paper"
+            if mode == "real" and not (self.allow_live and req.get("confirm")):
+                raise ValueError("Scheduled REAL trading needs the Real trading switch ON and your confirmation")
+            sc.update(on=True, start=start, stop=stop, cats=cats, budget=req.get("budget"),
+                      use_pct=req.get("use_pct") or 50, picks=req.get("picks") or 1, mode=mode,
+                      confirm=bool(req.get("confirm")) if mode == "real" else False)
+            self.dlog.write("BOT", f"Scheduled Auto buy ON ({mode}): every trading day {start}-{stop}, "
+                                   f"{', '.join(self.BOT_NAMES[c] for c in cats)}", None)
+            self._save()
+            return sc
+
+    def _schedule_tick(self) -> None:
+        sc = self.state.get("best_schedule") or {}
+        if not sc.get("on"):
+            return
+        now = now_ist()
+        day, hm = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
+        if now.weekday() >= 5 or day in [str(d) for d in (self.cfg.get("market_holidays") or [])]:
+            sc["note"] = "not a trading day"
+            return
+        b = self.state.get("best") or {}
+        if sc["start"] <= hm < sc["stop"] and sc.get("last_start_day") != day:
+            nse = any(c in sc["cats"] for c in ("stocks", "indexopt", "options", "futures"))
+            mcx = any(c in sc["cats"] for c in ("commodities", "comopt"))
+            if not ((nse and self._exchange_open("NSE")) or (mcx and self._exchange_open("MCX"))):
+                sc["note"] = "waiting for the ticked markets to open"
+                return
+            if self.state.get("kill_switch"):
+                sc["note"] = "kill switch is ON: not starting"
+                return
+            if sc["mode"] == "real" and not self.allow_live:
+                sc["note"] = "Real trading switch is off: scheduled REAL run not started"
+                return
+            sc["last_start_day"] = day
+            if b.get("on"):
+                sc["note"] = f"already running at {hm}"
+                return
+            try:
+                self.best_buy({"on": True, "cats": sc["cats"], "budget": sc.get("budget"), "use_pct": sc.get("use_pct"),
+                               "picks": sc.get("picks"), "mode": sc["mode"], "confirm": sc.get("confirm")})
+                sc["note"] = f"started at {hm}"
+                self.dlog.write("BOT", f"Scheduled Auto buy started at {hm} ({sc['mode']})", None)
+            except Exception as e:
+                sc["note"] = f"could not start: {e}"
+                self.dlog.write("ERROR", f"Scheduled Auto buy could not start: {e}", None)
+        elif hm >= sc["stop"] and sc.get("last_stop_day") != day:
+            sc["last_stop_day"] = day
+            if b.get("on"):
+                self._bot_stop("best", b, f"scheduled stop at {sc['stop']}", exit_open=False)
+                sc["note"] = f"stopped at {hm}; open trades still exit by their own stops and square-off"
+                self.dlog.write("BOT", f"Scheduled Auto buy stopped at {hm}", None)
+
     def _best_tick(self) -> None:
         b = self.state.get("best") or {}
         if not b.get("on"):
@@ -1900,6 +1971,10 @@ class TradeManager:
             except Exception as e:
                 self.log(f"Auto Trade error: {e}")
             try:
+                self._schedule_tick()
+            except Exception as e:
+                self.log(f"Auto buy schedule error: {e}")
+            try:
                 self._best_tick()
             except Exception as e:
                 self.log(f"Auto buy best error: {e}")
@@ -2658,6 +2733,7 @@ class TradeManager:
                                    for p in self.best_picks(bb.get("cats") or list(self.BEST_CATS), limit=8)]
             except Exception:
                 best["ranking"] = []
+            best["schedule"] = self.state.get("best_schedule") or {}
             return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}

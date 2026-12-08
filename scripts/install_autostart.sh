@@ -5,6 +5,8 @@
 #   Remove:     ./scripts/install_autostart.sh --remove
 #   No start at login (start it yourself with ./start.sh):   ./scripts/install_autostart.sh --login-off
 #   Start at login again:                                    ./scripts/install_autostart.sh --login-on
+#   Let the Mac sleep again while the dashboard runs:        ./scripts/install_autostart.sh --sleep-ok
+#   Keep the Mac awake while the dashboard runs (default):   ./scripts/install_autostart.sh --awake
 #   Logs:       logs/server.out  and  logs/server.log
 set -e
 cd "$(dirname "$0")/.."
@@ -22,7 +24,12 @@ fi
 mkdir -p data
 if [ "$1" == "--login-off" ]; then touch data/.no_login_start; fi
 if [ "$1" == "--login-on" ]; then rm -f data/.no_login_start; fi
+if [ "$1" == "--sleep-ok" ]; then touch data/.no_keep_awake; fi
+if [ "$1" == "--awake" ]; then rm -f data/.no_keep_awake; fi
 if [ -f data/.no_login_start ]; then RUNATLOAD="<false/>"; else RUNATLOAD="<true/>"; fi
+# 24/7 server: caffeinate keeps the Mac from sleeping for as long as the dashboard runs
+# (-s = no system sleep while on the charger, -i = no idle sleep). The screen may still turn off.
+if [ -f data/.no_keep_awake ]; then AWAKE=""; else AWAKE="<string>/usr/bin/caffeinate</string><string>-s</string><string>-i</string>"; fi
 
 [ -d .venv ] || python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt
@@ -34,6 +41,7 @@ cat > "$PLIST" <<PLIST
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key><array>
+    $AWAKE
     <string>$DIR/.venv/bin/python</string>
     <string>$DIR/scripts/serve.py</string>
   </array>
@@ -53,5 +61,10 @@ if [ -f data/.no_login_start ]; then
   echo "Installed. The dashboard is running now, but will NOT start at login. Use ./start.sh and ./stop.sh."
 else
   echo "Installed. The dashboard is running and will start on every login. Stop it any time with ./stop.sh"
+fi
+if [ -f data/.no_keep_awake ]; then
+  echo "The Mac may sleep while the dashboard runs (trading pauses when it sleeps)."
+else
+  echo "The Mac stays awake while the dashboard runs. Keep it on the charger with the lid open."
 fi
 echo "Open: http://localhost:8000"

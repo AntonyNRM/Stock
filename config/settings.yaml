@@ -20,6 +20,7 @@ cache:
   instruments_max_age_hours: 20   # instrument list is refreshed once a day
 
 trading:
+  market_holidays: []        # NSE holidays as "YYYY-MM-DD" (the scheduled Auto buy skips them; weekends are always skipped)
   allow_live: false           # REAL orders stay blocked until YOU change this to true
   paper_capital_inr: 100000   # virtual money for paper trades
   daily_max_loss_inr: 500     # real trading stops for the day (kill switch) after this loss

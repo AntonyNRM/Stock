@@ -1110,3 +1110,49 @@ def test_auto_buy_only_considers_open_markets(tmp_path, monkeypatch):
     assert "open market (MCX)" in st and "9:15" in st
     rank = tm.snapshot()["best"]["ranking"]
     assert rank and all(p["open"] is False for p in rank)          # NSE picks are shown, marked closed
+
+
+def test_scheduled_auto_buy_starts_and_stops_on_time(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    clock = {"t": datetime(2026, 12, 7, 9, 0, tzinfo=M.IST)}            # Monday, before the start time
+    monkeypatch.setattr(M, "now_ist", lambda: clock["t"])
+    with pytest.raises(ValueError):
+        tm.best_schedule({"on": True, "cats": ["stocks"], "start": "15:00", "stop": "09:15"})
+    with pytest.raises(ValueError):                                     # real needs the switch + confirmation
+        tm.best_schedule({"on": True, "cats": ["stocks"], "start": "09:20", "stop": "15:00", "mode": "real"})
+    tm.best_schedule({"on": True, "cats": ["stocks", "indexopt"], "start": "09:20", "stop": "15:00",
+                      "budget": 100000, "use_pct": 50, "picks": 1})
+    tm._schedule_tick()
+    assert not (tm.state.get("best") or {}).get("on")
+    clock["t"] = datetime(2026, 12, 7, 9, 21, tzinfo=M.IST)
+    tm._schedule_tick()
+    assert tm.state["best"]["on"] and tm.state["best_schedule"]["note"].startswith("started")
+    tm.best_buy({"on": False})                                          # switched off by hand: not restarted today
+    tm._schedule_tick()
+    assert not tm.state["best"]["on"]
+    clock["t"] = datetime(2026, 12, 8, 9, 30, tzinfo=M.IST)             # next day: starts again
+    tm._schedule_tick()
+    assert tm.state["best"]["on"]
+    clock["t"] = datetime(2026, 12, 8, 15, 0, tzinfo=M.IST)             # stop time
+    tm._schedule_tick()
+    assert not tm.state["best"]["on"]
+    assert tm.snapshot()["best"]["schedule"]["on"]
+
+
+def test_scheduled_auto_buy_skips_weekends_holidays_and_closed_markets(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    clock = {"t": datetime(2026, 12, 12, 10, 0, tzinfo=M.IST)}           # Saturday
+    monkeypatch.setattr(M, "now_ist", lambda: clock["t"])
+    tm.best_schedule({"on": True, "cats": ["stocks"], "start": "09:20", "stop": "15:00", "budget": 100000})
+    tm._schedule_tick()
+    assert not (tm.state.get("best") or {}).get("on") and tm.state["best_schedule"]["note"] == "not a trading day"
+    tm.cfg["market_holidays"] = ["2026-12-14"]
+    clock["t"] = datetime(2026, 12, 14, 10, 0, tzinfo=M.IST)             # holiday Monday
+    tm._schedule_tick()
+    assert not (tm.state.get("best") or {}).get("on")
+    clock["t"] = datetime(2026, 12, 15, 10, 0, tzinfo=M.IST)
+    monkeypatch.setattr(M, "market_status", lambda *a: {"nse_open": False, "mcx_open": True, "any_open": True})
+    tm._schedule_tick()
+    assert not (tm.state.get("best") or {}).get("on") and "waiting" in tm.state["best_schedule"]["note"]
+    tm.best_schedule({"on": False})
+    assert not tm.state["best_schedule"]["on"]
