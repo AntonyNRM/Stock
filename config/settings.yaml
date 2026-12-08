@@ -37,6 +37,10 @@ trading:
   book_scope: auto            # auto = Auto Trade / Auto & Claude buy-sell / Claude-managed trades only | all = every trade
   min_stock_net_profit_inr: 1000  # auto stock trades: buy enough shares to make at least this at the target after charges, else skip
   stock_intraday_leverage: 5  # intraday (MIS) margin: 1 share needs price / 5 (Angel gives up to 5x on many stocks)
+  protect_orders: true        # right after an auto entry, place a STOP-LOSS LIMIT exit order at Angel One (works if the Mac sleeps / loses internet)
+  protect_scope: auto         # auto = Auto Trade / Auto buy / Auto & Claude orders | all = every trade
+  protect_breakeven_inr: 1000 # once net profit passes this, the stop moves to break-even after charges; then it trails to lock profit
+  protect_modify_seconds: 10  # move the resting stop at most this often
   data_gap_seconds: 30        # no live prices for this long = internet / sleep gap: logged, and...
   after_gap_hold_seconds: 120 # ...no new auto entries for this long after prices come back
   falling_block_pct: {option_buy: 5.0, option_sell: 5.0, stock: 0.8, future: 0.8, commodity: 0.8}  # never auto-buy into a 3-min fall bigger than this

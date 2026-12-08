@@ -36,8 +36,19 @@ class FakeBroker:
         self.orders[oid] = {"orderid": oid, "status": "open", "side": side, "price": price, "qty": qty}
         return oid, None
 
-    def cancel_order(self, oid):
+    def cancel_order(self, oid, variety="NORMAL"):
         self.orders[oid]["status"] = "cancelled"
+
+    def place_sl_order(self, symbol, token, exchange, side, qty, trigger, price, product):
+        self.n += 1
+        oid = f"S{self.n}"
+        self.orders[oid] = {"orderid": oid, "status": "trigger pending", "side": side, "price": price,
+                            "trigger": trigger, "qty": qty}
+        return oid, None
+
+    def modify_sl_order(self, oid, symbol, token, exchange, qty, trigger, price, product):
+        self.orders[oid].update(trigger=trigger, price=price)
+        return None
 
     def order_book(self):
         return dict(self.orders)
@@ -1020,3 +1031,39 @@ def test_claude_out_of_credit_counts_as_off(tmp_path, monkeypatch):
     assert tm._ai_on() is False
     A.budget_mode = lambda self: "normal"
     assert tm._ai_on() is True
+
+
+
+def test_protective_stop_trails_up_and_exits_paper(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    b.depth = _depth(99.95, 5000, 100.0, 5000)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 500, "price": 100, "max_loss_pct": 5,
+                  "target": 120, "stop": 97})
+    assert t.get("sl_state") is None                                  # manual trade: not protected by default
+    t2 = tm.place({"mode": "paper", "side": "BUY", "order": dict(ORDER, symbol="TCS-EQ", token="11536"), "qty": 500,
+                   "price": 100, "max_loss_pct": 5, "target": 120, "stop": 97})
+    t2["auto_from"] = "auto"; t2.pop("sl_state", None); tm._protect_start(t2)
+    assert t2["sl_state"] == "open" and t2["sl_trigger"] == 97.0
+    b.price = 105; b.depth = _depth(104.95, 5000, 105.0, 5000)
+    tm.cfg["min_stock_net_profit_inr"] = 0
+    monkeypatch.setattr(M.estimate, "open_trade", lambda tr, base, live: {"win_prob": 80, "expected": 900, "to_target": 9000,
+                                                                          "to_stop": 1000, "adj_pts": 0, "notes": []})
+    tm.tick(); tm.tick()
+    assert t2["sl_trigger"] > 100                                     # trailed above the entry: profit locked
+    locked = t2["sl_trigger"]
+    b.price = locked - 0.5; b.depth = _depth(locked - 0.05, 5000, locked, 5000)
+    tm.tick()
+    assert t2["state"] == "CLOSED" and t2["exit_reason"].startswith("protective stop hit") and t2["net_pnl"] > 0
+
+
+def test_protective_stop_order_rests_at_angel_for_real_auto_trades(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, allow_live=True)
+    t = tm.place({"mode": "real", "confirm": True, "side": "BUY", "order": ORDER, "qty": 10, "price": 100,
+                  "max_loss_pct": 5, "target": 120, "stop": 97, "auto_target": True})
+    t["auto_from"] = "auto"
+    b.fill(t["entry_order_id"]); tm.tick()
+    assert t["state"] == "OPEN" and t["sl_order_id"].startswith("S") and b.orders[t["sl_order_id"]]["trigger"] == 97.0
+    assert not t.get("target_order_id")                               # no second resting sell order
+    o = b.orders[t["sl_order_id"]]; o["status"] = "complete"; o["averageprice"] = 96.9
+    tm.tick()
+    assert t["state"] == "CLOSED" and t["exit_price"] == 96.9 and "protective stop at Angel" in t["exit_reason"]

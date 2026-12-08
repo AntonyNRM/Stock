@@ -129,8 +129,34 @@ class AngelClient:
         resp = self.api.position()
         return (resp or {}).get("data") or []
 
-    def cancel_order(self, order_id: str) -> None:
-        self.api.cancelOrder(order_id, "NORMAL")
+    def place_sl_order(self, symbol: str, token: str, exchange: str, side: str, qty: int, trigger: float,
+                       price: float, product: str) -> tuple[str | None, str | None]:
+        """Stop-loss LIMIT order that rests at Angel One: when the price touches `trigger`, a LIMIT order at `price`
+        goes to the exchange. It works even if this Mac sleeps or loses internet (allowed for API algos: it is a limit order)."""
+        params = {
+            "variety": "STOPLOSS", "tradingsymbol": symbol, "symboltoken": str(token),
+            "transactiontype": side, "exchange": exchange, "ordertype": "STOPLOSS_LIMIT",
+            "producttype": product, "duration": "DAY", "price": f"{price:.2f}", "triggerprice": f"{trigger:.2f}",
+            "quantity": str(int(qty)), "squareoff": "0", "stoploss": "0",
+        }
+        resp = self.api.placeOrderFullResponse(params)
+        if resp and resp.get("status") and resp.get("data"):
+            return str(resp["data"].get("orderid")), None
+        return None, (resp or {}).get("message") or "stop-loss order rejected by broker"
+
+    def modify_sl_order(self, order_id: str, symbol: str, token: str, exchange: str, qty: int, trigger: float,
+                        price: float, product: str) -> str | None:
+        """Move a resting stop-loss order (trailing). Returns an error message or None."""
+        resp = self.api.modifyOrder({
+            "variety": "STOPLOSS", "orderid": str(order_id), "ordertype": "STOPLOSS_LIMIT", "producttype": product,
+            "duration": "DAY", "price": f"{price:.2f}", "triggerprice": f"{trigger:.2f}", "quantity": str(int(qty)),
+            "tradingsymbol": symbol, "symboltoken": str(token), "exchange": exchange})
+        if resp and resp.get("status"):
+            return None
+        return (resp or {}).get("message") or "modify rejected"
+
+    def cancel_order(self, order_id: str, variety: str = "NORMAL") -> None:
+        self.api.cancelOrder(order_id, variety)
 
     def order_book(self) -> dict[str, dict]:
         resp = self.api.orderBook()

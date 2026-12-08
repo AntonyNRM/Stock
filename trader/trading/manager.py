@@ -1650,6 +1650,17 @@ class TradeManager:
             self._close(t, ltp, reason)
             return
         c = self.get_client()
+        if t.get("sl_order_id") and t.get("sl_state") == "open":
+            o = self._order(t["sl_order_id"])
+            if (o.get("status") or o.get("orderstatus") or "").lower() == "complete":
+                self._protect_filled(t, o)
+                return
+            try:
+                c.cancel_order(t["sl_order_id"], "STOPLOSS")
+                t["sl_state"] = "cancelled"
+                self._note(t, f"Protective stop order {t['sl_order_id']} cancelled before the exit")
+            except Exception as e:
+                self._note(t, f"Could not cancel the protective stop order: {e}")
         if t.get("target_order_id") and t.get("target_state") == "open":
             try:
                 c.cancel_order(t["target_order_id"])
@@ -1904,6 +1915,8 @@ class TradeManager:
         self._costs(t, ltp)
         t["peak_pct"] = max(t.get("peak_pct", 0), t["pnl_pct"])
         self._estimate(t)
+        if self._protect_tick(t, ltp):
+            return
         if t.get("pending_exit") and self._exchange_open(t["exchange"]):
             self._exit(t, t.pop("pending_exit"), ltp)
             return
@@ -2069,6 +2082,8 @@ class TradeManager:
             t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]
                           + ([t["book_why"]] if t.get("book_why") else [])
                           + ([t["liq_why"]] if t.get("liq_why") else [])
+                          + ([f"Protective stop at {t['sl_trigger']} ({'resting order at Angel One' if t.get('sl_order_id') else 'paper'}): "
+                              "trails up as profit grows"] if t.get("sl_state") == "open" else [])
                           + ([t.pop("hold_why")] if t.get("hold_why") else [])}
             return
         verdict, reasons = self._diagnose(t)
@@ -2264,9 +2279,13 @@ class TradeManager:
         if t.get("ai_manage") and t.get("target"):
             self._note(t, f"Claude exit is on: no fixed target order. At {t['target']} Claude decides to take profit or hold.")
             return
+        protected = self._protect_start(t)
         if t.get("auto_target") and t.get("target"):
             if t["mode"] == "paper":
                 self._note(t, f"Paper target {t['target']} active")
+            elif protected:
+                self._note(t, f"Target {t['target']} is watched by the app (a resting target order next to the "
+                              "protective stop could sell twice); the stop at Angel trails up to lock profit")
             else:
                 side = "SELL" if t["side"] == "BUY" else "BUY"
                 oid, err = self.get_client().place_limit_order(t["symbol"], t["token"], t["exchange"], side,
@@ -2276,6 +2295,151 @@ class TradeManager:
                     self._note(t, f"Target LIMIT {side} @ {t['target']} placed (order {oid})")
                 else:
                     self._note(t, f"Target order rejected: {err}")
+
+    # ---- protective stop order: rests at Angel One right after the entry, trails up as profit grows -----------
+    def _protected(self, t: dict) -> bool:
+        if not self.cfg.get("protect_orders", True):
+            return False
+        return self.cfg.get("protect_scope", "auto") == "all" or self._automated(t)
+
+    def _protect_levels(self, t: dict) -> float | None:
+        """Where the protective stop should be now (never loosened):
+        1) start: the trade's stop-loss, or the max-loss % from the entry, whichever is closer;
+        2) once net profit passes ₹1,000 (or the move reaches 1R): break-even plus charges;
+        3) once profit passes the booking level (₹4,000): the profit floor (75% / 90% of the best net, never below ₹4,000);
+        4) any time: keep at least half of the best gross profit once it is worth ₹1,000+."""
+        e, q = t.get("entry_price"), t["qty"] * (t.get("mult") or 1)
+        if not e or not q:
+            return None
+        sg = 1 if t["side"] == "BUY" else -1
+        lvls = [e * (1 - sg * float(t.get("max_loss_pct") or 5) / 100)]
+        if t.get("soft_stop"):
+            lvls.append(float(t["soft_stop"]))
+        ch = float((t.get("charges") or {}).get("total") or 0)
+        peak_net = float(t.get("peak_net") or t.get("net_pnl") or 0)
+        peak_px = e + sg * (peak_net + ch) / q
+        risk = abs(e - float(t["soft_stop"])) if t.get("soft_stop") else None
+        if peak_net >= float(self.cfg.get("protect_breakeven_inr", 1000)) or (risk and (peak_px - e) * sg >= risk):
+            lvls.append(e + sg * ch / q)                                 # break-even after charges
+        book = float(self.rules().get("book_profit_inr") or 0)
+        if book and peak_net >= book:
+            keep = 0.75 if ((t.get("est") or {}).get("win_prob") or 0) >= int(self.rules().get("book_hold_prob") or 70) else 0.90
+            floor = max(book, peak_net * keep)
+            lvls.append(e + sg * (floor + ch) / q)
+        if peak_net >= 1000:
+            lvls.append(e + sg * (0.5 * (peak_net + ch)) / q)
+        best = max(lvls) if sg > 0 else min(lvls)
+        old = t.get("sl_trigger")
+        if old is not None:
+            best = max(best, old) if sg > 0 else min(best, old)
+        return best
+
+    def _sl_prices(self, t: dict, trigger: float) -> tuple[float, float]:
+        tick = float(t.get("tick") or 0.05)
+        sg = 1 if t["side"] == "BUY" else -1
+        buf = float(self.cfg.get("protect_limit_buffer_pct", {}).get(t["kind"], 3.0 if t["kind"] in ("option_buy", "option_sell") else 0.5)
+                    if isinstance(self.cfg.get("protect_limit_buffer_pct"), dict)
+                    else (3.0 if t["kind"] in ("option_buy", "option_sell") else 0.5)) / 100
+        trig = round_tick(trigger, tick, up=(sg < 0))
+        price = round_tick(trig * (1 - sg * buf), tick, up=(sg < 0))
+        return trig, max(tick, price)
+
+    def _protect_start(self, t: dict) -> bool:
+        if not self._protected(t):
+            return False
+        lvl = self._protect_levels(t)
+        if not lvl:
+            return False
+        trig, price = self._sl_prices(t, lvl)
+        t["sl_trigger"], t["sl_limit"] = trig, price
+        exit_side = "SELL" if t["side"] == "BUY" else "BUY"
+        if t["mode"] == "paper":
+            t["sl_state"] = "open"
+            self._note(t, f"Protective stop (paper) at {trig}: exits if the {'bid' if exit_side == 'SELL' else 'ask'} reaches it")
+            self.dlog.write("ARM", f"protective stop {trig} (limit {price})", t, trigger=trig, limit=price)
+            return True
+        try:
+            oid, err = self.get_client().place_sl_order(t["symbol"], t["token"], t["exchange"], exit_side, t["qty"],
+                                                        trig, price, t["product"])
+        except Exception as e:
+            oid, err = None, str(e)
+        if oid:
+            t.update(sl_order_id=oid, sl_state="open", sl_moved_at=time.time())
+            self._note(t, f"Protective STOP-LOSS {exit_side} placed at Angel One: trigger {trig}, limit {price} (order {oid}). "
+                          "It works even if this Mac sleeps or loses internet.")
+            self.dlog.write("ARM", f"protective stop order at Angel: trigger {trig}, limit {price}", t, order_id=oid)
+            return True
+        self._note(t, f"Protective stop order rejected: {err}. The app watches the stop itself while it runs.")
+        self.dlog.write("ERROR", f"protective stop order rejected: {err}", t)
+        return False
+
+    def _protect_filled(self, t: dict, o: dict) -> None:
+        px = float(o.get("averageprice") or t.get("sl_limit") or t.get("ltp"))
+        t["sl_state"] = "complete"
+        t["exit_quote"] = {"price": px, "source": "Angel stop-loss order fill (average price)",
+                           "quoted_at": _order_time(o), "order_id": t.get("sl_order_id")}
+        if t.get("target_order_id") and t.get("target_state") == "open":
+            try:
+                self.get_client().cancel_order(t["target_order_id"]); t["target_state"] = "cancelled"
+            except Exception:
+                pass
+        self._close(t, px, f"protective stop at Angel filled (trigger {t.get('sl_trigger')})")
+
+    def _protect_tick(self, t: dict, ltp: float) -> bool:
+        """Returns True if the trade was closed by its protective stop."""
+        if t.get("sl_state") != "open":
+            return False
+        sg = 1 if t["side"] == "BUY" else -1
+        if t["mode"] == "paper":
+            bk = t.get("book") or {}
+            px = (bk.get("bid") if sg > 0 else bk.get("ask")) or ltp
+            if px and (px <= t["sl_trigger"] if sg > 0 else px >= t["sl_trigger"]):
+                if (px >= t["sl_limit"]) if sg > 0 else (px <= t["sl_limit"]):
+                    t["sl_state"] = "complete"
+                    t["exit_quote"] = angel_stamp(px, "Angel bid (paper stop-loss)" if sg > 0 else "Angel ask (paper stop-loss)", bk)
+                    self._close(t, px, f"protective stop hit (trigger {t['sl_trigger']}, paper)")
+                    return True
+                if not t.get("sl_gap_noted"):
+                    t["sl_gap_noted"] = True
+                    self._note(t, f"Price gapped through the stop limit {t['sl_limit']} (now {px}): a real stop-limit order would "
+                                  "wait unfilled here. Exiting by the app's own rules.")
+                    self.dlog.write("EXIT", "price gapped through the protective stop limit", t, price=px)
+        else:
+            o = self._order(t.get("sl_order_id"))
+            st = (o.get("status") or o.get("orderstatus") or "").lower()
+            if st == "complete":
+                self._protect_filled(t, o)
+                return True
+            if st in ("rejected", "cancelled") and o:
+                t["sl_state"] = st
+                self._note(t, f"Protective stop order {st}: {o.get('text', '')}. Placing it again.")
+                t.pop("sl_trigger", None)
+                self._protect_start(t)
+                return False
+        # trail it: only tighten, at most every protect_modify_seconds, and only by 2+ ticks
+        lvl = self._protect_levels(t)
+        if lvl is None:
+            return False
+        trig, price = self._sl_prices(t, lvl)
+        tick = float(t.get("tick") or 0.05)
+        if (trig - t["sl_trigger"]) * sg >= 2 * tick and (t["mode"] == "paper" or
+                time.time() - t.get("sl_moved_at", 0) >= float(self.cfg.get("protect_modify_seconds", 10))):
+            if ltp and (trig >= ltp if sg > 0 else trig <= ltp):        # never place the stop through the market
+                return False
+            if t["mode"] == "real":
+                try:
+                    err = self.get_client().modify_sl_order(t["sl_order_id"], t["symbol"], t["token"], t["exchange"],
+                                                            t["qty"], trig, price, t["product"])
+                except Exception as e:
+                    err = str(e)
+                if err:
+                    self.dlog.write("ERROR", f"could not move the protective stop: {err}", t, every=60)
+                    return False
+                t["sl_moved_at"] = time.time()
+            old = t["sl_trigger"]
+            t["sl_trigger"], t["sl_limit"] = trig, price
+            self._note(t, f"Protective stop moved {old} → {trig} (locks about ₹{(trig - t['entry_price']) * sg * t['qty'] * (t.get('mult') or 1) - float((t.get('charges') or {}).get('total') or 0):,.0f} net)")
+        return False
 
     def _diagnose(self, t: dict) -> tuple[str, list[str]]:
         """Why is it falling? Real news, whole market, or a likely shakeout/manipulation?"""
