@@ -1099,3 +1099,14 @@ def test_no_stalled_warning_or_gap_when_nothing_to_price(tmp_path, monkeypatch):
     tm.tick(); clk.t += 600; tm.tick()
     assert tm.account()["pricing_needed"] is False and tm.account()["last_price_ts"] is None
     assert not any(r["kind"] == "FEED" and "No live prices" in r["msg"] for r in tm.dlog.read())
+
+
+def test_auto_buy_only_considers_open_markets(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    monkeypatch.setattr(M, "market_status", lambda *a: {"nse_open": False, "mcx_open": True, "any_open": True, "label": "MCX"})
+    tm.best_buy({"on": True, "cats": ["stocks", "indexopt", "comopt"], "budget": 100000, "use_pct": 50, "picks": 1})
+    tm.tick()
+    st = tm.state["best"]["status"]
+    assert "open market (MCX)" in st and "9:15" in st
+    rank = tm.snapshot()["best"]["ranking"]
+    assert rank and all(p["open"] is False for p in rank)          # NSE picks are shown, marked closed

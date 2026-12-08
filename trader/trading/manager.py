@@ -964,7 +964,7 @@ class TradeManager:
         return n, (f"{n} shares: ≈ ₹{net(n):,.0f} net at the target after charges, needs ₹{n * entry / lev:,.0f} "
                    f"margin ({lev:.0f}x intraday)")
 
-    def best_picks(self, cats: list[str] | None = None, limit: int = 8) -> list[dict]:
+    def best_picks(self, cats: list[str] | None = None, limit: int = 8, open_only: bool = False) -> list[dict]:
         """Rank BUY/SELL rows by how SURE the model is (win chance + confidence), then by return on the money.
         sure = average of win chance and signal confidence; return % = expected profit per lot / money per lot."""
         recs = (self.get_payload() or {}).get("recommendations") or {}
@@ -974,6 +974,9 @@ class TradeManager:
                 for r in recs.get(lst, []):
                     o, e = r.get("order") or {}, r.get("est") or {}
                     if not o.get("token") or r.get("lean") or r.get("action") not in ("BUY", "SELL"):
+                        continue
+                    is_open = self._exchange_open("MCX" if cat in ("commodities", "comopt") else (o.get("exchange") or "NSE"))
+                    if open_only and not is_open:
                         continue
                     if not r.get("entry") or not r.get("target") or not r.get("stop") or not e:
                         continue
@@ -999,8 +1002,9 @@ class TradeManager:
                                 "sure": sure, "win": win, "confidence": conf, "return_pct": round(ret, 2),
                                 "expected": round(per), "need": round(need), "unit": word, "score": score,
                                 "liquidity": liq["score"], "liq_why": liq["why"], "fill_qty": liq["fill_qty"], "units": units_q,
+                                "open": is_open,
                                 "exchange": o.get("exchange"), "row": r})
-        out.sort(key=lambda x: (-x["score"], -x["sure"]))
+        out.sort(key=lambda x: (not x["open"], -x["score"], -x["sure"]))      # open markets first
         return out[:limit]
 
     def best_buy(self, req: dict) -> dict:
@@ -1092,8 +1096,8 @@ class TradeManager:
         """Why this pick is not good enough for an automatic trade (None = OK). Added after the 8 Dec losses:
         weak picks (25-45% confidence), calls on a falling market, and late buys locked in by the 3:15 square-off."""
         conf = float(row.get("confidence") or 0)
-        if conf < float(self.cfg.get("bot_min_confidence", 55)):
-            return f"signal confidence {conf:.0f}% is below {self.cfg.get('bot_min_confidence', 55)}%"
+        if conf < float(self.cfg.get("bot_min_confidence", 45)):
+            return f"signal confidence {conf:.0f}% is below {self.cfg.get('bot_min_confidence', 45)}%"
         if sure < float(self.cfg.get("bot_min_sure", 60)):
             return f"only {sure:.0f}% sure (needs {self.cfg.get('bot_min_sure', 60)}%)"
         ex = o.get("exchange") or "NSE"
@@ -1166,7 +1170,14 @@ class TradeManager:
             share = min(share, cash)
         skipped = set(b.get("skipped") or [])
         last_bad = None
-        for p in self.best_picks(b["cats"], limit=30):
+        cands = self.best_picks(b["cats"], limit=500, open_only=True)
+        if not cands:
+            mk = "MCX" if self._exchange_open("MCX") else "NSE" if self._exchange_open("NSE") else None
+            b["status"] = ("all markets closed: waiting for them to open" if not mk else
+                           f"no BUY/SELL signal with 50%+ win chance on the open market ({mk}) in the ticked tabs right now"
+                           + ("; stock and index picks wait for NSE to open at 9:15" if mk == "MCX" else ""))
+            return
+        for p in cands:
             if p["token"] in mine or p["token"] in skipped:
                 continue
             o_ = p["row"]["order"]
@@ -1181,8 +1192,6 @@ class TradeManager:
             if bad:
                 self.dlog.write("SKIP", f"{p['symbol']}: {bad}", None, every=300)
                 last_bad = f"{p['symbol']}: {bad}"
-                continue
-            if not self._exchange_open("MCX" if p["cat"] in ("commodities", "comopt") else (p.get("exchange") or "NSE")):
                 continue
             n = int(share // p["need"]) if p["need"] else 0
             if p["row"]["order"].get("kind") == "stock":
@@ -1227,7 +1236,7 @@ class TradeManager:
             b["status"] = f"picked {p['symbol']}: waiting for the right entry"
             return
         if last_bad:
-            b["status"] = f"no pick good enough right now (last checked: {last_bad})"
+            b["status"] = f"no pick good enough right now: {len(cands)} checked on the open market (e.g. {last_bad})"
             return
         b["status"] = ("no pick good enough or affordable right now (needs BUY/SELL, 50%+ win chance, positive expected "
                        f"profit, and ₹{share:,.0f} per pick must cover 1 {('lot' if b['cats'] != ['stocks'] else 'share')})")
