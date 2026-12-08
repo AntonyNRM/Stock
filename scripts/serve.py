@@ -165,6 +165,12 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 self._send(200, json.dumps(tm.live_estimates(), default=str).encode(), "application/json")
             elif self.path.startswith("/api/trades"):
                 self._send(200, json.dumps(tm.snapshot(), default=str).encode(), "application/json")
+            elif self.path.startswith("/api/decisions"):
+                from urllib.parse import parse_qs, urlparse
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                rows = tm.dlog.read(q.get("day"), q.get("trade"), q.get("symbol"),
+                                    q["kind"].split(",") if q.get("kind") else None, int(q.get("limit") or 3000))
+                self._send(200, json.dumps({"days": tm.dlog.days()[:60], "rows": rows}, default=str).encode(), "application/json")
             elif self.path.startswith("/api/journal.csv"):
                 body = tm.journal.read_bytes() if tm.journal.exists() else b"no trades yet\n"
                 self.send_response(200)
@@ -287,7 +293,10 @@ def main() -> int:
         threading.Thread(target=lq.loop, daemon=True).start()
         if lq_cfg.get("stream", True):             # Angel WebSocket: every tick, no request limits
             from trader.data.stream import AngelStream
-            st = AngelStream(lambda: pipe.client, live_tokens, lq, log=log)
+            def stream_log(m):
+                log(m)
+                tm.dlog.write("FEED", f"live stream: {m}"[:300], None)
+            st = AngelStream(lambda: pipe.client, live_tokens, lq, log=stream_log)
             threading.Thread(target=st.loop, daemon=True).start()
     # page token survives restarts (./update.sh), so an open browser tab keeps working; kept out of git in data/
     tok_file = Path(tm.dir) / ".page_token"

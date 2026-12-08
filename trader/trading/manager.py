@@ -22,6 +22,7 @@ from pathlib import Path
 from trader.pipeline import IST, market_status, now_ist
 from trader.strategy import estimate
 from trader.trading import charges as CH
+from trader.trading.decisions import DecisionLog
 
 DONE = {"CLOSED", "REJECTED", "CANCELLED", "FIRED", "EXPIRED"}
 ENTRY_EVERY = 60          # Claude buy: entry re-check every minute (quick model)
@@ -159,6 +160,8 @@ class TradeManager:
         self.get_payload = get_payload
         self.analyst = analyst
         self.log = log
+        self.dlog = DecisionLog(self.dir / "decisions")      # every decision, in order, kept on disk
+        self.dlog.prune()
         self.lock = threading.RLock()
         self.state = self._load()
         self.funds_cache: tuple[float, dict] = (0.0, {})
@@ -168,6 +171,8 @@ class TradeManager:
         self.book: dict[str, dict] = {}       # token -> bid / ask / last trade time (from the FULL quote)
         self.last_tick = None
         self.last_tick_error: str | None = None
+        self.hold_entries_until = 0.0         # after an internet / sleep gap: no new auto entries until this time
+        self._last_tick_wall = None
         self._ai_busy: set[str] = set()
         self.live = None                 # LiveNews (set by serve.py): world + open-trade news every 30 s
         if self.analyst is not None:
@@ -190,6 +195,18 @@ class TradeManager:
     def _note(self, t: dict, msg: str) -> None:
         t.setdefault("log", []).append({"t": now_ist().strftime("%d %b %H:%M:%S"), "msg": msg})
         self.log(f"[{t['mode'].upper()}] {t['symbol']}: {msg}")
+        self.dlog.write("NOTE", msg, t)
+
+    def _book_info(self, t: dict) -> dict:
+        """Price source and age for the log: what the app actually saw from Angel One."""
+        bk = t.get("book") or self.book.get(f'{t["exchange"]}:{t["token"]}') or {}
+        now = time.time()
+        return {"ltp_used": t.get("ltp"), "last_trade": t.get("last_traded"), "mark_src": t.get("mark_src"),
+                "bid": bk.get("bid"), "ask": bk.get("ask"), "bid_qty": bk.get("bid_qty"), "ask_qty": bk.get("ask_qty"),
+                "volume": bk.get("volume"),
+                "quote_age_s": round(now - bk["fetched"], 1) if bk.get("fetched") else None,
+                "last_trade_age_s": round(now - bk["last_trade_ts"], 1) if bk.get("last_trade_ts") else None,
+                "price_age_s": round(now - t["ltp_ts"], 1) if t.get("ltp_ts") else None}
 
     @property
     def allow_live(self) -> bool:
@@ -234,8 +251,22 @@ class TradeManager:
                                 self._exit(t, "daily profit target reached", t.get("ltp"))
 
     def _ai_on(self) -> bool:
+        """Claude / Local is really able to answer. Out of credit (Anthropic says 'credit balance too low') counts as
+        OFF, so your typed stop-loss and the rule-based exits manage the trade instead of waiting for an answer."""
         a = self.analyst
-        return bool(a and getattr(a, "active", a.enabled))
+        if not (a and getattr(a, "active", a.enabled)):
+            return False
+        cur = getattr(a, "current", None) or a
+        try:
+            if callable(getattr(cur, "budget_mode", None)) and cur.budget_mode() == "stopped":
+                if not getattr(self, "_ai_down_noted", False):
+                    self.dlog.write("AI", "Claude is unavailable (credit too low / stopped): rule-based stops and exits are used", None)
+                    self._ai_down_noted = True
+                return False
+        except Exception:
+            pass
+        self._ai_down_noted = False
+        return True
 
     def set_switches(self, fields: dict) -> dict:
         with self.lock:
@@ -692,6 +723,9 @@ class TradeManager:
             self._note(t, f"{'Claude' if how == 'claude' else 'Auto'} {side.lower()} armed ({mode}): {who}. "
                           "Cancelled automatically at the end of the day.")
             self.state["trades"].append(t)
+            self.dlog.write("ARM", f"{how} {side} armed for {o['symbol']} x{t['qty']}", t,
+                            signal=t["signal"], target=t["target"], stop=t["soft_stop"], want=want,
+                            max_loss_pct=t["max_loss_pct"], instrument=t["kind"])
             self._save()
             return t
 
@@ -736,6 +770,7 @@ class TradeManager:
         b.setdefault("log", []).append(f"{now_ist().strftime('%H:%M:%S')} {msg}")
         b["log"] = b["log"][-30:]
         self.log(f"Auto Trade {b['name']}: {msg}")
+        self.dlog.write("BOT", f"{b['name']}: {msg}", None, bot=f"{b.get('cat')}:{b.get('run')}")
 
     def _bot_trades(self, b: dict) -> list[dict]:
         tag = f"{b['cat']}:{b['run']}"
@@ -791,6 +826,11 @@ class TradeManager:
                 self._bot_stop(cat, b, f"all {b['max_trades']} trades done, P&L ₹{st['net']:+,.0f}"); continue
             if not self._exchange_open("MCX" if cat in ("commodities", "comopt") else "NSE"):
                 b["status"] = "market closed: waiting for it to open"; continue
+            until, _blk = self._loss_guard(b)
+            if time.time() < until:
+                b["status"] = f"cooling down after a loss until {datetime.fromtimestamp(until, IST).strftime('%H:%M')}"; continue
+            if time.time() < self.hold_entries_until:
+                b["status"] = "prices just came back after a gap: waiting for fresh data"; continue
             pick = self._bot_pick(cat, b, st)
             if not pick:
                 continue
@@ -823,6 +863,7 @@ class TradeManager:
         recs = (self.get_payload() or {}).get("recommendations") or {}
         done = {t["token"] for t in self._bot_trades(b) if t["state"] not in ("CANCELLED", "EXPIRED")}
         tried = set(b.get("skipped") or [])
+        _u, blocked = self._loss_guard(b)
         cash = self.paper_balance() if b["mode"] == "paper" else ((self.funds() or {}).get("available") or 0)
         best, best_key, best_n = None, None, None
         for lst in self.BOT_LISTS[cat]:
@@ -834,6 +875,10 @@ class TradeManager:
                 if r.get("action") not in ("BUY", "SELL") or not r.get("entry") or not r.get("target") or not r.get("stop"):
                     continue
                 if e and (e.get("win_prob", 0) < 50 or e.get("expected", 0) <= 0):
+                    continue
+                if (r.get("key"), self._direction_of(o.get("kind", "stock"), o["symbol"], o.get("side") or r["action"])) in blocked:
+                    continue
+                if not self._near_expiry_ok(o, ((e.get("win_prob") or 0) + (r.get("confidence") or 0)) / 2)[0]:
                     continue
                 n_sh = None
                 if o.get("kind") == "stock":
@@ -1001,6 +1046,46 @@ class TradeManager:
             self._save()
             return b
 
+    @staticmethod
+    def _direction_of(kind: str, symbol: str, side: str) -> str:
+        """'up' if the trade wins when the underlying rises, else 'down'."""
+        if kind in ("option_buy", "option_sell"):
+            call = str(symbol).endswith("CE")
+            return "up" if call == (kind == "option_buy") else "down"
+        return "up" if side == "BUY" else "down"
+
+    def _loss_guard(self, b: dict) -> tuple[float, set]:
+        """After a losing trade: pause new picks for loss_cooldown_min (10) and block the same underlying in the same
+        direction for same_dir_block_min (30). Returns (pause-until timestamp, {(key, direction)})."""
+        cool = float(self.cfg.get("loss_cooldown_min", 10)) * 60
+        block = float(self.cfg.get("same_dir_block_min", 30)) * 60
+        until, blocked = 0.0, set()
+        for t in self._bot_trades(b):
+            if t["state"] != "CLOSED" or (t.get("net_pnl", t.get("pnl")) or 0) >= 0 or not t.get("closed"):
+                continue
+            try:
+                ts = datetime.strptime(t["closed"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST).timestamp()
+            except ValueError:
+                continue
+            if time.time() - ts < block:
+                blocked.add((t.get("key"), self._direction_of(t["kind"], t["symbol"], t["side"])))
+            until = max(until, ts + cool)
+        return until, blocked
+
+    def _near_expiry_ok(self, o: dict, sure: float) -> tuple[bool, str]:
+        """Options 2 days or less from expiry lose value fast: only when the model is very sure."""
+        if o.get("kind") not in ("option_buy", "option_sell"):
+            return True, ""
+        from trader.strategy.optmodel import parse
+        p = parse(o.get("symbol"))
+        if not p:
+            return True, ""
+        days = (p["expiry"] - now_ist()).total_seconds() / 86400
+        need = float(self.cfg.get("near_expiry_min_sure", 75))
+        if days <= float(self.cfg.get("near_expiry_days", 2)) and sure < need:
+            return False, f"expires in {days:.1f} days and the model is only {sure:.0f}% sure (needs {need:.0f}%)"
+        return True, ""
+
     def _best_tick(self) -> None:
         b = self.state.get("best") or {}
         if not b.get("on"):
@@ -1027,6 +1112,14 @@ class TradeManager:
             if not busy:
                 self._bot_stop("best", b, f"all {b['max_trades']} trades done, P&L ₹{st['net']:+,.0f}")
             return
+        until, blocked = self._loss_guard(b)
+        if time.time() < until:
+            b["status"] = (f"cooling down after a loss until {datetime.fromtimestamp(until, IST).strftime('%H:%M')} "
+                           "(no new buys right after a stop-out)")
+            return
+        if time.time() < self.hold_entries_until:
+            b["status"] = "prices just came back after a gap: waiting for fresh data before buying"
+            return
         mine = {t["token"] for t in self._bot_trades(b) if t["state"] not in ("CANCELLED", "EXPIRED", "CLOSED")}
         used = sum((t.get("entry_price") or t.get("want_price") or 0) * t["qty"] * (t.get("mult") or 1)
                    for t in self._bot_trades(b) if t["state"] in ("OPEN", "PENDING", "ARMED", "EXITING")
@@ -1038,6 +1131,14 @@ class TradeManager:
         skipped = set(b.get("skipped") or [])
         for p in self.best_picks(b["cats"], limit=30):
             if p["token"] in mine or p["token"] in skipped:
+                continue
+            o_ = p["row"]["order"]
+            if (p.get("key"), self._direction_of(o_.get("kind", "stock"), o_["symbol"], p["side"])) in blocked:
+                self.dlog.write("SKIP", f"{p['symbol']}: same direction on {p.get('key')} lost in the last 30 min", None, every=300)
+                continue
+            ok, why_x = self._near_expiry_ok(o_, p["sure"])
+            if not ok:
+                self.dlog.write("SKIP", f"{p['symbol']}: {why_x}", None, every=300)
                 continue
             if not self._exchange_open("MCX" if p["cat"] in ("commodities", "comopt") else (p.get("exchange") or "NSE")):
                 continue
@@ -1337,6 +1438,23 @@ class TradeManager:
                 return
             req["qty"] = req["lots"] = n
             t["qty"] = n * unit
+        # fresh data first: right after an internet drop / sleep, wait for live prices to settle
+        if time.time() < self.hold_entries_until:
+            left_s = self.hold_entries_until - time.time()
+            t["watch"] = {"status": f"waiting {left_s:.0f}s: prices just came back after a gap, checking fresh data first",
+                          "reasons": [why]}
+            self.dlog.write("SKIP", "entry held: prices just came back after a gap", t, every=60)
+            return
+        # never buy into a fall: price moving hard against the trade in the last 3 minutes
+        mom = self._momentum(t, price)
+        lim = float((self.cfg.get("falling_block_pct") or {}).get(t["kind"], 5.0 if t["kind"] in ("option_buy", "option_sell") else 0.8))
+        sg = 1 if t["side"] == "BUY" else -1
+        if mom is not None and mom * sg <= -lim:
+            t["watch"] = {"status": f"not entering: price {'falling' if sg > 0 else 'rising'} {abs(mom):.1f}% in 3 min "
+                                    f"(limit {lim}%), waiting for it to settle", "reasons": [why]}
+            self.dlog.write("SKIP", f"entry blocked: price moving {mom:+.2f}% in 3 min against the trade (limit {lim}%)", t,
+                            every=60, momentum_3m=mom, price=price)
+            return
         # liquidity first: is anyone on the other side, and how much can we take without chasing?
         _l, fbk = self._quote_book(t["exchange"], t["token"])
         o = req.get("order") or {}
@@ -1365,6 +1483,10 @@ class TradeManager:
             req["qty"] = req["lots"] = n
             t["qty"] = n * unit
         why = f"{why}; liquidity {liq['score']}/100 ({liq['why']})" if liq.get("known") else why
+        self.dlog.write("FIRE", f"Entering {t['side']} {t['symbol']} x{t['qty']} near {price}: {why}", t,
+                        liquidity=liq, book={k: (fbk or {}).get(k) for k in ("bid", "ask", "bid_qty", "ask_qty", "volume", "ltp")},
+                        quote_age_s=round(time.time() - fbk["fetched"], 1) if (fbk or {}).get("fetched") else None,
+                        est=(t.get("signal") or {}).get("est"), ai=t.get("ai"))
         tick = float((req.get("order") or {}).get("tick") or 0.05)
         req["price"] = round_tick(price * (1 + 0.001 if t["side"] == "BUY" else 1 - 0.001), tick, up=(t["side"] == "BUY"))
         try:
@@ -1386,6 +1508,8 @@ class TradeManager:
             ctx["signal_row"] = {k: (self._row_for(t) or {}).get(k) for k in ("action", "entry", "stop", "target", "est", "confidence")}
             res = self.analyst.entry(t, ctx) if hasattr(self.analyst, "entry") else None
             if res:
+                self.dlog.write("AI", f"{res.get('engine', 'claude')} ENTRY: {res['decision']} ({res['confidence']}%)", t,
+                                reason=res.get("reason"))
                 with self.lock:
                     t["ai"] = res
                     self._note(t, f"Claude entry check: {res['decision']} ({res['confidence']}%) {res['reason']}")
@@ -1492,6 +1616,10 @@ class TradeManager:
         self._note(t, f"Entry cancelled ({reason})")
 
     def _exit(self, t: dict, reason: str, ltp: float | None) -> None:
+        self.dlog.write("EXIT", f"Exit decided: {reason}", t, pnl=t.get("pnl"), pnl_pct=t.get("pnl_pct"),
+                        net=t.get("net_pnl"), peak_pct=t.get("peak_pct"), est=t.get("est"), ai=t.get("ai"),
+                        price_3min=[[round(time.time() - a, 0), b] for a, b in (t.get("px") or [])[-20:]],
+                        **self._book_info(t))
         if not self._exchange_open(t["exchange"]):
             t["watch"]["status"] = f"wants to exit ({reason}) - market closed, will act at open"
             t["pending_exit"] = reason
@@ -1546,6 +1674,9 @@ class TradeManager:
         t["exit_reason"] = reason
         t["closed"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
         t["watch"] = {"status": "closed", "reasons": []}
+        self.dlog.write("CLOSE", f"CLOSED {t['symbol']} @ {price:.2f}: {reason}", t, entry=t.get("entry_price"),
+                        exit=t["exit_price"], qty=t["qty"], pnl=t["pnl"], net=t.get("net_pnl"),
+                        held=f"{t.get('opened')} -> {t['closed'][11:]}", exit_quote=t.get("exit_quote"))
         self._note(t, f"Closed @ {price:.2f} ({reason}). P&L ₹{t['pnl']:,.2f} ({t['pnl_pct']:+.2f}%), "
                       f"charges ₹{(t.get('charges') or {}).get('total', 0):,.2f}, net ₹{t.get('net_pnl', t['pnl']):,.2f}")
         self._journal(t)
@@ -1634,8 +1765,25 @@ class TradeManager:
                     except Exception as e:
                         errs.append(f"{ex}: {e}")
                 self.last_tick_error = f"price feed: {'; '.join(errs)}" if errs else None
+                if errs:
+                    self.dlog.write("FEED", self.last_tick_error[:300], None, every=30)
+                st = getattr(feed, "stream_status", None) if feed is not None else None
+                if st and st != getattr(self, "_last_stream_st", None):
+                    self.dlog.write("FEED", f"live stream: {st}", None)
+                    self._last_stream_st = st
                 if prices:
-                    self.last_price_ts = time.time()
+                    now_ = time.time()
+                    gap = now_ - self.last_price_ts if self.last_price_ts else 0
+                    if gap > float(self.cfg.get("data_gap_seconds", 30)):
+                        hold = float(self.cfg.get("after_gap_hold_seconds", 120))
+                        self.hold_entries_until = now_ + hold
+                        for x in self.state["trades"]:        # price history from before the gap is not comparable
+                            x.pop("px_hist", None); x.pop("px", None)
+                        self.dlog.write("FEED", f"No live prices for {gap:.0f}s (internet down or Mac asleep). Prices are back: "
+                                                f"no new auto entries for {hold:.0f}s while fresh data comes in", None,
+                                        gap_s=round(gap), resumed=now_ist().strftime("%H:%M:%S"))
+                        self.log(f"Price gap of {gap:.0f}s: holding new auto entries for {hold:.0f}s")
+                    self.last_price_ts = now_
             self.orders = {}
             if c and any(t["mode"] == "real" for t in active):
                 try:
@@ -1645,13 +1793,21 @@ class TradeManager:
             for t in active:
                 try:
                     self._tick_trade(t, prices)
+                    self._log_check(t)
                 except Exception as e:
                     self._note(t, f"monitor error: {e}")
+                    self.dlog.write("ERROR", f"monitor error: {e}", t, every=60)
             cap = -abs(float(self.cfg.get("daily_max_loss_inr", 500)))
             if not self.state.get("kill_switch") and self.today_net("real") <= cap:
                 self.log("Daily real loss limit hit: kill switch ON")
                 self.set_kill(True)
             self._check_target()
+            w = time.time()
+            if self._last_tick_wall and w - self._last_tick_wall > 60:
+                self.dlog.write("FEED", f"The app was paused for {w - self._last_tick_wall:.0f}s (Mac asleep or busy): "
+                                        "no prices were checked in that time", None)
+                self.hold_entries_until = max(self.hold_entries_until, w + float(self.cfg.get("after_gap_hold_seconds", 120)))
+            self._last_tick_wall = w
             try:
                 self._bots_tick()
             except Exception as e:
@@ -1972,6 +2128,21 @@ class TradeManager:
                     "instead of risking being stuck in the trade")
         return None
 
+    def _log_check(self, t: dict) -> None:
+        """Every re-check of an open trade, at most every 30 s (and a warning when its price is old)."""
+        if t["state"] not in ("OPEN", "ARMED", "PENDING"):
+            return
+        info = self._book_info(t)
+        age = info.get("quote_age_s")
+        if t["state"] == "OPEN" and age is not None and age > 20 and self._exchange_open(t["exchange"]):
+            self.dlog.write("FEED", f"price for {t['symbol']} is {age:.0f}s old: decisions are using a stale quote", t,
+                            every=60, **info)
+        est, liq = t.get("est") or {}, t.get("exit_liq") or t.get("liquidity") or {}
+        self.dlog.write("CHECK", f"{t['state']} {t['symbol']}: {(t.get('watch') or {}).get('status', '')}"[:200], t, every=30,
+                        pnl=t.get("pnl"), pnl_pct=t.get("pnl_pct"), net=t.get("net_pnl"),
+                        win=est.get("win_prob"), expected=est.get("expected"), liquidity=liq.get("score"),
+                        momentum_3m=self._momentum(t, t.get("ltp")) if t["state"] == "OPEN" else None, **info)
+
     def _automated(self, t: dict) -> bool:
         """Placed or managed by the app: Auto Trade, Auto/Claude buy-sell, Claude SL/exit."""
         return bool(t.get("bot") or t.get("auto_from") or t.get("ai_manage") or t.get("claude_full")
@@ -2086,6 +2257,10 @@ class TradeManager:
         t["opened"] = now_ist().strftime("%H:%M:%S")
         t["opened_ts"] = time.time()
         self._note(t, f"Entry filled @ {t['entry_price']}")
+        self.dlog.write(t["side"], f"FILLED {t['side']} {t['symbol']} x{t['qty']} @ {t['entry_price']}", t,
+                        entry_quote=t.get("entry_quote"), signal=t.get("signal"), target=t.get("target"),
+                        stop=t.get("soft_stop"), max_loss_pct=t.get("max_loss_pct"), stop_mode=t.get("stop_mode"),
+                        ai_manage=t.get("ai_manage"), liquidity=t.get("liquidity"))
         if t.get("ai_manage") and t.get("target"):
             self._note(t, f"Claude exit is on: no fixed target order. At {t['target']} Claude decides to take profit or hold.")
             return
@@ -2192,6 +2367,10 @@ class TradeManager:
                 res = self.analyst.watch(t, ctx)
             if res:
                 res["trigger"] = verdict
+                self.dlog.write("AI", f"{res.get('engine', 'claude')} {verdict}: {res['decision']} ({res['confidence']}%)", t,
+                                reason=res.get("reason"), estimate_view=res.get("estimate_view"),
+                                votes=getattr(getattr(self.analyst, "current", lambda: None)(), "last_votes", None)
+                                if hasattr(self.analyst, "current") else None)
                 with self.lock:
                     t["ai"] = res
                     self._note(t, f"Claude says {res['decision']} ({res['confidence']}%): {res['reason']}"

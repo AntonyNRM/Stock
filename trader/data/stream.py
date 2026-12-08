@@ -119,6 +119,9 @@ class AngelStream:
             self.connected = False
 
         sws.on_open, sws.on_data, sws.on_error, sws.on_close = on_open, self._on_data, on_error, on_close
+        # smartapi-python's _on_close(self, wsapp) breaks with newer websocket-client, which passes
+        # (wsapp, close_status_code, close_msg): "takes 2 positional arguments but 4 were given"
+        sws._on_close = lambda wsapp, *rest: on_close(wsapp, *rest)
         sws.connect()                       # blocks until the connection ends
 
     def _resubscriber(self) -> None:

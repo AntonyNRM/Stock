@@ -37,6 +37,13 @@ trading:
   book_scope: auto            # auto = Auto Trade / Auto & Claude buy-sell / Claude-managed trades only | all = every trade
   min_stock_net_profit_inr: 1000  # auto stock trades: buy enough shares to make at least this at the target after charges, else skip
   stock_intraday_leverage: 5  # intraday (MIS) margin: 1 share needs price / 5 (Angel gives up to 5x on many stocks)
+  data_gap_seconds: 30        # no live prices for this long = internet / sleep gap: logged, and...
+  after_gap_hold_seconds: 120 # ...no new auto entries for this long after prices come back
+  falling_block_pct: {option_buy: 5.0, option_sell: 5.0, stock: 0.8, future: 0.8, commodity: 0.8}  # never auto-buy into a 3-min fall bigger than this
+  loss_cooldown_min: 10       # Auto Trade / Auto buy: pause new picks this long after a losing trade
+  same_dir_block_min: 30      # ...and no new trade on the same underlying in the same direction for this long
+  near_expiry_days: 2         # options this close to expiry only when the model is at least near_expiry_min_sure % sure
+  near_expiry_min_sure: 75
   min_chase_profit_inr: 2000  # auto order: if price jumps past the entry, buy at market only if this much (after charges) is still left to the target
   default_max_loss_pct:       # smart stop: exit when loss reaches this % (editable per trade)
     stock: 5

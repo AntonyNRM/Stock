@@ -54,7 +54,8 @@ def make(tmp_path, monkeypatch, allow_live=False, payload=None):
     monkeypatch.setattr(M, "market_status", lambda *a: OPEN)
     monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 11, 0, tzinfo=M.IST))   # mid-session
     b = FakeBroker()
-    settings = {"trading": {"allow_live": allow_live, "daily_max_loss_inr": 500, "max_open_trades": 3}}
+    settings = {"trading": {"allow_live": allow_live, "daily_max_loss_inr": 500, "max_open_trades": 3,
+                            "data_gap_seconds": 10**9}}      # tests jump the clock by minutes: not an internet gap
     tm = M.TradeManager(settings, tmp_path, lambda: b, lambda: payload or {}, None, log=lambda m: None)
     return tm, b
 
@@ -957,3 +958,65 @@ def test_stock_auto_trades_buy_enough_shares_to_beat_charges(tmp_path, monkeypat
     tm.tick()
     armed = next(t for t in tm.state["trades"] if t["state"] == "ARMED")
     assert armed["qty"] == n
+
+
+def test_decision_log_keeps_every_step_in_order(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 100, "entry_mode": "auto", "price": 100,
+                  "target": 104, "stop": 97, "max_loss_pct": 5, "auto_target": True})
+    tm.tick(); tm.tick()
+    new = next(x for x in tm.state["trades"] if x["id"] == t["fired_id"])
+    tm.exit(new["id"], "manual exit")
+    rows = tm.dlog.read()
+    kinds = [r["kind"] for r in rows]
+    for k in ("ARM", "FIRE", "BUY", "EXIT", "CLOSE"):
+        assert k in kinds
+    assert kinds.index("ARM") < kinds.index("FIRE") < kinds.index("BUY") < kinds.index("CLOSE")
+    ex = next(r for r in rows if r["kind"] == "EXIT")
+    assert "bid" in ex["data"] and "quote_age_s" in ex["data"]
+    assert [r["n"] for r in rows] == sorted(r["n"] for r in rows)
+    assert tm.dlog.read(trade=new["id"]) and all(r["trade"] == new["id"] for r in tm.dlog.read(trade=new["id"]))
+
+
+
+def test_no_buy_right_after_a_data_gap_or_into_a_fall(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    tm.cfg["data_gap_seconds"] = 30
+    clk = Clock(); monkeypatch.setattr(M.time, "time", clk)
+    tm.tick(); clk.t += 400                                                    # 400 s without prices (Mac asleep)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 100, "entry_mode": "auto",
+                  "target": 106, "stop": 97, "max_loss_pct": 5})
+    tm.tick()
+    assert t["state"] == "ARMED" and "came back after a gap" in t["watch"]["status"]
+    assert any("No live prices for 400s" in r["msg"] for r in tm.dlog.read())
+    for px in (100, 98, 97.5, 97.2, 97.1):                                    # falling 2.9% in 3 min
+        clk.t += 30; b.price = px; tm.tick()
+    assert t["state"] == "ARMED" and "not entering: price falling" in t["watch"]["status"]
+
+
+def test_bot_pauses_after_a_loss_and_blocks_same_direction(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    tm.best_buy({"on": True, "cats": ["indexopt"], "budget": 100000, "use_pct": 50, "picks": 1})
+    bb = tm.state["best"]
+    lost = {"id": "x1", "bot": f"best:{bb['run']}", "state": "CLOSED", "net_pnl": -4000, "pnl": -3900, "kind": "option_buy",
+            "symbol": "NIFTY09DEC2625100CE", "side": "BUY", "key": "NIFTY", "token": "zz", "mode": "paper",
+            "closed": datetime.fromtimestamp(M.time.time(), M.IST).strftime("%Y-%m-%d %H:%M:%S"),
+            "created": M.now_ist().strftime("%Y-%m-%d %H:%M:%S")}
+    tm.state["trades"].append(lost)
+    tm.tick()
+    assert "cooling down after a loss" in tm.state["best"]["status"]
+    until, blocked = tm._loss_guard(bb)
+    assert ("NIFTY", "up") in blocked
+    assert tm._direction_of("option_buy", "NIFTY09DEC2625000PE", "BUY") == "down"
+
+
+def test_claude_out_of_credit_counts_as_off(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    class A:
+        enabled, active, paused = True, True, False
+        def budget_mode(self):
+            return "stopped"
+    tm.analyst = A()
+    assert tm._ai_on() is False
+    A.budget_mode = lambda self: "normal"
+    assert tm._ai_on() is True
