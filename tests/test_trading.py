@@ -1089,3 +1089,13 @@ def test_bot_orders_do_not_chase_a_jump(tmp_path, monkeypatch):
     for px in (100.5, 101.0, 101.6, 102.2):
         b.price = px; tm.tick(); clk.t += 70
     assert a["state"] == "ARMED" and "does not chase" in a["watch"]["status"]
+
+
+def test_no_stalled_warning_or_gap_when_nothing_to_price(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    monkeypatch.setattr(M, "market_status", lambda *a: {"nse_open": False, "mcx_open": True, "any_open": True, "label": "MCX"})
+    tm.cfg["data_gap_seconds"] = 30
+    clk = Clock(); monkeypatch.setattr(M.time, "time", clk)
+    tm.tick(); clk.t += 600; tm.tick()
+    assert tm.account()["pricing_needed"] is False and tm.account()["last_price_ts"] is None
+    assert not any(r["kind"] == "FEED" and "No live prices" in r["msg"] for r in tm.dlog.read())

@@ -480,6 +480,7 @@ class TradeManager:
             "max_open": int(self.cfg.get("max_open_trades", 3)),
             "default_max_loss": DEFAULT_MAX_LOSS | (self.cfg.get("default_max_loss_pct") or {}),
             "last_tick": self.last_tick, "last_tick_error": self.last_tick_error, "last_price_ts": self.last_price_ts,
+                "pricing_needed": getattr(self, "pricing_needed", True),
             "market_change": self.market_change,
             "ai": self.analyst.status() if self.analyst else {"enabled": False},
             "claude": self.claude_cfg(),
@@ -1844,7 +1845,11 @@ class TradeManager:
                 if st and st != getattr(self, "_last_stream_st", None):
                     self.dlog.write("FEED", f"live stream: {st}", None)
                     self._last_stream_st = st
-                if prices:
+                # nothing to price (no open trades, exchanges closed): not a stalled feed, and the next prices are not a "gap"
+                self.pricing_needed = self._exchange_open("NSE") or any(self._exchange_open(t["exchange"]) for t in active)
+                if not self.pricing_needed:
+                    self.last_price_ts = None
+                elif prices:
                     now_ = time.time()
                     gap = now_ - self.last_price_ts if self.last_price_ts else 0
                     if gap > float(self.cfg.get("data_gap_seconds", 30)):

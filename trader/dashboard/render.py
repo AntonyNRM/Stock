@@ -328,6 +328,7 @@ function ltpCell(t,w){const k=(w||'p')+t.id,prev=LTPSEEN[k],now=t.ltp;let fl='';
 function plCell(t){const e=t.entry_price,sg=t.side==='BUY'?1:-1;if(!e||t.ltp==null)return '–';const pts=(t.ltp-e)*sg,z=Math.abs(t.pnl||0)<0.5,c=z?'':t.pnl>0?'up':'down';
  return `<span class="pl ${c}">${z?'':t.pnl>0?'+':'−'}₹${num(Math.abs(t.pnl),0)}<small>${pts>=0?'+':''}${num(pts)} pts · ${pct(t.pnl_pct)}</small></span>`}
 function freshness(){const A=TR.account;const age=A.last_price_ts?Math.round(Date.now()/1000-A.last_price_ts):null;
+ if(A.pricing_needed===false)return `<span class="fresh">No open trades on an open market: nothing to price right now</span>`;
  return `<span class="fresh ${age==null||age>60?'stale':''}">${age==null?'Live prices not received yet'+(A.last_tick_error?' ('+esc(A.last_tick_error)+')':''):'Prices updated '+age+'s ago'+(age>60?' · price feed stalled'+(A.last_tick_error?': '+esc(A.last_tick_error):''):'')}</span>`}
 function drawCPanel(){const el=document.getElementById('cpanel');if(!el||!TR)return;const today=(TR.open[0]||{}).created;
  const rows=[...TR.open.filter(t=>t.claude_full),...TR.history.filter(t=>t.claude_full&&t.state==='CLOSED').slice(0,3)];
