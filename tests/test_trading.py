@@ -853,3 +853,34 @@ def test_manual_trade_not_booked_unless_scope_all(tmp_path, monkeypatch):
     tm.set_switches({"rules": {"book_scope": "all"}})
     tm.tick()
     assert t["state"] == "CLOSED" and t["exit_reason"].startswith("profit booked")
+
+
+def _best_payload():
+    stock = {"key": "RELIANCE", "action": "BUY", "entry": 100.0, "target": 106.0, "stop": 97.0, "qty": 100, "confidence": 60,
+             "est": {"win_prob": 60, "expected": 150}, "order": dict(ORDER, side="BUY")}
+    opt = {"key": "NIFTY", "action": "BUY", "entry": 100.0, "target": 130.0, "stop": 85.0, "confidence": 72, "units": 25,
+           "est": {"win_prob": 70, "expected": 300},
+           "order": {"kind": "option_buy", "symbol": "NIFTY09DEC2625000CE", "token": "n1", "exchange": "NFO", "lot": 25,
+                     "tick": 0.05, "side": "BUY"}}
+    weak = dict(opt, key="BANKNIFTY", confidence=40, est={"win_prob": 45, "expected": 50},
+                order=dict(opt["order"], symbol="BANKNIFTY30DEC2650000CE", token="b1"))
+    return {"recommendations": {"stocks": [stock], "index_options_buy": [opt, weak], "all": [stock, opt, weak]}}
+
+
+def test_auto_buy_best_ranks_by_sureness_and_splits_half_the_budget(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    rank = tm.best_picks(["stocks", "indexopt"])
+    assert [p["symbol"] for p in rank] == ["NIFTY09DEC2625000CE", "RELIANCE-EQ"]      # BANKNIFTY: not sure enough
+    assert rank[0]["sure"] == 71 and rank[0]["need"] == 2500 and rank[0]["return_pct"] == 12.0
+    with pytest.raises(ValueError):
+        tm.best_buy({"on": True, "cats": [], "budget": 100000})
+    tm.best_buy({"on": True, "cats": ["stocks", "indexopt"], "budget": 100000, "use_pct": 50, "picks": 2})
+    tm.tick()                                       # pick 1: the option, ₹25,000 = 10 lots of 25
+    tm.tick()                                       # pick 1 fires; pick 2: the stock, 250 shares
+    mine = [t for t in tm.state["trades"] if (t.get("bot") or "").startswith("best:") and t["state"] != "FIRED"]
+    by = {t["symbol"]: t for t in mine}
+    assert by["NIFTY09DEC2625000CE"]["qty"] == 250 and by["RELIANCE-EQ"]["qty"] == 250
+    snap = tm.snapshot()["best"]
+    assert snap["on"] and snap["money"] == 50000 and snap["ranking"][0]["symbol"] == "NIFTY09DEC2625000CE"
+    tm.best_buy({"on": False, "exit_open": True})
+    assert not tm.snapshot()["best"]["on"]

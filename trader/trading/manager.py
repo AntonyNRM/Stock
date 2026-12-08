@@ -788,6 +788,163 @@ class TradeManager:
         e = best.get("est") or {}
         return best, f"confidence {best.get('confidence')}%, win chance {e.get('win_prob', '–')}%, expected {e.get('expected', 0):+,} per lot"
 
+    # ---- Auto buy best: one panel at the top, ranks the surest picks across the tabs you tick ----------
+    BEST_CATS = {"stocks": ["stocks"], "indexopt": ["index_options_buy"], "options": ["options_buy"],
+                 "commodities": ["commodities"], "comopt": ["commodity_options_buy"], "futures": ["futures"]}
+
+    def _need(self, r: dict) -> tuple[float, int, str]:
+        """Money for one unit of this row (1 share, or 1 lot), units per unit-of-order and the word for it."""
+        o = r.get("order") or {}
+        if o.get("kind") == "stock":
+            return float(r["entry"]), 1, "share"
+        units = int(r.get("units") or o.get("lot") or 1)
+        if o.get("kind") == "option_buy":
+            return float(r["entry"]) * units * float(r.get("mult") or o.get("mult") or 1), units, "lot"
+        return float(r.get("margin_approx") or r["entry"] * units * 0.2), units, "lot"
+
+    def best_picks(self, cats: list[str] | None = None, limit: int = 8) -> list[dict]:
+        """Rank BUY/SELL rows by how SURE the model is (win chance + confidence), then by return on the money.
+        sure = average of win chance and signal confidence; return % = expected profit per lot / money per lot."""
+        recs = (self.get_payload() or {}).get("recommendations") or {}
+        out = []
+        for cat in cats or list(self.BEST_CATS):
+            for lst in self.BEST_CATS.get(cat, []):
+                for r in recs.get(lst, []):
+                    o, e = r.get("order") or {}, r.get("est") or {}
+                    if not o.get("token") or r.get("lean") or r.get("action") not in ("BUY", "SELL"):
+                        continue
+                    if not r.get("entry") or not r.get("target") or not r.get("stop") or not e:
+                        continue
+                    win, conf, exp = e.get("win_prob", 0), r.get("confidence") or 0, e.get("expected", 0)
+                    if win < 50 or exp <= 0:
+                        continue
+                    try:
+                        need, units, word = self._need(r)
+                    except (TypeError, ValueError):
+                        continue
+                    per = exp if o.get("kind") != "stock" else exp / max(1, r.get("qty") or 1)   # stock est is for row qty
+                    ret = per / need * 100 if need else 0
+                    sure = round((win + conf) / 2)
+                    score = round(sure * (1 + min(max(ret, 0), 20) / 40), 1)          # sureness first, return adds up to +50%
+                    out.append({"cat": cat, "tab": self.BOT_NAMES.get(cat, cat), "key": r.get("key"), "symbol": o["symbol"],
+                                "token": o["token"], "side": o.get("side") or r["action"], "what": r.get("what"),
+                                "sure": sure, "win": win, "confidence": conf, "return_pct": round(ret, 2),
+                                "expected": round(per), "need": round(need), "unit": word, "score": score,
+                                "exchange": o.get("exchange"), "row": r})
+        out.sort(key=lambda x: (-x["score"], -x["sure"]))
+        return out[:limit]
+
+    def best_buy(self, req: dict) -> dict:
+        """Start / stop Auto buy best. Start: cats (ticked tabs), budget ₹, use_pct (50), picks (1 or 2)."""
+        with self.lock:
+            b = self.state.get("best") or {}
+            if not req.get("on"):
+                if b.get("on"):
+                    self._bot_stop("best", b, "stopped by you", exit_open=bool(req.get("exit_open")))
+                if req.get("cats") is not None:
+                    b["cats"] = [c for c in req["cats"] if c in self.BEST_CATS]
+                self.state["best"] = b
+                self._save()
+                return b
+            cats = [c for c in (req.get("cats") or []) if c in self.BEST_CATS]
+            if not cats:
+                raise ValueError("Tick at least one: stocks, index options, stock options, commodities, commodity options or futures")
+            mode = "real" if req.get("mode") == "real" else "paper"
+            if mode == "real":
+                if not self.allow_live:
+                    raise ValueError("Real trading is off. Turn on the 'Real trading' switch at the top first.")
+                if not req.get("confirm"):
+                    raise ValueError("Real Auto buy needs your confirmation")
+                if self.state.get("kill_switch"):
+                    raise ValueError("Kill switch is ON. Turn it off first.")
+            cash = self.paper_balance() if mode == "paper" else float((self.funds() or {}).get("available") or 0)
+            budget = float(req.get("budget") or cash or 0)
+            if budget <= 0:
+                raise ValueError("Enter your budget (₹)")
+            pct = min(100.0, max(5.0, float(req.get("use_pct") or 50)))
+            picks = 2 if int(req.get("picks") or 1) >= 2 else 1
+            money = budget * pct / 100
+            r = self.rules()
+            b = {"cat": "best", "name": "Auto buy best", "on": True, "mode": mode, "cats": cats, "budget": budget,
+                 "use_pct": pct, "money": round(money), "picks": picks,
+                 "max_trades": int(req.get("max_trades") or r.get("max_trades_per_day") or 3),
+                 "max_loss": float(req.get("max_loss") or round(money * 0.1)),
+                 "profit_target": float(req.get("profit_target") or r.get("daily_profit_target_inr") or 10000),
+                 "started": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "run": uuid.uuid4().hex[:8],
+                 "status": "ranking the picks", "log": []}
+            self.state["best"] = b
+            self._bot_note(b, f"Started ({mode}): {', '.join(self.BOT_NAMES[c] for c in cats)}; ₹{money:,.0f} "
+                              f"({pct:.0f}% of ₹{budget:,.0f}) on the top {picks}; stops at −₹{b['max_loss']:,.0f} or "
+                              f"+₹{b['profit_target']:,.0f}, max {b['max_trades']} trades")
+            self._save()
+            return b
+
+    def _best_tick(self) -> None:
+        b = self.state.get("best") or {}
+        if not b.get("on"):
+            return
+        st = self.bot_status(b)
+        b.update(net=st["net"], entered=st["entered"])
+        if self.state.get("kill_switch"):
+            return self._bot_stop("best", b, "kill switch", exit_open=False)
+        if st["net"] <= -b["max_loss"]:
+            return self._bot_stop("best", b, f"max loss reached (₹{st['net']:,.0f})")
+        if st["net"] >= b["profit_target"]:
+            return self._bot_stop("best", b, f"profit target reached (+₹{st['net']:,.0f})")
+        if str(b["started"])[:10] != now_ist().strftime("%Y-%m-%d"):
+            return self._bot_stop("best", b, "new day", exit_open=False)
+        for t in self._bot_trades(b):
+            if t["state"] in ("CANCELLED", "EXPIRED") and t["token"] not in (b.get("skipped") or []):
+                b.setdefault("skipped", []).append(t["token"])
+                self._bot_note(b, f"Skipped {t['symbol']}: {((t.get('log') or [{}])[-1].get('msg') or '')[:160]}")
+        busy = st["open"] + st["waiting"]
+        if busy >= b["picks"]:
+            b["status"] = f"{st['open']} open, {st['waiting']} waiting for entry · trades {st['entered']}/{b['max_trades']} · P&L {st['net']:+,.0f}"
+            return
+        if st["entered"] + st["waiting"] >= b["max_trades"]:
+            if not busy:
+                self._bot_stop("best", b, f"all {b['max_trades']} trades done, P&L ₹{st['net']:+,.0f}")
+            return
+        mine = {t["token"] for t in self._bot_trades(b) if t["state"] not in ("CANCELLED", "EXPIRED", "CLOSED")}
+        used = sum((t.get("entry_price") or t.get("want_price") or 0) * t["qty"] * (t.get("mult") or 1)
+                   for t in self._bot_trades(b) if t["state"] in ("OPEN", "PENDING", "ARMED", "EXITING")
+                   and t["kind"] in ("stock", "option_buy"))
+        share = min(b["money"] / b["picks"], b["money"] - used)
+        cash = self.paper_balance() if b["mode"] == "paper" else float((self.funds() or {}).get("available") or 0)
+        if cash:
+            share = min(share, cash)
+        skipped = set(b.get("skipped") or [])
+        for p in self.best_picks(b["cats"], limit=30):
+            if p["token"] in mine or p["token"] in skipped:
+                continue
+            if not self._exchange_open("MCX" if p["cat"] in ("commodities", "comopt") else (p.get("exchange") or "NSE")):
+                continue
+            n = int(share // p["need"]) if p["need"] else 0
+            if n < 1:
+                continue
+            row, o = p["row"], p["row"]["order"]
+            max_loss_pct = float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5))
+            req = {"mode": b["mode"], "side": o["side"], "key": row.get("key"), "order": o, "lots": n, "qty": n,
+                   "entry_mode": "auto", "target": row.get("target"), "stop": row.get("stop"), "max_loss_pct": max_loss_pct,
+                   "product": "INTRADAY", "auto_target": True, "smart_stop": True, "exit_on_bad_news": True,
+                   "stop_mode": "claude" if self._ai_on() else "smart", "ai_manage": self._ai_on(),
+                   "confirm": b["mode"] == "real", "bot": f"best:{b['run']}",
+                   "signal": {"action": row.get("action"), "score": row.get("score"), "confidence": row.get("confidence"),
+                              "est": row.get("est")}}
+            try:
+                self.arm(req)
+            except Exception as e:
+                b.setdefault("skipped", []).append(p["token"])
+                self._bot_note(b, f"Could not place {p['symbol']}: {e}")
+                continue
+            self._bot_note(b, f"Picked #{st['entered'] + st['waiting'] + 1}: {p['side']} {p['symbol']} ({p['tab']}) × {n} {p['unit']}"
+                              f"{'s' if n > 1 else ''} ≈ ₹{n * p['need']:,.0f}: {p['sure']}% sure (win {p['win']}%, "
+                              f"confidence {p['confidence']}%), return ≈ {p['return_pct']:.1f}% per {p['unit']}")
+            b["status"] = f"picked {p['symbol']}: waiting for the right entry"
+            return
+        b["status"] = ("no pick good enough or affordable right now (needs BUY/SELL, 50%+ win chance, positive expected "
+                       f"profit, and ₹{share:,.0f} per pick must cover 1 {('lot' if b['cats'] != ['stocks'] else 'share')})")
+
     def claude_cfg(self) -> dict:
         c = {"capital": float(self.cfg.get("claude_capital_inr", 100000)), "mode": "paper"}
         c.update(self.state.get("claude_cfg") or {})
@@ -1337,6 +1494,10 @@ class TradeManager:
                 self._bots_tick()
             except Exception as e:
                 self.log(f"Auto Trade error: {e}")
+            try:
+                self._best_tick()
+            except Exception as e:
+                self.log(f"Auto buy best error: {e}")
             self.last_tick = now_ist().strftime("%H:%M:%S")
             self._save()
 
@@ -1880,6 +2041,13 @@ class TradeManager:
         with self.lock:
             trades = sorted(self.state["trades"], key=lambda t: t["created"], reverse=True)
             bots = {c: dict(b, **self.bot_status(b)) for c, b in (self.state.get("bots") or {}).items()}
-            return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots,
+            bb = self.state.get("best") or {}
+            best = dict({k: v for k, v in bb.items()}, **(self.bot_status(bb) if bb.get("run") else {}))
+            try:
+                best["ranking"] = [{k: v for k, v in p.items() if k != "row"}
+                                   for p in self.best_picks(bb.get("cats") or list(self.BEST_CATS), limit=8)]
+            except Exception:
+                best["ranking"] = []
+            return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}

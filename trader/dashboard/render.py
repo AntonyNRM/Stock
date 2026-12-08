@@ -105,6 +105,13 @@ tr.det td{background:var(--soft);padding:12px}tr.det{display:none}tr.det.open{di
 .lq.u small,.lq.u .ar{color:var(--buy)}.lq.d small,.lq.d .ar{color:var(--sell)}.lq.fu{animation:fu 1.4s ease-out}.lq.fd{animation:fd 1.4s ease-out}
 .lqs{display:block;font-size:10px;color:var(--mute)}
 
+.bestp{margin:0;padding:10px 24px;background:var(--soft);border-bottom:1px solid var(--line);font-size:12px}
+.bestp .hd{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.bestp .hd b.t{font-size:14px}
+.bestp label.ck{display:inline-flex;gap:4px;align-items:center;cursor:pointer;padding:3px 8px;border:1px solid var(--line);border-radius:999px;background:var(--card)}
+.bestp input[type=number]{width:100px;padding:4px 6px;border:1px solid var(--line);border-radius:6px;font:inherit}
+.bestp select{padding:4px 6px;border:1px solid var(--line);border-radius:6px;font:inherit}
+.bestp table{margin-top:8px;font-size:12px}.bestp td,.bestp th{padding:5px 8px}.bestp .sure{font-weight:800}
+.bestp.on{box-shadow:inset 4px 0 0 var(--buy)}
 .bot{margin:4px 0 12px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--soft)}.bot.on{border-color:var(--buy);box-shadow:inset 4px 0 0 var(--buy)}.bot .btn{margin-top:4px}.bt{font-weight:700}
 tr.pos.win>td{background:rgba(var(--buyrgb),.09)}tr.pos.lose>td{background:rgba(var(--sellrgb),.09)}tr.pos.win>td:first-child{box-shadow:inset 5px 0 0 var(--buy)}tr.pos.lose>td:first-child{box-shadow:inset 5px 0 0 var(--sell)}
 .lt{display:inline-block;padding:1px 6px;border-radius:5px;font-weight:800;font-size:14px}.lt.u{color:var(--buy)}.lt.d{color:var(--sell)}
@@ -142,6 +149,7 @@ tr.pos.win>td{background:rgba(var(--buyrgb),.09)}tr.pos.lose>td{background:rgba(
 <script>function themeLabel(){document.getElementById('themeBtn').textContent=document.documentElement.dataset.theme==='dark'?'☀ Light page':'☾ Dark page'}
 function toggleTheme(){const t=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=t;localStorage.setItem('theme',t);themeLabel()}themeLabel()</script>
 <div class="acct" id="acct" style="display:none"></div>
+<div id="bestbar" style="display:none"></div>
 <nav id="nav"></nav>
 <div class="modal" id="modal"><div class="ticket" id="ticket"></div></div><aside id="cpanel"></aside><main id="main"><div class="empty">Loading… the first analysis can take 2 to 4 minutes after starting.</div></main>
 <script id="data" type="application/json">__DATA__</script>
@@ -446,6 +454,32 @@ async function autoStart(c){const n=prompt('Auto Trade: how many trades may it m
  try{await api('/api/autotrade',{cat:c,on:true,max_trades:+n,max_loss:+l,profit_target:+p,mode,confirm:mode==='real'});pollTrades()}catch(e){alert(e.message)}}
 async function autoStop(c){const x=confirm('Stop Auto Trade.\n\nOK = stop AND exit its open trade now\nCancel = stop picking new trades, keep the open one');
  try{await api('/api/autotrade',{cat:c,on:false,exit_open:x});pollTrades()}catch(e){alert(e.message)}}
+const BEST_CATS=[['stocks','Stocks'],['indexopt','Index options'],['options','Stock options'],['commodities','Commodities'],['comopt','Commodity options'],['futures','Futures']];
+function bestCats(){return [...document.querySelectorAll('#bestbar input.bc:checked')].map(x=>x.value)}
+function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){el.style.display='none';return}el.style.display='block';
+ const B=TR.best||{},on=!!B.on;
+ if(!document.getElementById('bestForm')){const saved=B.cats&&B.cats.length?B.cats:['stocks','indexopt','comopt'];
+  el.innerHTML=`<div class="bestp" id="bestP"><div class="hd" id="bestForm"><b class="t">⚡ Auto buy best picks</b>
+  <span class="sub">Tick where it may invest. It ranks by how SURE the model is (win chance + confidence), then by return, and buys the top picks with part of your budget, then sells on its own.</span></div>
+  <div class="hd" style="margin-top:6px">${BEST_CATS.map(([v,n])=>`<label class="ck"><input type="checkbox" class="bc" value="${v}" ${saved.includes(v)?'checked':''} onchange="bestCatsChanged()">${n}</label>`).join('')}
+  <span>Budget ₹ <input type="number" id="bestBudget" value="${Math.round(B.budget||TR.account.paper_balance||0)}"></span>
+  <span>Use <input type="number" id="bestPct" value="${B.use_pct||50}" style="width:60px">%</span>
+  <span>Buy top <select id="bestPicks"><option value="1">1</option><option value="2" ${B.picks===2?'selected':''}>2</option></select></span>
+  <span id="bestBtn"></span></div><div id="bestRun"></div><div id="bestRank"></div></div>`}
+ document.getElementById('bestP').classList.toggle('on',on);
+ document.getElementById('bestBtn').innerHTML=on?`<button class="btn danger" onclick="bestStop()">■ Stop Auto buy</button>`:`<button class="btn primary" onclick="bestStart()">▶ Start Auto buy</button>`;
+ const n=B.net||0;
+ document.getElementById('bestRun').innerHTML=on||B.status?`<div class="sub" style="margin-top:6px">${on?`<b>ON</b> <span class="mode ${B.mode}">${(B.mode||'').toUpperCase()}</span> · ₹${num(B.money,0)} in use (${num(B.use_pct,0)}% of ₹${num(B.budget,0)}) on top ${B.picks} · trades ${B.entered||0}/${B.max_trades} · P&L <b class="${n>0?'up':n<0?'down':''}">${inr(n)}</b> · stops at <span class="down">−₹${num(B.max_loss,0)}</span> or <span class="up">+₹${num(B.profit_target,0)}</span> · `:'Last run: '}${esc(B.status||'')}</div>${(B.trades||[]).map(t=>`<div class="sub">${esc(t.symbol)} · ${esc(t.state)}${t.net!=null?' · '+inr(t.net):''}${t.why?' · '+esc(t.why):''}</div>`).join('')}`:'';
+ const cats=bestCats(),R=(B.ranking||[]).filter(p=>cats.includes(p.cat)).slice(0,6);
+ document.getElementById('bestRank').innerHTML=R.length?`<table><tr><th>#</th><th>Tab</th><th>Pick</th><th class="n">Sure</th><th class="n">Win · confidence</th><th class="n">Return / ${'lot'}</th><th class="n">Money / lot</th><th class="n">Expected / lot</th></tr>${R.map((p,i)=>`<tr><td>${i+1}${i<(+document.getElementById('bestPicks').value)?' ★':''}</td><td>${esc(p.tab)}</td><td><span class="act ${p.side}">${p.side}</span> ${esc(p.symbol)}</td><td class="n sure ${p.sure>=65?'up':''}">${p.sure}%</td><td class="n">${p.win}% · ${p.confidence}%</td><td class="n up">${num(p.return_pct,1)}%</td><td class="n">₹${num(p.need,0)} <span class="sub">/${p.unit}</span></td><td class="n up">+₹${num(p.expected,0)}</td></tr>`).join('')}</table>`:`<div class="sub" style="margin-top:6px">No pick is good enough in the ticked tabs right now (needs BUY/SELL, 50%+ win chance and a positive expected profit).</div>`}
+async function bestCatsChanged(){drawBest();if(!(TR.best||{}).on){try{await api('/api/bestbuy',{on:false,cats:bestCats()});pollTrades()}catch(e){}}}
+async function bestStart(){const cats=bestCats(),bud=+document.getElementById('bestBudget').value,pct=+document.getElementById('bestPct').value,picks=+document.getElementById('bestPicks').value;
+ if(!cats.length)return alert('Tick at least one tab to invest in.');
+ let mode='paper';if(TR.account.allow_live){mode=confirm('Real trading is ON.\n\nOK = Auto buy with REAL money\nCancel = paper only')?'real':'paper'}
+ if(!confirm(`${mode==='real'?'REAL MONEY. ':''}Auto buy: ₹${num(bud*pct/100,0)} (${pct}% of ₹${num(bud,0)}) on the top ${picks} pick${picks>1?'s':''} from ${cats.length} tab${cats.length>1?'s':''}. It buys and sells on its own (profit booking, smart stop, day rules). Start?`))return;
+ try{await api('/api/bestbuy',{on:true,cats,budget:bud,use_pct:pct,picks,mode,confirm:mode==='real'});pollTrades()}catch(e){alert(e.message)}}
+async function bestStop(){const x=confirm('Stop Auto buy.\n\nOK = stop AND exit its open trades now\nCancel = stop buying, keep the open trades (they still exit on their own rules)');
+ try{await api('/api/bestbuy',{on:false,exit_open:x});pollTrades()}catch(e){alert(e.message)}}
 const DOPEN={};
 const qTip=q=>q?`From Angel One: ${q.source||''} ${q.price??''} at ${q.quoted_at||''}${q.bid!=null||q.ask!=null?' · bid '+(q.bid??'–')+' / ask '+(q.ask??'–'):''}${q.ltp?' · last trade '+q.ltp+(q.last_trade?' at '+q.last_trade:''):''}${q.order_id?' · order '+q.order_id:''}${q.corrected?' · corrected: '+q.corrected:''}`:'';
 function dayTrades(d,m){const x=d[m];const lbl=m==='paper'?'PAPER trades':'REAL trades';
@@ -482,7 +516,7 @@ async function sw(field,on,el){if(field==='allow_live'&&on&&!confirm('Turn ON re
  try{await api('/api/switches',{[field]:on});await pollTrades();draw()}catch(e){alert(e.message);el.checked=!on}}
 const csig=()=>((TR&&TR.open)||[]).filter(t=>t.claude_full||t.state==='ARMED').map(t=>t.id+t.state).join();
 async function pollTrades(){if(!LIVE)return;try{const prev=TR&&TR.account.allow_live,ps=csig();TR=await (await fetch('/api/trades',{cache:'no-store'})).json();if(D&&(prev!==TR.account.allow_live||ps!==csig()))draw();else drawTrades();drawBots()}catch(e){}}
-function drawTrades(){if(!TR)return;drawDaily();drawCPanel();const A=TR.account,S=TR.stats;const el=document.getElementById('acct');el.style.display='flex';
+function drawTrades(){if(!TR)return;drawDaily();drawCPanel();drawBest();const A=TR.account,S=TR.stats;const el=document.getElementById('acct');el.style.display='flex';
  el.innerHTML=`<span>Paper balance <b>${inr(A.paper_balance)}</b></span><span>Real funds <b>${A.funds&&A.funds.available!=null?inr(A.funds.available):'–'}</b></span>
  <span title="After brokerage, STT, exchange fees, SEBI fee, stamp duty and GST. See the Daily P&L tab.">Today net: paper <b class="${(A.today_net||{}).paper>=0?'up':'down'}">${inr((A.today_net||{}).paper)}</b> · real <b class="${(A.today_net||{}).real>=0?'up':'down'}">${inr((A.today_net||{}).real)}</b> (stop at -${inr(A.daily_max_loss)})</span>
  <label class="sw red" title="Real orders with real money"><input type="checkbox" ${A.allow_live?'checked':''} onchange="sw('allow_live',this.checked,this)"><i></i>Real trading <b>${A.allow_live?'ON':'off'}</b></label>
