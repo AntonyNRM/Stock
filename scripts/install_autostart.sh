@@ -9,6 +9,11 @@
 #   Keep the Mac awake while the dashboard runs (default):   ./scripts/install_autostart.sh --awake
 #   Logs:       logs/server.out  and  logs/server.log
 set -e
+if [ "$(id -u)" == "0" ]; then
+  echo "Please run this WITHOUT sudo:  ./scripts/install_autostart.sh $*"
+  echo "(If you already ran it with sudo, first run:  sudo chown -R \"\$(logname)\":staff ~/Library/LaunchAgents .)"
+  exit 1
+fi
 cd "$(dirname "$0")/.."
 DIR="$(pwd)"
 LABEL="com.stocksignals.dashboard"
@@ -54,9 +59,25 @@ cat > "$PLIST" <<PLIST
 </dict></plist>
 PLIST
 
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-launchctl kickstart "gui/$(id -u)/$LABEL" 2>/dev/null || true
+plutil -lint "$PLIST" >/dev/null || { echo "The settings file $PLIST is broken. Please send me this output."; exit 1; }
+DOMAIN="gui/$(id -u)"
+# Unload the old copy and WAIT until macOS has really removed it (bootstrapping too early gives "5: Input/output error")
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+for i in $(seq 1 20); do launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break; sleep 0.5; done
+OK=""
+for i in 1 2 3; do
+  if launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null; then OK=1; break; fi
+  sleep 2
+done
+if [ -z "$OK" ] && launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then OK=1; fi     # already loaded: fine
+if [ -z "$OK" ]; then
+  launchctl load -w "$PLIST" 2>/dev/null && OK=1                                     # older way, still works
+fi
+if [ -z "$OK" ]; then
+  echo "macOS would not load the background service. Try: log out and in again (or restart), then run this again."
+  exit 1
+fi
+launchctl kickstart -k "$DOMAIN/$LABEL" 2>/dev/null || true
 if [ -f data/.no_login_start ]; then
   echo "Installed. The dashboard is running now, but will NOT start at login. Use ./start.sh and ./stop.sh."
 else
