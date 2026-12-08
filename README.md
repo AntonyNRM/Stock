@@ -230,6 +230,8 @@ It is refreshed every 30 seconds through `/api/estimates`. See `trader/strategy/
    It switches on every trading day at the start time (when the ticked market is open) and off at the stop time.
    Weekends are skipped; add NSE holidays to `trading.market_holidays` in `config/settings.yaml`.
 5. Angel login is renewed automatically each morning (TOTP from `.env`).
+6. At login the browser opens http://localhost:8000 by itself once the dashboard answers (off: `--browser-off`).
+   The scan starts right away, and the ⏰ schedule and Auto buy settings are kept in `data/trades/trades.json`.
 4. Run in this Terminal window instead: `./start.sh --here` (Ctrl+C stops it)
 
 On an 8 GB Mac the Local engine runs in low-power mode (`local_ai.low_power`): one LLM in memory at a time, the second LLM only to confirm an exit, the same trade re-checked at most every 3 minutes, FinBERT/Chronos limited to 2 CPU cores.

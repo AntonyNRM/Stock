@@ -459,14 +459,14 @@ const BEST_CATS=[['stocks','Stocks'],['indexopt','Index options'],['options','St
 function bestCats(){return [...document.querySelectorAll('#bestbar input.bc:checked')].map(x=>x.value)}
 function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){el.style.display='none';return}el.style.display='block';
  const B=TR.best||{},on=!!B.on;
- if(!document.getElementById('bestForm')){const saved=B.cats&&B.cats.length?B.cats:['stocks','indexopt','comopt'];
+ if(!document.getElementById('bestForm')){const saved=B.cats&&B.cats.length?B.cats:((B.schedule||{}).cats||['stocks','indexopt','comopt']);
   el.innerHTML=`<div class="bestp" id="bestP"><div class="hd" id="bestForm"><b class="t">⚡ Auto buy best picks</b>
   <span class="sub">Tick where it may invest. It ranks by how SURE the model is (win chance + confidence), then by return, and buys the top picks with part of your budget, then sells on its own.</span></div>
   <div class="hd" style="margin-top:6px">${BEST_CATS.map(([v,n])=>`<label class="ck"><input type="checkbox" class="bc" value="${v}" ${saved.includes(v)?'checked':''} onchange="bestCatsChanged()">${n}</label>`).join('')}
-  <span>Budget ₹ <input type="number" id="bestBudget" value="${Math.round(B.budget||TR.account.paper_balance||0)}"></span>
-  <span>Use <input type="number" id="bestPct" value="${B.use_pct||50}" style="width:60px">%</span>
-  <span>Buy top <select id="bestPicks"><option value="1">1</option><option value="2" ${B.picks===2?'selected':''}>2</option></select></span>
-  <span>Mode <select id="bestMode" title="Paper = practice money. Real = real orders on Angel One (needs the Real trading switch ON and your confirmation)" onchange="drawBest()"><option value="paper">Paper</option><option value="real" ${B.mode==='real'?'selected':''}>Real</option></select></span>
+  <span>Budget ₹ <input type="number" id="bestBudget" value="${Math.round(B.budget||(B.schedule||{}).budget||TR.account.paper_balance||0)}" onchange="bestSchedReapply()"></span>
+  <span>Use <input type="number" id="bestPct" value="${B.use_pct||(B.schedule||{}).use_pct||50}" style="width:60px" onchange="bestSchedReapply()">%</span>
+  <span>Buy top <select id="bestPicks" onchange="bestSchedReapply()"><option value="1">1</option><option value="2" ${(B.picks||(B.schedule||{}).picks)===2?'selected':''}>2</option></select></span>
+  <span>Mode <select id="bestMode" title="Paper = practice money. Real = real orders on Angel One (needs the Real trading switch ON and your confirmation)" onchange="drawBest();bestSchedReapply()"><option value="paper">Paper</option><option value="real" ${(B.mode||(B.schedule||{}).mode)==='real'?'selected':''}>Real</option></select></span>
   <span id="bestBtn"></span></div>
   <div class="hd" style="margin-top:6px"><label class="ck" title="Starts Auto buy by itself at the start time on every trading day (Mon-Fri, when the ticked markets are open) and stops it at the stop time. Uses the boxes, budget, % and mode above."><input type="checkbox" id="bestSched" ${(B.schedule||{}).on?'checked':''} onchange="bestSchedule(this)"> ⏰ Run by itself every trading day</label>
   <span>from <input type="time" id="bestStartT" value="${(B.schedule||{}).start||'09:15'}" onchange="bestSchedReapply()"> to <input type="time" id="bestStopT" value="${(B.schedule||{}).stop||'23:00'}" onchange="bestSchedReapply()"></span>
@@ -486,7 +486,8 @@ async function bestSchedule(el){const p=bestSchedPayload(el.checked);
    if(!confirm(`REAL MONEY every trading day ${p.start}-${p.stop}: Auto buy will place real orders on Angel One by itself. Start the schedule?`)){el.checked=false;return}p.confirm=true}}
  try{await api('/api/bestbuy',{schedule:p});pollTrades()}catch(e){el.checked=!el.checked;alert(e.message)}}
 async function bestSchedReapply(){const el=document.getElementById('bestSched');if(el&&el.checked)await bestSchedule(el)}
-async function bestCatsChanged(){drawBest();if(!(TR.best||{}).on){try{await api('/api/bestbuy',{on:false,cats:bestCats()});pollTrades()}catch(e){}}}
+async function bestCatsChanged(){drawBest();if(!(TR.best||{}).on){try{await api('/api/bestbuy',{on:false,cats:bestCats()});pollTrades()}catch(e){}}
+ if(bestCats().length)bestSchedReapply()}
 async function bestStart(){const cats=bestCats(),bud=+document.getElementById('bestBudget').value,pct=+document.getElementById('bestPct').value,picks=+document.getElementById('bestPicks').value;
  if(!cats.length)return alert('Tick at least one tab to invest in.');
  const mode=document.getElementById('bestMode').value;
