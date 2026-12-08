@@ -65,8 +65,59 @@ def book_of(q: dict) -> dict:
         ltp = float(q.get("ltp") or 0) or None
     except (TypeError, ValueError):
         ltp = None
+    def qty(side):
+        tot = 0.0
+        for lvl in ((q.get("depth") or {}).get(side) or []):
+            try:
+                if float(lvl.get("price") or 0) > 0:
+                    tot += float(lvl.get("quantity") or 0)
+            except (TypeError, ValueError):
+                pass
+        return tot
+    try:
+        oi = float(q.get("opnInterest") or 0)
+    except (TypeError, ValueError):
+        oi = 0.0
     return {"bid": best("buy"), "ask": best("sell"), "last_trade_ts": ltt, "volume": vol, "ltp": ltp,
+            "bid_qty": qty("buy"), "ask_qty": qty("sell"), "oi": oi, "has_depth": "depth" in q,
             "fetched": q.get("_ts") or time.time()}
+
+
+def liquidity_of(bk: dict | None, side: str, qty: float, kind: str = "stock", exiting: bool = False) -> dict:
+    """Can `qty` units be bought / sold right now without chasing the price?
+
+    Entering a BUY (or exiting a SELL) takes the sellers (ask side); entering a SELL (or exiting a BUY) takes the buyers.
+    Returns ok (False = do not trade), score 0-100, fill_qty (what the best 5 levels hold) and the reason in words."""
+    if not bk or not bk.get("has_depth"):
+        return {"ok": True, "known": False, "score": 60, "fill_qty": None, "why": "liquidity not checked yet (no order book)"}
+    takes_ask = (side == "BUY") != exiting
+    other = "sellers" if takes_ask else "buyers"
+    px = bk.get("ask") if takes_ask else bk.get("bid")
+    avail = float(bk.get("ask_qty") if takes_ask else bk.get("bid_qty") or 0)
+    bid, ask, vol = bk.get("bid"), bk.get("ask"), float(bk.get("volume") or 0)
+    spread = (ask - bid) / ask * 100 if bid and ask else None
+    max_spread = 5.0 if kind in ("option_buy", "option_sell") else 1.0
+    if not px or avail <= 0:
+        return {"ok": False, "known": True, "score": 0, "fill_qty": 0, "spread_pct": spread,
+                "why": f"no {other} in the order book"}
+    if vol <= 0 and not exiting:
+        return {"ok": False, "known": True, "score": 5, "fill_qty": avail, "spread_pct": spread, "why": "no trades today"}
+    if spread is not None and spread > max_spread * (2 if exiting else 1):
+        return {"ok": False, "known": True, "score": 10, "fill_qty": avail, "spread_pct": round(spread, 2),
+                "why": f"bid/ask spread {spread:.1f}% (max {max_spread * (2 if exiting else 1):.0f}%)"}
+    score = 100.0
+    if spread is not None:
+        score -= min(50.0, spread / max_spread * 50)
+    if qty and avail < qty * 2:
+        score -= 30 if avail >= qty else 45
+    if vol and qty and vol < qty * 20:
+        score -= 15
+    why = (f"{int(avail):,} available from {other} at the best 5 prices"
+           + (f", spread {spread:.2f}%" if spread is not None else "") + (f", {int(vol):,} traded today" if vol else ""))
+    if qty and avail < qty:
+        why = f"only {int(avail):,} of {int(qty):,} available from {other} at the best 5 prices" + why[why.index(" at the best 5 prices") + 21:]
+    return {"ok": True, "known": True, "score": round(max(0.0, score)), "fill_qty": avail,
+            "spread_pct": round(spread, 2) if spread is not None else None, "why": why}
 
 
 def angel_stamp(price: float, what: str, bk: dict) -> dict:
@@ -432,6 +483,14 @@ class TradeManager:
             pass
         return self._ltp(exchange, token), {}
 
+    def _book_cached(self, exchange: str, token: str, max_age: float = 120.0) -> dict | None:
+        """Latest order book for a contract we may not hold yet (stream / live-quote cache), no new API call."""
+        feed = getattr(self, "feed", None)
+        q = feed.fresh(exchange, str(token), max_age) if feed is not None else None
+        if q:
+            return book_of(q)
+        return self.book.get(f"{exchange}:{token}")
+
     def _ltp(self, exchange: str, token: str) -> float | None:
         c = self.get_client()
         if not c:
@@ -776,14 +835,18 @@ class TradeManager:
                 if e and (e.get("win_prob", 0) < 50 or e.get("expected", 0) <= 0):
                     continue
                 units = (r.get("units") or o.get("lot") or 1) if o.get("kind") != "stock" else (r.get("qty") or 1)
+                liq = liquidity_of(self._book_cached(o.get("exchange") or "NSE", o["token"]), o.get("side") or r["action"],
+                                   units, o.get("kind", "stock"))
+                if not liq["ok"]:
+                    continue
                 need = r["entry"] * units if o.get("kind") in ("stock", "option_buy") else (r.get("margin_approx") or r["entry"] * units * 0.2)
                 if cash and need > cash:
                     continue
-                key = (e.get("expected", 0) if e else 0) * (r.get("confidence") or 0)
+                key = (e.get("expected", 0) if e else 0) * (r.get("confidence") or 0) * (0.6 + 0.4 * liq["score"] / 100)
                 if best is None or key > best_key:
                     best, best_key = r, key
         if not best:
-            b["status"] = "no trade good enough right now (needs a BUY/SELL signal, 50%+ win chance, positive expected profit, affordable)"
+            b["status"] = "no trade good enough right now (needs a BUY/SELL signal, 50%+ win chance, positive expected profit, affordable, buyers and sellers in the order book)"
             return None
         e = best.get("est") or {}
         return best, f"confidence {best.get('confidence')}%, win chance {e.get('win_prob', '–')}%, expected {e.get('expected', 0):+,} per lot"
@@ -822,14 +885,21 @@ class TradeManager:
                         need, units, word = self._need(r)
                     except (TypeError, ValueError):
                         continue
+                    units_q = 1 if o.get("kind") == "stock" else units
+                    liq = liquidity_of(self._book_cached(o.get("exchange") or "NSE", o["token"]), o.get("side") or r["action"],
+                                       units_q, o.get("kind", "stock"))
+                    if not liq["ok"]:
+                        continue
                     per = exp if o.get("kind") != "stock" else exp / max(1, r.get("qty") or 1)   # stock est is for row qty
                     ret = per / need * 100 if need else 0
                     sure = round((win + conf) / 2)
-                    score = round(sure * (1 + min(max(ret, 0), 20) / 40), 1)          # sureness first, return adds up to +50%
+                    score = round(sure * (1 + min(max(ret, 0), 20) / 40) * (0.6 + 0.4 * liq["score"] / 100), 1)
+                    # sureness first, return adds up to +50%, a thin order book takes up to 40% off
                     out.append({"cat": cat, "tab": self.BOT_NAMES.get(cat, cat), "key": r.get("key"), "symbol": o["symbol"],
                                 "token": o["token"], "side": o.get("side") or r["action"], "what": r.get("what"),
                                 "sure": sure, "win": win, "confidence": conf, "return_pct": round(ret, 2),
                                 "expected": round(per), "need": round(need), "unit": word, "score": score,
+                                "liquidity": liq["score"], "liq_why": liq["why"], "fill_qty": liq["fill_qty"], "units": units_q,
                                 "exchange": o.get("exchange"), "row": r})
         out.sort(key=lambda x: (-x["score"], -x["sure"]))
         return out[:limit]
@@ -920,6 +990,11 @@ class TradeManager:
             if not self._exchange_open("MCX" if p["cat"] in ("commodities", "comopt") else (p.get("exchange") or "NSE")):
                 continue
             n = int(share // p["need"]) if p["need"] else 0
+            if p.get("fill_qty"):                                  # never take more than half of what the book holds
+                n = min(n, int(p["fill_qty"] * 0.5 // max(1, p["units"])))
+                if n < 1:
+                    self._bot_note(b, f"Skipped {p['symbol']} for now: order book too thin ({p['liq_why']})")
+                    continue
             if n < 1:
                 continue
             row, o = p["row"], p["row"]["order"]
@@ -939,7 +1014,7 @@ class TradeManager:
                 continue
             self._bot_note(b, f"Picked #{st['entered'] + st['waiting'] + 1}: {p['side']} {p['symbol']} ({p['tab']}) × {n} {p['unit']}"
                               f"{'s' if n > 1 else ''} ≈ ₹{n * p['need']:,.0f}: {p['sure']}% sure (win {p['win']}%, "
-                              f"confidence {p['confidence']}%), return ≈ {p['return_pct']:.1f}% per {p['unit']}")
+                              f"confidence {p['confidence']}%), return ≈ {p['return_pct']:.1f}% per {p['unit']}; liquidity {p['liquidity']}/100: {p['liq_why']}")
             b["status"] = f"picked {p['symbol']}: waiting for the right entry"
             return
         b["status"] = ("no pick good enough or affordable right now (needs BUY/SELL, 50%+ win chance, positive expected "
@@ -1203,6 +1278,34 @@ class TradeManager:
                 return
             req["qty"] = req["lots"] = n
             t["qty"] = n * unit
+        # liquidity first: is anyone on the other side, and how much can we take without chasing?
+        _l, fbk = self._quote_book(t["exchange"], t["token"])
+        o = req.get("order") or {}
+        unit = 1 if o.get("kind", "stock") in ("stock", "holding") else int(o.get("lot") or 1)
+        liq = liquidity_of(fbk, t["side"], t["qty"], o.get("kind", "stock"))
+        t["liquidity"] = liq
+        if not liq["ok"]:
+            t.setdefault("liq_bad_since", time.time())
+            waited = time.time() - t["liq_bad_since"]
+            if waited > 600:
+                t["state"] = "CANCELLED"
+                self._note(t, f"Auto order cancelled: no liquidity for 10 minutes ({liq['why']})")
+                return
+            if not t.get("liq_noted"):
+                self._note(t, f"Not entering yet: {liq['why']}. Waiting for buyers and sellers (cancels after 10 min).")
+                t["liq_noted"] = True
+            t["watch"] = {"status": f"waiting for liquidity: {liq['why']}", "reasons": [why]}
+            return
+        t.pop("liq_bad_since", None)
+        if liq.get("fill_qty") and liq["fill_qty"] < t["qty"]:
+            n = int(liq["fill_qty"] // unit)
+            if n < 1:
+                t["watch"] = {"status": f"waiting for liquidity: {liq['why']}", "reasons": [why]}
+                return
+            self._note(t, f"Order book is thin ({liq['why']}): entering {n * unit} instead of {t['qty']}")
+            req["qty"] = req["lots"] = n
+            t["qty"] = n * unit
+        why = f"{why}; liquidity {liq['score']}/100 ({liq['why']})" if liq.get("known") else why
         tick = float((req.get("order") or {}).get("tick") or 0.05)
         req["price"] = round_tick(price * (1 + 0.001 if t["side"] == "BUY" else 1 - 0.001), tick, up=(t["side"] == "BUY"))
         try:
@@ -1631,6 +1734,12 @@ class TradeManager:
             self._exit(t, why, ltp)
             return
 
+        # 3c) exit liquidity: can this position still be sold (or bought back) at a fair price?
+        why = self._exit_liquidity(t)
+        if why:
+            self._exit(t, why, ltp)
+            return
+
         # 4) intraday square-off before the exchange closes
         now = now_ist().time()
         close_at = dtime(23, 15) if t["exchange"] == "MCX" else dtime(15, 15)
@@ -1744,11 +1853,14 @@ class TradeManager:
         if not below:
             t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]
                           + ([t["book_why"]] if t.get("book_why") else [])
+                          + ([t["liq_why"]] if t.get("liq_why") else [])
                           + ([t.pop("hold_why")] if t.get("hold_why") else [])}
             return
         verdict, reasons = self._diagnose(t)
         if t.get("book_why"):
             reasons = list(reasons) + [t["book_why"]]
+        if t.get("liq_why"):
+            reasons = list(reasons) + [t["liq_why"]]
         t["watch"] = {"status": f"WATCHING: {verdict}", "reasons": reasons,
                       "since": t.get("watch", {}).get("since") or now_ist().strftime("%H:%M")}
         if verdict == "REAL BAD NEWS" and t.get("exit_on_bad_news"):
@@ -1780,6 +1892,26 @@ class TradeManager:
     def live_inputs(self, key: str | None, direction: int, category: str | None = None) -> dict:
         return {"vix": self.vix, "nifty_change": self.market_change, "news_score": self._news_now(key),
                 "direction": direction, "follows_market": category != "commodity"}
+
+    def _exit_liquidity(self, t: dict) -> str | None:
+        """Watch the side we must exit into. If buyers (or sellers, for a short) are drying up while an automated
+        trade is in profit, take the profit while it can still be filled. Otherwise just say so on the row."""
+        liq = liquidity_of(t.get("book"), t["side"], t["qty"], t["kind"], exiting=True)
+        t["exit_liq"] = liq
+        t.pop("liq_why", None)
+        if not liq.get("known"):
+            return None
+        thin = (not liq["ok"]) or (liq.get("fill_qty") is not None and liq["fill_qty"] < t["qty"])
+        t["liq_thin_n"] = (t.get("liq_thin_n") or 0) + 1 if thin else 0
+        if not thin:
+            return None
+        side_word = "buyers" if t["side"] == "BUY" else "sellers"
+        t["liq_why"] = f"Exit liquidity is thin: {liq['why']}. Exits may fill slowly or in parts."
+        if self._automated(t) and t["liq_thin_n"] >= int(self.cfg.get("liquidity_exit_ticks", 10)) \
+                and (t.get("net_pnl") or 0) > 0 and (liq.get("fill_qty") or 0) > 0:
+            return (f"liquidity drying up ({liq['why']}): took the profit while {side_word} are still there, "
+                    "instead of risking being stuck in the trade")
+        return None
 
     def _automated(self, t: dict) -> bool:
         """Placed or managed by the app: Auto Trade, Auto/Claude buy-sell, Claude SL/exit."""

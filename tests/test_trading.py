@@ -18,7 +18,10 @@ class FakeBroker:
         for ex, toks in ex_tokens.items():
             for t in toks:
                 ltp = 25000 if t == "99926000" else getattr(self, "vix", 14.0) if t == "99926017" else self.price
-                out.append({"symbolToken": t, "ltp": ltp, "percentChange": getattr(self, "mc", -0.1)})
+                q = {"symbolToken": t, "ltp": ltp, "percentChange": getattr(self, "mc", -0.1)}
+                if getattr(self, "depth", None) and t not in ("99926000", "99926017"):
+                    q |= {"depth": self.depth, "tradeVolume": getattr(self, "volume", 100000)}
+                out.append(q)
         return out
 
     def funds(self):
@@ -884,3 +887,56 @@ def test_auto_buy_best_ranks_by_sureness_and_splits_half_the_budget(tmp_path, mo
     assert snap["on"] and snap["money"] == 50000 and snap["ranking"][0]["symbol"] == "NIFTY09DEC2625000CE"
     tm.best_buy({"on": False, "exit_open": True})
     assert not tm.snapshot()["best"]["on"]
+
+
+
+def _depth(bid, bq, ask, aq):
+    return {"buy": [{"price": bid, "quantity": bq}] if bid else [], "sell": [{"price": ask, "quantity": aq}] if ask else []}
+
+
+def test_liquidity_check_reads_the_order_book():
+    bk = M.book_of({"ltp": 100, "tradeVolume": 5000, "depth": _depth(99.9, 400, 100.1, 0)})
+    assert not M.liquidity_of(bk, "BUY", 100)["ok"] and "no sellers" in M.liquidity_of(bk, "BUY", 100)["why"]
+    bk = M.book_of({"ltp": 100, "tradeVolume": 5000, "depth": _depth(99.9, 400, 100.1, 60)})
+    l = M.liquidity_of(bk, "BUY", 100)
+    assert l["ok"] and l["fill_qty"] == 60 and "only 60 of 100" in l["why"]
+    wide = M.book_of({"ltp": 100, "tradeVolume": 5000, "depth": _depth(90, 400, 100, 400)})
+    assert not M.liquidity_of(wide, "BUY", 10, "option_buy")["ok"]            # 10% spread
+    assert M.liquidity_of(None, "BUY", 10)["ok"]                               # no book data: not blocked
+
+
+def test_auto_order_waits_for_sellers_and_sizes_to_the_book(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    b.depth = _depth(99.95, 500, None, 0)                                        # nobody selling
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 100, "entry_mode": "auto", "price": 100,
+                  "target": 106, "stop": 97, "max_loss_pct": 5})
+    tm.tick(); tm.tick()
+    assert t["state"] == "ARMED" and "waiting for liquidity" in t["watch"]["status"] and "no sellers" in t["watch"]["status"]
+    b.depth = _depth(99.95, 500, 100.0, 40)                                      # only 40 shares offered
+    tm.tick()
+    assert t["state"] == "FIRED"
+    new = next(x for x in tm.state["trades"] if x["id"] == t["fired_id"])
+    assert new["qty"] == 40 and "thin" in " ".join(x["msg"] for x in t["log"])
+
+
+def test_best_picks_skip_contracts_without_sellers(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    tm.book["NFO:n1"] = M.book_of({"ltp": 100, "tradeVolume": 900, "depth": _depth(98, 500, None, 0)})
+    assert [p["symbol"] for p in tm.best_picks(["stocks", "indexopt"])] == ["RELIANCE-EQ"]
+    tm.book["NFO:n1"] = M.book_of({"ltp": 100, "tradeVolume": 90000, "depth": _depth(99.5, 5000, 100, 5000)})
+    p = tm.best_picks(["indexopt"])[0]
+    assert p["liquidity"] > 80 and "5,000 available from sellers" in p["liq_why"]
+
+
+def test_auto_trade_takes_profit_when_buyers_dry_up(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    b.depth = _depth(99.95, 5000, 100.0, 5000)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 100, "price": 100, "max_loss_pct": 10,
+                  "target": 120, "stop": 95})
+    t["auto_from"] = "auto"
+    b.price = 102; b.depth = _depth(101.9, 30, 102.0, 5000)                       # only 30 shares wanted by buyers
+    for _ in range(9):
+        tm.tick()
+    assert t["state"] == "OPEN" and "Exit liquidity is thin" in " ".join(t["watch"]["reasons"])
+    tm.tick()
+    assert t["state"] == "CLOSED" and t["exit_reason"].startswith("liquidity drying up")
