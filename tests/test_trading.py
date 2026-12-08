@@ -1067,3 +1067,25 @@ def test_protective_stop_order_rests_at_angel_for_real_auto_trades(tmp_path, mon
     o = b.orders[t["sl_order_id"]]; o["status"] = "complete"; o["averageprice"] = 96.9
     tm.tick()
     assert t["state"] == "CLOSED" and t["exit_price"] == 96.9 and "protective stop at Angel" in t["exit_reason"]
+
+
+def test_auto_picks_need_quality_and_never_chase(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    row = _best_payload()["recommendations"]["index_options_buy"][0]
+    o = row["order"]
+    assert tm._bot_quality(row, o, 71) is None
+    assert "confidence" in tm._bot_quality(dict(row, confidence=25), o, 71)
+    assert "sure" in tm._bot_quality(row, o, 42)
+    tm.market_change = -0.8
+    assert "Nifty is down" in tm._bot_quality(row, o, 71)                 # a call on a falling market
+    tm.market_change = 0.1
+    monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 14, 41, tzinfo=M.IST))
+    assert "too late" in tm._bot_quality(row, o, 71)
+    monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 11, 0, tzinfo=M.IST))
+
+
+def test_bot_orders_do_not_chase_a_jump(tmp_path, monkeypatch):
+    tm, b, a, clk, _ = _armed(tmp_path, monkeypatch, req_extra={"bot": "stocks:x"})
+    for px in (100.5, 101.0, 101.6, 102.2):
+        b.price = px; tm.tick(); clk.t += 70
+    assert a["state"] == "ARMED" and "does not chase" in a["watch"]["status"]

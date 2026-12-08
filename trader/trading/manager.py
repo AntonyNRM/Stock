@@ -878,7 +878,8 @@ class TradeManager:
                     continue
                 if (r.get("key"), self._direction_of(o.get("kind", "stock"), o["symbol"], o.get("side") or r["action"])) in blocked:
                     continue
-                if not self._near_expiry_ok(o, ((e.get("win_prob") or 0) + (r.get("confidence") or 0)) / 2)[0]:
+                sure_r = ((e.get("win_prob") or 0) + (r.get("confidence") or 0)) / 2
+                if not self._near_expiry_ok(o, sure_r)[0] or self._bot_quality(r, o, sure_r):
                     continue
                 n_sh = None
                 if o.get("kind") == "stock":
@@ -1086,6 +1087,40 @@ class TradeManager:
             return False, f"expires in {days:.1f} days and the model is only {sure:.0f}% sure (needs {need:.0f}%)"
         return True, ""
 
+    def _bot_quality(self, row: dict, o: dict, sure: float) -> str | None:
+        """Why this pick is not good enough for an automatic trade (None = OK). Added after the 8 Dec losses:
+        weak picks (25-45% confidence), calls on a falling market, and late buys locked in by the 3:15 square-off."""
+        conf = float(row.get("confidence") or 0)
+        if conf < float(self.cfg.get("bot_min_confidence", 55)):
+            return f"signal confidence {conf:.0f}% is below {self.cfg.get('bot_min_confidence', 55)}%"
+        if sure < float(self.cfg.get("bot_min_sure", 60)):
+            return f"only {sure:.0f}% sure (needs {self.cfg.get('bot_min_sure', 60)}%)"
+        ex = o.get("exchange") or "NSE"
+        last = self.cfg.get("bot_last_entry_mcx", "22:30") if ex == "MCX" else self.cfg.get("bot_last_entry", "14:30")
+        if now_ist().strftime("%H:%M") >= str(last):
+            return f"too late in the day for a new auto trade (after {last}; the square-off would lock in any loss)"
+        mc, lim = self.market_change, float(self.cfg.get("bot_trend_filter_pct", 0.3))
+        if mc is not None and lim and ex != "MCX":
+            d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), o.get("side") or row.get("action"))
+            if d == "up" and mc <= -lim:
+                return f"bets on a rise while Nifty is down {mc:+.2f}% today"
+            if d == "down" and mc >= lim:
+                return f"bets on a fall while Nifty is up {mc:+.2f}% today"
+        return None
+
+    def _net_at_target(self, row: dict, o: dict, n: int) -> float:
+        """Net rupees at the target for n lots (n shares for stocks) after all charges."""
+        units = n if o.get("kind") == "stock" else n * int(row.get("units") or o.get("lot") or 1)
+        mult = float(row.get("mult") or o.get("mult") or 1)
+        e, tg = float(row["entry"]), float(row.get("target") or 0)
+        side = o.get("side") or row.get("action")
+        gross = abs(tg - e) * units * mult
+        try:
+            ch = CH.compute(o.get("kind", "stock"), "INTRADAY", o.get("exchange"), side, units * mult, e, tg, self.charge_cfg)["total"]
+        except Exception:
+            ch = 0.0
+        return gross - ch
+
     def _best_tick(self) -> None:
         b = self.state.get("best") or {}
         if not b.get("on"):
@@ -1129,6 +1164,7 @@ class TradeManager:
         if cash:
             share = min(share, cash)
         skipped = set(b.get("skipped") or [])
+        last_bad = None
         for p in self.best_picks(b["cats"], limit=30):
             if p["token"] in mine or p["token"] in skipped:
                 continue
@@ -1139,6 +1175,11 @@ class TradeManager:
             ok, why_x = self._near_expiry_ok(o_, p["sure"])
             if not ok:
                 self.dlog.write("SKIP", f"{p['symbol']}: {why_x}", None, every=300)
+                continue
+            bad = self._bot_quality(p["row"], o_, p["sure"])
+            if bad:
+                self.dlog.write("SKIP", f"{p['symbol']}: {bad}", None, every=300)
+                last_bad = f"{p['symbol']}: {bad}"
                 continue
             if not self._exchange_open("MCX" if p["cat"] in ("commodities", "comopt") else (p.get("exchange") or "NSE")):
                 continue
@@ -1156,6 +1197,13 @@ class TradeManager:
                     self._bot_note(b, f"Skipped {p['symbol']} for now: order book too thin ({p['liq_why']})")
                     continue
             if n < 1:
+                continue
+            min_net = float(self.cfg.get("min_auto_net_profit_inr", self.cfg.get("min_stock_net_profit_inr", 1000)))
+            net_t = self._net_at_target(p["row"], o_, n)
+            if net_t < min_net:
+                self.dlog.write("SKIP", f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges (minimum ₹{min_net:,.0f})",
+                                None, every=300)
+                last_bad = f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges"
                 continue
             row, o = p["row"], p["row"]["order"]
             max_loss_pct = float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5))
@@ -1176,6 +1224,9 @@ class TradeManager:
                               f"{'s' if n > 1 else ''} ≈ ₹{n * p['need']:,.0f}: {p['sure']}% sure (win {p['win']}%, "
                               f"confidence {p['confidence']}%), return ≈ {p['return_pct']:.1f}% per {p['unit']}; liquidity {p['liquidity']}/100: {p['liq_why']}")
             b["status"] = f"picked {p['symbol']}: waiting for the right entry"
+            return
+        if last_bad:
+            b["status"] = f"no pick good enough right now (last checked: {last_bad})"
             return
         b["status"] = ("no pick good enough or affordable right now (needs BUY/SELL, 50%+ win chance, positive expected "
                        f"profit, and ₹{share:,.0f} per pick must cover 1 {('lot' if b['cats'] != ['stocks'] else 'share')})")
@@ -1381,6 +1432,17 @@ class TradeManager:
                 t["state"] = "CANCELLED"
                 self._note(t, f"Auto order cancelled: the move happened without us. Price {ltp} is already past the "
                               f"target {plan['target']}, nothing left to gain.")
+                return
+            no_chase = bool(t.get("bot")) and not self.cfg.get("bot_chase", False)
+            if no_chase:
+                # Auto Trade / Auto buy never chase: 3 of the 8 Dec losers were bought after the move had happened
+                if plan["expected"] <= 0 or (mom is not None and mom * sgn < -0.3):
+                    t["state"] = "CANCELLED"
+                    self._note(t, f"Auto order cancelled: price ran past the entry {lvl_} and is now fading ({nums}). Not chasing.")
+                    return
+                t["watch"] = {"status": f"price ran past the entry {lvl_}: Auto Trade does not chase, waiting for a pull-back",
+                              "reasons": [nums]}
+                self.dlog.write("SKIP", f"no chase: price {ltp} ran past the entry {lvl_}", t, every=120)
                 return
             if plan["net_up"] >= min_chase and plan["p"] >= 0.5 and plan["expected"] > 0 and rising and (sig_ok or want):
                 self._fire(t, ltp, f"price jumped past the entry {lvl_} but there is still room: {nums}. "
