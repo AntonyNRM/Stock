@@ -802,7 +802,8 @@ class TradeManager:
             stop_loss_rs = abs(entry - row["stop"]) * units if row.get("stop") else entry * units * 0.05
             per_trade_cap = left / max(1, b["max_trades"] - st["entered"]) if b["max_trades"] - st["entered"] > 1 else left
             max_loss_pct = max(1.0, min(float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5)), per_trade_cap / (entry * units) * 100))
-            req = {"mode": b["mode"], "side": o["side"], "key": row.get("key"), "order": o, "lots": 1,
+            req = {"mode": b["mode"], "side": o["side"], "key": row.get("key"), "order": o,
+                   "lots": row.get("qty") if o.get("kind") == "stock" else 1,
                    "qty": row.get("qty") if o.get("kind") == "stock" else 1, "entry_mode": "auto",
                    "target": row.get("target"), "stop": row.get("stop"), "max_loss_pct": round(max_loss_pct, 1),
                    "product": "INTRADAY", "auto_target": True, "smart_stop": True, "exit_on_bad_news": True,
@@ -823,7 +824,7 @@ class TradeManager:
         done = {t["token"] for t in self._bot_trades(b) if t["state"] not in ("CANCELLED", "EXPIRED")}
         tried = set(b.get("skipped") or [])
         cash = self.paper_balance() if b["mode"] == "paper" else ((self.funds() or {}).get("available") or 0)
-        best, best_key = None, None
+        best, best_key, best_n = None, None, None
         for lst in self.BOT_LISTS[cat]:
             for r in recs.get(lst, []):
                 o = r.get("order") or {}
@@ -834,21 +835,36 @@ class TradeManager:
                     continue
                 if e and (e.get("win_prob", 0) < 50 or e.get("expected", 0) <= 0):
                     continue
-                units = (r.get("units") or o.get("lot") or 1) if o.get("kind") != "stock" else (r.get("qty") or 1)
+                n_sh = None
+                if o.get("kind") == "stock":
+                    left = b["max_loss"] + min(0.0, st["net"])
+                    n_sh, size_why = self._stock_size(r, o.get("side") or r["action"], cash or 0,
+                                                      max_loss_rs=left / max(1, b["max_trades"] - st["entered"]),
+                                                      fill_all=False)
+                    if n_sh < 1:
+                        b.setdefault("small", {})[o["token"]] = size_why
+                        continue
+                units = (r.get("units") or o.get("lot") or 1) if o.get("kind") != "stock" else n_sh
                 liq = liquidity_of(self._book_cached(o.get("exchange") or "NSE", o["token"]), o.get("side") or r["action"],
                                    units, o.get("kind", "stock"))
                 if not liq["ok"]:
                     continue
-                need = r["entry"] * units if o.get("kind") in ("stock", "option_buy") else (r.get("margin_approx") or r["entry"] * units * 0.2)
+                need = r["entry"] * units / 5 if o.get("kind") == "stock" else r["entry"] * units if o.get("kind") == "option_buy" else (r.get("margin_approx") or r["entry"] * units * 0.2)
                 if cash and need > cash:
                     continue
                 key = (e.get("expected", 0) if e else 0) * (r.get("confidence") or 0) * (0.6 + 0.4 * liq["score"] / 100)
                 if best is None or key > best_key:
-                    best, best_key = r, key
+                    best, best_key, best_n = r, key, n_sh
         if not best:
+            small = list((b.get("small") or {}).values())
+            if small and cat == "stocks":
+                b["status"] = f"no stock trade worth it right now: {small[-1]}"
+                return None
             b["status"] = "no trade good enough right now (needs a BUY/SELL signal, 50%+ win chance, positive expected profit, affordable, buyers and sellers in the order book)"
             return None
         e = best.get("est") or {}
+        if best_n:
+            best = dict(best, qty=best_n, sized=f"sized to {best_n} shares so the target clears charges")
         return best, f"confidence {best.get('confidence')}%, win chance {e.get('win_prob', '–')}%, expected {e.get('expected', 0):+,} per lot"
 
     # ---- Auto buy best: one panel at the top, ranks the surest picks across the tabs you tick ----------
@@ -858,12 +874,48 @@ class TradeManager:
     def _need(self, r: dict) -> tuple[float, int, str]:
         """Money for one unit of this row (1 share, or 1 lot), units per unit-of-order and the word for it."""
         o = r.get("order") or {}
-        if o.get("kind") == "stock":
-            return float(r["entry"]), 1, "share"
+        if o.get("kind") == "stock":                      # intraday margin per share
+            return float(r["entry"]) / (float(self.cfg.get("stock_intraday_leverage", 5)) or 1), 1, "share"
         units = int(r.get("units") or o.get("lot") or 1)
         if o.get("kind") == "option_buy":
             return float(r["entry"]) * units * float(r.get("mult") or o.get("mult") or 1), units, "lot"
         return float(r.get("margin_approx") or r["entry"] * units * 0.2), units, "lot"
+
+    def _stock_size(self, row: dict, side: str, money: float, max_loss_rs: float | None = None,
+                    fill_all: bool = True) -> tuple[int, str]:
+        """How many shares for an intraday stock trade so the move to the target is worth it after charges.
+        Uses intraday leverage (trading.stock_intraday_leverage, 5x) on `money`, needs at least
+        trading.min_stock_net_profit_inr (₹1,000) net at the target, and keeps the loss at the stop within max_loss_rs.
+        Returns (shares, reason); 0 shares = not worth trading."""
+        entry, tgt, stp = float(row["entry"]), float(row.get("target") or 0), float(row.get("stop") or 0)
+        move = abs(tgt - entry)
+        if not move:
+            return 0, "no target"
+        lev = float(self.cfg.get("stock_intraday_leverage", 5)) or 1
+        min_net = float(self.cfg.get("min_stock_net_profit_inr", 1000))
+        max_n = int(money // (entry / lev)) if money else 0
+        if max_loss_rs and stp and abs(entry - stp) > 0:
+            max_n = min(max_n, int(max_loss_rs // abs(entry - stp)))
+        if max_n < 1:
+            return 0, f"₹{money:,.0f} does not cover 1 share"
+        exit_px = tgt
+
+        def net(n):
+            return n * move - CH.compute("stock", "INTRADAY", "NSE", side, n, entry, exit_px, self.charge_cfg)["total"]
+        if net(max_n) < min_net:
+            return 0, (f"not worth it: even {max_n} shares make only ₹{net(max_n):,.0f} at the target after charges "
+                       f"(minimum ₹{min_net:,.0f})")
+        lo, hi = 1, max_n
+        while lo < hi:                                   # fewest shares that clear the minimum
+            mid = (lo + hi) // 2
+            if net(mid) >= min_net:
+                hi = mid
+            else:
+                lo = mid + 1
+        n = max_n if fill_all else max(lo, int(row.get("qty") or 0))
+        n = min(n, max_n)
+        return n, (f"{n} shares: ≈ ₹{net(n):,.0f} net at the target after charges, needs ₹{n * entry / lev:,.0f} "
+                   f"margin ({lev:.0f}x intraday)")
 
     def best_picks(self, cats: list[str] | None = None, limit: int = 8) -> list[dict]:
         """Rank BUY/SELL rows by how SURE the model is (win chance + confidence), then by return on the money.
@@ -990,6 +1042,13 @@ class TradeManager:
             if not self._exchange_open("MCX" if p["cat"] in ("commodities", "comopt") else (p.get("exchange") or "NSE")):
                 continue
             n = int(share // p["need"]) if p["need"] else 0
+            if p["row"]["order"].get("kind") == "stock":
+                n, size_why = self._stock_size(p["row"], p["side"], share,
+                                               max_loss_rs=b["max_loss"] / max(1, b["picks"]))
+                if n < 1:
+                    b.setdefault("skipped", []).append(p["token"])
+                    self._bot_note(b, f"Skipped {p['symbol']}: {size_why}")
+                    continue
             if p.get("fill_qty"):                                  # never take more than half of what the book holds
                 n = min(n, int(p["fill_qty"] * 0.5 // max(1, p["units"])))
                 if n < 1:

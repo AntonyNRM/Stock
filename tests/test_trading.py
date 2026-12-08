@@ -769,6 +769,7 @@ def _bot_payload():
 
 def test_auto_trade_picks_enters_and_stops_at_profit_target(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    tm.cfg["min_stock_net_profit_inr"] = 300
     with pytest.raises(ValueError):
         tm.autotrade({"cat": "stocks", "on": True, "max_trades": 0, "max_loss": 100, "profit_target": 100})
     bot = tm.autotrade({"cat": "stocks", "on": True, "max_trades": 2, "max_loss": 1000, "profit_target": 300})
@@ -787,10 +788,11 @@ def test_auto_trade_picks_enters_and_stops_at_profit_target(tmp_path, monkeypatc
 
 def test_auto_trade_stops_at_max_loss_and_kill_switch(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
-    tm.autotrade({"cat": "stocks", "on": True, "max_trades": 3, "max_loss": 150, "profit_target": 5000})
+    tm.cfg["min_stock_net_profit_inr"] = 0
+    tm.autotrade({"cat": "stocks", "on": True, "max_trades": 3, "max_loss": 1000, "profit_target": 5000})
     tm.tick(); tm.tick()
     t = next(x for x in tm.state["trades"] if x["state"] == "OPEN")
-    b.price = 98.4
+    b.price = 89.9
     tm.tick()
     bot = tm.snapshot()["bots"]["stocks"]
     assert not bot["on"] and "max loss" in bot["status"] and t["state"] == "CLOSED"
@@ -882,7 +884,8 @@ def test_auto_buy_best_ranks_by_sureness_and_splits_half_the_budget(tmp_path, mo
     tm.tick()                                       # pick 1 fires; pick 2: the stock, 250 shares
     mine = [t for t in tm.state["trades"] if (t.get("bot") or "").startswith("best:") and t["state"] != "FIRED"]
     by = {t["symbol"]: t for t in mine}
-    assert by["NIFTY09DEC2625000CE"]["qty"] == 250 and by["RELIANCE-EQ"]["qty"] == 250
+    # stock: ₹25,000 margin at 5x = 1,250 shares, capped so the stop loses at most half the ₹5,000 run loss = 833
+    assert by["NIFTY09DEC2625000CE"]["qty"] == 250 and by["RELIANCE-EQ"]["qty"] == 833
     snap = tm.snapshot()["best"]
     assert snap["on"] and snap["money"] == 50000 and snap["ranking"][0]["symbol"] == "NIFTY09DEC2625000CE"
     tm.best_buy({"on": False, "exit_open": True})
@@ -940,3 +943,17 @@ def test_auto_trade_takes_profit_when_buyers_dry_up(tmp_path, monkeypatch):
     assert t["state"] == "OPEN" and "Exit liquidity is thin" in " ".join(t["watch"]["reasons"])
     tm.tick()
     assert t["state"] == "CLOSED" and t["exit_reason"].startswith("liquidity drying up")
+
+
+
+def test_stock_auto_trades_buy_enough_shares_to_beat_charges(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    row = _bot_payload()["recommendations"]["stocks"][0]                  # entry 100, target 106, stop 97
+    n, why = tm._stock_size(row, "BUY", 20000, fill_all=False)
+    assert n >= 170 and "net at the target" in why                       # 100 shares would make only ~₹570 net
+    assert tm._stock_size(row, "BUY", 2000)[0] == 0                      # 100 shares max: can't clear ₹1,000
+    assert "not worth it" in tm._stock_size(row, "BUY", 2000)[1]
+    tm.autotrade({"cat": "stocks", "on": True, "max_trades": 2, "max_loss": 3000, "profit_target": 5000})
+    tm.tick()
+    armed = next(t for t in tm.state["trades"] if t["state"] == "ARMED")
+    assert armed["qty"] == n
