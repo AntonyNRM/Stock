@@ -465,9 +465,10 @@ function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){e
   <span>Budget ₹ <input type="number" id="bestBudget" value="${Math.round(B.budget||TR.account.paper_balance||0)}"></span>
   <span>Use <input type="number" id="bestPct" value="${B.use_pct||50}" style="width:60px">%</span>
   <span>Buy top <select id="bestPicks"><option value="1">1</option><option value="2" ${B.picks===2?'selected':''}>2</option></select></span>
+  <span>Mode <select id="bestMode" title="Paper = practice money. Real = real orders on Angel One (needs the Real trading switch ON and your confirmation)" onchange="drawBest()"><option value="paper">Paper</option><option value="real" ${B.mode==='real'?'selected':''}>Real</option></select></span>
   <span id="bestBtn"></span></div><div id="bestRun"></div><div id="bestRank"></div></div>`}
  document.getElementById('bestP').classList.toggle('on',on);
- document.getElementById('bestBtn').innerHTML=on?`<button class="btn danger" onclick="bestStop()">■ Stop Auto buy</button>`:`<button class="btn primary" onclick="bestStart()">▶ Start Auto buy</button>`;
+ document.getElementById('bestBtn').innerHTML=on?`<button class="btn danger" onclick="bestStop()">■ Stop Auto buy</button>`:`<button class="btn primary" onclick="bestStart()">▶ Start Auto buy (${document.getElementById('bestMode').value==='real'?'REAL':'paper'})</button>`;
  const n=B.net||0;
  document.getElementById('bestRun').innerHTML=on||B.status?`<div class="sub" style="margin-top:6px">${on?`<b>ON</b> <span class="mode ${B.mode}">${(B.mode||'').toUpperCase()}</span> · ₹${num(B.money,0)} in use (${num(B.use_pct,0)}% of ₹${num(B.budget,0)}) on top ${B.picks} · trades ${B.entered||0}/${B.max_trades} · P&L <b class="${n>0?'up':n<0?'down':''}">${inr(n)}</b> · stops at <span class="down">−₹${num(B.max_loss,0)}</span> or <span class="up">+₹${num(B.profit_target,0)}</span> · `:'Last run: '}${esc(B.status||'')}</div>${(B.trades||[]).map(t=>`<div class="sub">${esc(t.symbol)} · ${esc(t.state)}${t.net!=null?' · '+inr(t.net):''}${t.why?' · '+esc(t.why):''}</div>`).join('')}`:'';
  const cats=bestCats(),R=(B.ranking||[]).filter(p=>cats.includes(p.cat)).slice(0,6);
@@ -475,8 +476,9 @@ function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){e
 async function bestCatsChanged(){drawBest();if(!(TR.best||{}).on){try{await api('/api/bestbuy',{on:false,cats:bestCats()});pollTrades()}catch(e){}}}
 async function bestStart(){const cats=bestCats(),bud=+document.getElementById('bestBudget').value,pct=+document.getElementById('bestPct').value,picks=+document.getElementById('bestPicks').value;
  if(!cats.length)return alert('Tick at least one tab to invest in.');
- let mode='paper';if(TR.account.allow_live){mode=confirm('Real trading is ON.\n\nOK = Auto buy with REAL money\nCancel = paper only')?'real':'paper'}
- if(!confirm(`${mode==='real'?'REAL MONEY. ':''}Auto buy: ₹${num(bud*pct/100,0)} (${pct}% of ₹${num(bud,0)}) on the top ${picks} pick${picks>1?'s':''} from ${cats.length} tab${cats.length>1?'s':''}. It buys and sells on its own (profit booking, smart stop, day rules). Start?`))return;
+ const mode=document.getElementById('bestMode').value;
+ if(mode==='real'&&!TR.account.allow_live)return alert('Real mode needs the "Real trading" switch at the top turned ON first. Or pick Paper.');
+ if(!confirm(`${mode==='real'?'REAL MONEY on Angel One. ':'PAPER (practice). '}Auto buy: ₹${num(bud*pct/100,0)} (${pct}% of ₹${num(bud,0)}) on the top ${picks} pick${picks>1?'s':''} from ${cats.length} tab${cats.length>1?'s':''}. It buys and sells on its own (profit booking, smart stop, day rules). Start?`))return;
  try{await api('/api/bestbuy',{on:true,cats,budget:bud,use_pct:pct,picks,mode,confirm:mode==='real'});pollTrades()}catch(e){alert(e.message)}}
 async function bestStop(){const x=confirm('Stop Auto buy.\n\nOK = stop AND exit its open trades now\nCancel = stop buying, keep the open trades (they still exit on their own rules)');
  try{await api('/api/bestbuy',{on:false,exit_open:x});pollTrades()}catch(e){alert(e.message)}}
