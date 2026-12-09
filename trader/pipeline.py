@@ -188,6 +188,11 @@ class Pipeline:
                              "reviewed_at": self.ai_at or None}
 
     # ---- one full cycle -----------------------------------------------------------
+    def _phase(self, name: str) -> None:
+        now = time.time()
+        self._phases.append((name, now - self._t0))
+        self._t0 = now
+
     def run_cycle(self) -> dict:
         t0 = time.time()
         warnings: list[str] = []
@@ -246,10 +251,14 @@ class Pipeline:
             avg_vol: dict[str, float] = {}
             store = CandleStore(self.client, self.cache)
             techs, last_bar = {}, None
-            for i, u in enumerate(universe):
-                self.progress = f"charts {i + 1}/{len(universe)}"       # shown in the header while a scan runs
-                use_cache = self.offline or not (status["nse_open"] if u.exchange != "MCX" else status["mcx_open"])
-                base = store.base_candles(u.exchange, u.token, offline=use_cache)
+            self._phases, self._t0 = [], time.time()
+            opened = {u.token: self.offline or not (status["nse_open"] if u.exchange != "MCX" else status["mcx_open"])
+                      for u in universe}
+            pre = store.prefetch([(u.exchange, u.token, opened[u.token]) for u in universe],
+                                 progress=lambda d, n: setattr(self, "progress", f"charts {d}/{n}"))
+            for u in universe:
+                use_cache = opened[u.token]
+                base = pre.get(f"{u.exchange}:{u.token}") or store.base_candles(u.exchange, u.token, offline=use_cache)
                 techs[u.key] = analyse_all(build_timeframes(base))
                 vols = [b[5] for b in (base.get("1d") or [])[-21:-1] if len(b) > 5 and b[5]]
                 if vols:
@@ -259,12 +268,15 @@ class Pipeline:
                     if base["5m"] and (last_bar is None or base["5m"][-1][0] > last_bar):
                         last_bar = base["5m"][-1][0]
                     prices.setdefault(u.token, bars[-1][4])
-            self.progress = "news and signals"
+            self._phase("charts")
+            self.progress = "news"
             missing = [u.key for u in universe if not prices.get(u.token)]
             if missing:
                 warnings.append(f"No price data for: {', '.join(missing)}")
 
             articles, errors = self.get_news(universe)
+            self._phase("news")
+            self.progress = "signals and option prices"
             ent_alias = self.links.aliases()
             keys = [u.key for u in universe] + ["WORLD"] + list(ent_alias)
             tag_symbols(articles, compile_matchers({u.key: u.aliases for u in universe} | ent_alias))
@@ -309,8 +321,11 @@ class Pipeline:
                                  float(nq["percentChange"]) if nq.get("percentChange") is not None else None,
                                  market_news, breadth)
             flows = {u.token: flow_from_quote(fullq.get(u.token), avg_vol.get(u.token)) for u in universe}
+            self._phase("scoring and links")
             recs = build(scored, instruments, today, self.quote_fn if self.client else None,
                          self.settings["risk"]["max_capital_per_trade_inr"], mkt=mkt, flows=flows)
+            self._phase("signals and option prices")
+            self.progress = "AI review"
 
             by_key = {s.u.key: s for s in scored}
             hold_rows = []
@@ -332,6 +347,8 @@ class Pipeline:
                 except Exception as e:
                     warnings.append(f"Claude links: {e}")
             ai_info = self.ai_review(recs, status, market_news, world)
+            self._phase("AI review")
+            self.log("Scan phases: " + ", ".join(f"{k} {v:.0f}s" for k, v in self._phases))
 
             def art(a):
                 return {"title": a.title, "url": a.url, "source": a.source, "trust": a.trust_score or 0,

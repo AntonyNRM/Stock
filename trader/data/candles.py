@@ -7,7 +7,9 @@ Angel gives 5m, 10m, 30m, 1h and 1d candles directly. The others are built from 
 """
 from __future__ import annotations
 
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -106,21 +108,80 @@ class CandleStore:
             key = f"candles_{exchange}_{token}_{tf}"
             rows = self.cache.get(key, None if offline else max_age)
             if rows is None and self.client is not None:
-                rows = self._fetch(exchange, token, interval, days)
+                old = self.cache.get(key) or []
+                rows = self._fetch_update(exchange, token, interval, days, old)
                 if rows:
                     self.cache.set(key, rows)
-            if rows is None:
+            if rows is None or rows == []:
                 rows = self.cache.get(key) or []   # stale cache is better than nothing
             out[tf] = parse_rows(rows)
         return out
 
-    def _fetch(self, exchange: str, token: str, interval: str, days: int) -> list[list]:
+    def prefetch(self, items: list[tuple[str, str, bool]], workers: int = 3, progress=None) -> dict[str, dict]:
+        """Fetch candles for many instruments at once (3 at a time, still within Angel's ~3 requests/second).
+        items: (exchange, token, offline). Returns {token: base candles}. Same data as one by one, just faster."""
+        out: dict[str, dict] = {}
+        done = [0]
+        lock = threading.Lock()
+
+        def one(it):
+            ex, tok, off = it
+            try:
+                res = self.base_candles(ex, tok, offline=off)
+            except Exception:
+                res = None
+            with lock:
+                done[0] += 1
+                if res is not None:
+                    out[f"{ex}:{tok}"] = res
+                if progress:
+                    progress(done[0], len(items))
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(one, items))
+        return out
+
+    def _fetch_update(self, exchange: str, token: str, interval: str, days: int, old: list[list]) -> list[list]:
+        """Only download what is new: from the start of the last cached day to now, then merge with the cache.
+        Falls back to the full history when there is no usable cache."""
+        if old:
+            try:
+                last = datetime.fromisoformat(str(old[-1][0]))
+                last = last.replace(tzinfo=None)
+                if datetime.now() - last < timedelta(days=days - 1):
+                    since = last.replace(hour=0, minute=0, second=0, microsecond=0)
+                    new = self._fetch(exchange, token, interval, None, start=since)
+                    if new:
+                        keep = [r for r in old if datetime.fromisoformat(str(r[0])).replace(tzinfo=None) < since]
+                        cutoff = datetime.now() - timedelta(days=days)
+                        merged = [r for r in keep if datetime.fromisoformat(str(r[0])).replace(tzinfo=None) >= cutoff] + new
+                        return merged
+                    return []
+            except (ValueError, TypeError, IndexError):
+                pass
+        return self._fetch(exchange, token, interval, days)
+
+    def _fetch(self, exchange: str, token: str, interval: str, days: int | None, start: datetime | None = None) -> list[list]:
         end = datetime.now()
-        start = end - timedelta(days=days)
+        start = start or end - timedelta(days=days)
         for attempt in range(4):
             try:
-                time.sleep(self.pause * (1 + attempt * 2))
+                _rate_wait(self.pause * (1 + attempt * 2) if attempt else 0.34)
                 return self.client.candles(exchange, token, interval, start, end)
             except Exception:
                 continue
         return []
+
+
+_RATE_LOCK = threading.Lock()
+_RATE_NEXT = [0.0]
+
+
+def _rate_wait(gap: float) -> None:
+    """All candle requests, from every thread, at least `gap` seconds apart (Angel: ~3 per second)."""
+    with _RATE_LOCK:
+        now = time.time()
+        wait = max(0.0, _RATE_NEXT[0] - now)
+        _RATE_NEXT[0] = max(now, _RATE_NEXT[0]) + gap
+    if wait:
+        time.sleep(wait)
