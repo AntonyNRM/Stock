@@ -81,7 +81,7 @@ def estimate(row: dict, s, mkt: dict, flow: dict | None) -> dict | None:
     drivers.append({"label": "Signal strength", "points": round((p - 0.5) * 100, 1),
                     "note": f"overall score {s.final:+.2f} (chart + news + crowd)"})
     a = 0.06 * (s.tech.alignment - 0.5)
-    p += a; add("Timeframes agree", a, f"{round(s.tech.alignment * 100)}% of the timeframes (1m to 1 month) point the same way")
+    p += a; add("Timeframes agree", a, f"{round(s.tech.alignment * 100)}% of 10 timeframes point the same way")
 
     if s.u.category != "commodity":
         nt = mkt.get("nifty_trend") or 0.0
