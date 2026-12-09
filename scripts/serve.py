@@ -241,7 +241,7 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 elif self.path.startswith("/api/switches"):
                     if "ai_engine" in body:
                         tm.analyst.set_engine(body["ai_engine"])
-                    res = tm.set_switches({k: body[k] for k in ("allow_live", "ai_on", "rules", "claude") if k in body})
+                    res = tm.set_switches({k: body[k] for k in ("allow_live", "ai_on", "rules", "claude", "paper_reset") if k in body})
                 elif self.path.startswith("/api/ai/balance"):
                     res = tm.analyst.set_balance(body.get("balance_usd"), body.get("daily_budget_usd"))
                 else:

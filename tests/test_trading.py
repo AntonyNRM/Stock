@@ -563,7 +563,8 @@ def test_claude_tick_boxes_split_capital(tmp_path, monkeypatch):
     t2 = next(x for x in tm.state["trades"] if x["id"] == c["fired_id"])
     v1, v2 = t1["entry_limit"] * t1["qty"], t2["entry_limit"] * t2["qty"]
     assert 45000 <= v1 <= 50000 and 45000 <= v2 <= 50000 and v1 + v2 <= 100000
-    assert tm.account()["claude"] == {"capital": 100000.0, "mode": "paper"}
+    cc = tm.account()["claude"]
+    assert cc["capital"] == 100000.0 and cc["mode"] == "paper" and cc["start"] == 100000.0
     with pytest.raises(ValueError):
         tm.set_switches({"claude": {"mode": "real"}})          # real switch is off
 
@@ -1172,3 +1173,39 @@ def test_schedule_restarts_a_run_left_on_overnight(tmp_path, monkeypatch):
     clock["t"] = datetime(2026, 12, 9, 9, 15, tzinfo=M.IST)
     tm._schedule_tick(); tm._best_tick()
     assert tm.state["best"]["on"] and str(tm.state["best"]["started"]).startswith("2026-12-09")
+
+
+
+def _closed(tm, mode="paper", net=-5000.0, closed="2026-12-05 11:00:00", **kw):
+    t = {"id": f"x{len(tm.state['trades'])}", "mode": mode, "state": "CLOSED", "symbol": "X", "token": "1",
+         "exchange": "NSE", "kind": "stock", "qty": 1, "pnl": net + 100, "net_pnl": net, "closed": closed, "log": [],
+         "created": closed}
+    t.update(kw)
+    tm.state["trades"].append(t)
+    return t
+
+
+def test_paper_money_carries_over_after_charges(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    start = tm.paper_account()["start"]
+    _closed(tm, net=-5000.0)
+    assert tm.paper_balance() == start - 5000                       # net after charges, not the gross pnl
+    _closed(tm, net=1200.0, closed="2026-12-06 10:00:00")
+    assert tm.paper_account()["balance"] == start - 3800             # next day starts from the lower amount
+    tm.set_switches({"paper_reset": 50000})
+    assert tm.paper_balance() == 50000                               # reset counts only trades closed after it
+
+
+def test_claude_money_and_scheduled_budget_follow_results(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    tm.set_switches({"claude": {"capital": 100000, "mode": "paper"}})
+    _closed(tm, net=-4000.0, claude_full=True, closed="2026-12-07 12:00:00")
+    _closed(tm, net=-9999.0, closed="2026-12-07 12:00:00")           # not a Claude trade: not counted for Claude money
+    assert tm.claude_cfg()["capital"] == 96000.0 and tm.claude_cfg()["pnl"] == -4000.0
+    tm.set_switches({"claude": {"capital": 96000, "mode": "paper"}})  # same amount re-saved: keeps counting
+    assert tm.claude_cfg()["capital"] == 96000.0
+    tm.best_schedule({"on": True, "cats": ["stocks"], "start": "09:15", "stop": "23:00", "budget": 80000})
+    _closed(tm, net=-3000.0, bot="best:abc", closed="2026-12-07 13:00:00")
+    assert tm.snapshot()["best"]["schedule"]["budget_now"] == 77000.0
+    tm.best_schedule({"on": True, "cats": ["stocks"], "start": "09:15", "stop": "23:00", "budget": 77000})
+    assert tm.state["best_schedule"]["budget"] == 80000.0           # re-saving the shown amount does not reset it

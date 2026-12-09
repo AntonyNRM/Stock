@@ -285,12 +285,20 @@ class TradeManager:
                 c = self.state.setdefault("claude_cfg", {})
                 f = fields["claude"] or {}
                 if f.get("capital") not in (None, ""):
-                    c["capital"] = max(0.0, float(f["capital"]))
+                    if abs(float(f["capital"]) - self.claude_cfg()["capital"]) >= 1.0:     # a new amount: start counting again
+                        c["capital"] = max(0.0, float(f["capital"]))
+                        c["set_at"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
                 if f.get("mode") in ("paper", "real"):
                     if f["mode"] == "real" and not self.allow_live:
                         raise ValueError("Turn on the Real trading switch first.")
                     c["mode"] = f["mode"]
                 self.log(f"Claude trading: {self.claude_cfg()}")
+            if "paper_reset" in fields:
+                amt = float(fields["paper_reset"] or 0)
+                if amt <= 0:
+                    raise ValueError("Enter the paper money to start again with (₹)")
+                self.state["paper_account"] = {"start": amt, "set_at": now_ist().strftime("%Y-%m-%d %H:%M:%S")}
+                self.dlog.write("NOTE", f"Paper money reset to ₹{amt:,.0f}", None)
             if "ai_on" in fields:
                 self.state["ai_on"] = bool(fields["ai_on"])
                 if self.analyst is not None:
@@ -315,11 +323,30 @@ class TradeManager:
         self.funds_cache = (time.time(), data)
         return data
 
+    @staticmethod
+    def _net_of(t: dict) -> float:
+        """Rupees a closed trade made or lost after charges (gross P&L if charges were never worked out)."""
+        return float(t["net_pnl"] if t.get("net_pnl") is not None else (t.get("pnl") or 0))
+
+    def _closed_net(self, mode: str, since: str = "", pred=None) -> float:
+        """Net P&L (after charges) of trades of this mode closed at or after `since` ('YYYY-MM-DD HH:MM:SS')."""
+        return round(sum(self._net_of(t) for t in self.state["trades"]
+                         if t["mode"] == mode and t["state"] == "CLOSED" and str(t.get("closed") or "") >= since
+                         and (pred is None or pred(t))), 2)
+
+    def paper_account(self) -> dict:
+        """Paper money works like a real account: every closed paper trade's profit or loss AFTER charges stays in it,
+        day after day. Only 'Reset paper money' (start + set_at) starts it again."""
+        pa = self.state.get("paper_account") or {}
+        start = float(pa.get("start") or self.cfg.get("paper_capital_inr", 100000))
+        since = str(pa.get("set_at") or "")
+        pnl = self._closed_net("paper", since)
+        return {"start": start, "set_at": since or None, "pnl": pnl, "balance": round(start + pnl, 2)}
+
     def paper_balance(self) -> float:
-        cap = float(self.cfg.get("paper_capital_inr", 100000))
-        realized = sum(t.get("pnl") or 0 for t in self.state["trades"] if t["mode"] == "paper" and t["state"] == "CLOSED")
+        """Cash free for new paper trades: the account balance minus money held by open paper trades."""
         blocked = sum(t.get("capital") or 0 for t in self.state["trades"] if t["mode"] == "paper" and t["state"] not in DONE)
-        return round(cap + realized - blocked, 2)
+        return round(self.paper_account()["balance"] - blocked, 2)
 
     def today_pnl(self, mode: str) -> float:
         today = now_ist().strftime("%Y-%m-%d")
@@ -469,7 +496,7 @@ class TradeManager:
     def account(self) -> dict:
         return {
             "allow_live": self.allow_live, "kill_switch": self.state.get("kill_switch", False),
-            "funds": self.funds(), "paper_balance": self.paper_balance(),
+            "funds": self.funds(), "paper_balance": self.paper_balance(), "paper_account": self.paper_account(),
             "today_real": self.today_pnl("real"), "today_paper": self.today_pnl("paper"),
             "today_net": {m: self.today_net(m) for m in ("paper", "real")},
             "today_after_tax": {m: self.today_after_tax(m) for m in ("paper", "real")},
@@ -1168,13 +1195,30 @@ class TradeManager:
             mode = "real" if req.get("mode") == "real" else "paper"
             if mode == "real" and not (self.allow_live and req.get("confirm")):
                 raise ValueError("Scheduled REAL trading needs the Real trading switch ON and your confirmation")
-            sc.update(on=True, start=start, stop=stop, cats=cats, budget=req.get("budget"),
+            if req.get("budget") and abs(float(req["budget"]) - float(self._sched_budget(sc) or 0)) > 0.5:
+                sc["budget_set_at"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")     # new amount: count results from now
+                sc["budget"] = float(req["budget"])
+            sc.update(on=True, start=start, stop=stop, cats=cats,
                       use_pct=req.get("use_pct") or 50, picks=req.get("picks") or 1, mode=mode,
                       confirm=bool(req.get("confirm")) if mode == "real" else False)
             self.dlog.write("BOT", f"Scheduled Auto buy ON ({mode}): every trading day {start}-{stop}, "
                                    f"{', '.join(self.BOT_NAMES[c] for c in cats)}", None)
             self._save()
             return sc
+
+    def _sched_budget(self, sc: dict) -> float | None:
+        """The scheduled Auto buy budget carries its results: the amount you set plus what Auto buy made or lost
+        (after charges) since then, never more than the free cash. So after a loss the next day starts with less."""
+        if not sc.get("budget"):
+            return None
+        mode = sc.get("mode") or "paper"
+        pnl = self._closed_net(mode, str(sc.get("budget_set_at") or ""), lambda t: str(t.get("bot") or "").startswith("best:"))
+        now = float(sc["budget"]) + pnl
+        cash = self.paper_balance() if mode == "paper" else float((self.funds() or {}).get("available") or 0)
+        if cash:
+            now = min(now, cash + sum(t.get("capital") or 0 for t in self.state["trades"]
+                                      if t["mode"] == mode and t["state"] not in DONE))
+        return round(max(0.0, now), 2)
 
     def _schedule_tick(self) -> None:
         sc = self.state.get("best_schedule") or {}
@@ -1208,7 +1252,7 @@ class TradeManager:
                 sc["note"] = f"already running at {hm}"
                 return
             try:
-                self.best_buy({"on": True, "cats": sc["cats"], "budget": sc.get("budget"), "use_pct": sc.get("use_pct"),
+                self.best_buy({"on": True, "cats": sc["cats"], "budget": self._sched_budget(sc), "use_pct": sc.get("use_pct"),
                                "picks": sc.get("picks"), "mode": sc["mode"], "confirm": sc.get("confirm")})
                 sc["note"] = f"started at {hm}"
                 self.dlog.write("BOT", f"Scheduled Auto buy started at {hm} ({sc['mode']})", None)
@@ -1346,6 +1390,10 @@ class TradeManager:
         c.update(self.state.get("claude_cfg") or {})
         if c["mode"] == "real" and not self.allow_live:
             c["mode"] = "paper"
+        # Claude money is an account too: what Claude's trades made or lost (after charges) since you set it stays in it
+        start = float(c["capital"])
+        pnl = self._closed_net(c["mode"], str(c.get("set_at") or ""), lambda t: bool(t.get("claude_full")))
+        c.update(start=start, pnl=pnl, capital=round(max(0.0, start + pnl), 2))
         return c
 
     def _claude_share(self, t: dict) -> float:
@@ -2762,7 +2810,8 @@ class TradeManager:
                                    for p in self.best_picks(bb.get("cats") or list(self.BEST_CATS), limit=8)]
             except Exception:
                 best["ranking"] = []
-            best["schedule"] = self.state.get("best_schedule") or {}
+            sc = self.state.get("best_schedule") or {}
+            best["schedule"] = dict(sc, budget_now=self._sched_budget(sc)) if sc else {}
             return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}
