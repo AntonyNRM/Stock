@@ -65,6 +65,21 @@ class State:
             self.status["last_update_ts"] = p.get("generated_ts")
 
 
+def seconds_to_next_open(t=None) -> float:
+    """Seconds until the next market open (MCX 9:00 or NSE 9:15, Mon-Fri) from t (IST)."""
+    from datetime import timedelta, time as dtime
+    t = t or now_ist()
+    for d in range(0, 8):
+        day = (t + timedelta(days=d)).date()
+        if day.weekday() >= 5:
+            continue
+        for hh, mm in ((9, 0), (9, 15)):
+            at = t.replace(year=day.year, month=day.month, day=day.day, hour=hh, minute=mm, second=0, microsecond=0)
+            if at > t:
+                return (at - t).total_seconds()
+    return 3600.0
+
+
 def loop(state: State, settings: dict, pipe: Pipeline, log) -> None:
     srv = settings.get("server", {})
     failures = 0
@@ -88,8 +103,12 @@ def loop(state: State, settings: dict, pipe: Pipeline, log) -> None:
         minutes = float(srv.get("refresh_minutes_open", 5) if mk["any_open"] else srv.get("refresh_minutes_closed", 30))
         if failures:
             minutes = min(minutes, 2 * failures)      # retry sooner after an error
-        state.status["next_update_ts"] = time.time() + minutes * 60
-        state.wake.wait(minutes * 60)
+        secs = minutes * 60
+        if not mk["any_open"]:
+            # don't sleep past the opening bell: wake 30 s after MCX (9:00) / NSE (9:15) opens
+            secs = min(secs, max(5.0, seconds_to_next_open() + 30))
+        state.status["next_update_ts"] = time.time() + secs
+        state.wake.wait(secs)
         state.wake.clear()
 
 
@@ -157,7 +176,8 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 self._send(200, b'{"status":' + json.dumps(state.analysis_status).encode() + b',"data":' + body + b'}',
                            "application/json")
             elif self.path.startswith("/api/status"):
-                self._send(200, json.dumps(state.status, default=str).encode(), "application/json")
+                st = dict(state.status, market=market_status())       # market open/closed as of NOW, not the last scan
+                self._send(200, json.dumps(st, default=str).encode(), "application/json")
             elif self.path.startswith("/api/live"):
                 lq = getattr(state, "live", None)
                 self._send(200, json.dumps(lq.snapshot() if lq else {"quotes": {}}, default=str).encode(), "application/json")
