@@ -887,10 +887,21 @@ class TradeManager:
             except Exception as e:
                 b["status"] = f"could not place: {e}"
 
+    def _prune_skipped(self, b: dict) -> tuple[set, dict, float]:
+        """Skipped picks are retried after skip_retry_min minutes. Returns (still skipped, {token: when}, seconds)."""
+        at = b.setdefault("skipped_at", {})
+        retry = float(self.cfg.get("skip_retry_min", 30)) * 60
+        for tok in list(b.get("skipped") or []):
+            at.setdefault(tok, time.time())
+            if time.time() - at[tok] > retry:
+                b["skipped"].remove(tok)
+                at.pop(tok, None)
+        return set(b.get("skipped") or []), at, retry
+
     def _bot_pick(self, cat: str, b: dict, st: dict):
         recs = (self.get_payload() or {}).get("recommendations") or {}
         done = {t["token"] for t in self._bot_trades(b) if t["state"] not in ("CANCELLED", "EXPIRED")}
-        tried = set(b.get("skipped") or [])
+        tried, _at, _r = self._prune_skipped(b)
         _u, blocked = self._loss_guard(b)
         cash = self.paper_balance() if b["mode"] == "paper" else ((self.funds() or {}).get("available") or 0)
         best, best_key, best_n = None, None, None
@@ -1333,8 +1344,11 @@ class TradeManager:
         cash = self.paper_balance() if b["mode"] == "paper" else float((self.funds() or {}).get("available") or 0)
         if cash:
             share = min(share, cash)
-        skipped = set(b.get("skipped") or [])
+        # a pick skipped or cancelled earlier is tried again after skip_retry_min (30): one cancel at 9:36 must not
+        # block a good pick for the rest of the day (9 Dec)
+        skipped, at, retry = self._prune_skipped(b)
         last_bad = None
+        whys: list[str] = []
         cands = self.best_picks(b["cats"], limit=500, open_only=True)
         if not cands:
             mk = "MCX" if self._exchange_open("MCX") else "NSE" if self._exchange_open("NSE") else None
@@ -1343,7 +1357,11 @@ class TradeManager:
                            + ("; stock and index picks wait for NSE to open at 9:15" if mk == "MCX" else ""))
             return
         for p in cands:
-            if p["token"] in mine or p["token"] in skipped:
+            if p["token"] in mine:
+                continue
+            if p["token"] in skipped:
+                left = (retry - (time.time() - at.get(p["token"], time.time()))) / 60
+                whys.append(f"{p['symbol']}: skipped earlier, tries again in {max(1, left):.0f} min")
                 continue
             o_ = p["row"]["order"]
             if (p.get("key"), self._direction_of(o_.get("kind", "stock"), o_["symbol"], p["side"])) in blocked:
@@ -1357,6 +1375,7 @@ class TradeManager:
             if bad:
                 self.dlog.write("SKIP", f"{p['symbol']}: {bad}", None, every=300)
                 last_bad = f"{p['symbol']}: {bad}"
+                whys.append(last_bad)
                 continue
             n = int(share // p["need"]) if p["need"] else 0
             if p["row"]["order"].get("kind") == "stock":
@@ -1379,6 +1398,7 @@ class TradeManager:
                 self.dlog.write("SKIP", f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges (minimum ₹{min_net:,.0f})",
                                 None, every=300)
                 last_bad = f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges"
+                whys.append(last_bad)
                 continue
             row, o = p["row"], p["row"]["order"]
             max_loss_pct = float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5))
@@ -1400,8 +1420,9 @@ class TradeManager:
                               f"confidence {p['confidence']}%), return ≈ {p['return_pct']:.1f}% per {p['unit']}; liquidity {p['liquidity']}/100: {p['liq_why']}")
             b["status"] = f"picked {p['symbol']}: waiting for the right entry"
             return
-        if last_bad:
-            b["status"] = f"no pick good enough right now: {len(cands)} checked on the open market (e.g. {last_bad})"
+        if whys:
+            b["status"] = (f"no pick good enough right now: {len(cands)} checked on the open market. Top picks: "
+                           + " · ".join(whys[:3]))
             return
         b["status"] = ("no pick good enough or affordable right now (needs BUY/SELL, 50%+ win chance, positive expected "
                        f"profit, and ₹{share:,.0f} per pick must cover 1 {('lot' if b['cats'] != ['stocks'] else 'share')})")
