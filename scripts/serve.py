@@ -108,7 +108,14 @@ def loop(state: State, settings: dict, pipe: Pipeline, log) -> None:
             # don't sleep past the opening bell: wake 30 s after MCX (9:00) / NSE (9:15) opens
             secs = min(secs, max(5.0, seconds_to_next_open() + 30))
         state.status["next_update_ts"] = time.time() + secs
-        state.wake.wait(secs)
+        end, last = time.time() + secs, time.time()
+        while time.time() < end:
+            if state.wake.wait(min(20.0, max(0.5, end - time.time()))):
+                break
+            if time.time() - last > 90:            # the clock jumped: the Mac was asleep. Scan again right away.
+                log(f"Woke after {time.time() - last:.0f}s asleep: starting a fresh scan now")
+                break
+            last = time.time()
         state.wake.clear()
 
 

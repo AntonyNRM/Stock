@@ -1092,9 +1092,29 @@ class TradeManager:
             return False, f"expires in {days:.1f} days and the model is only {sure:.0f}% sure (needs {need:.0f}%)"
         return True, ""
 
+    def _signals_stale(self, exchange: str) -> str | None:
+        """Auto trades only act on a scan made AFTER today's market open and not too old (9 Dec: the Mac slept
+        through 9:15 and Auto buy bought at 9:36 from the 8:45 pre-market scan)."""
+        ts = (self.get_payload() or {}).get("generated_ts")
+        if not ts:
+            return None
+        now = now_ist()
+        hh, mm = (9, 0) if exchange == "MCX" else (9, 15)
+        opened = now.replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp()
+        if ts < opened:
+            return "signals are from before today's market open: waiting for a fresh scan"
+        age = (time.time() - ts) / 60
+        lim = float(self.cfg.get("bot_max_signal_age_min", 40))
+        if age > lim:
+            return f"signals are {age:.0f} min old (limit {lim:.0f}): waiting for a fresh scan"
+        return None
+
     def _bot_quality(self, row: dict, o: dict, sure: float) -> str | None:
         """Why this pick is not good enough for an automatic trade (None = OK). Added after the 8 Dec losses:
         weak picks (25-45% confidence), calls on a falling market, and late buys locked in by the 3:15 square-off."""
+        stale = self._signals_stale(o.get("exchange") or "NSE")
+        if stale:
+            return stale
         conf = float(row.get("confidence") or 0)
         if conf < float(self.cfg.get("bot_min_confidence", 45)):
             return f"signal confidence {conf:.0f}% is below {self.cfg.get('bot_min_confidence', 45)}%"
