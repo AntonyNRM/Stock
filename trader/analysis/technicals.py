@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 MIN_BARS = 30
 
 # Higher timeframes decide direction; lower ones refine timing.
-TF_WEIGHTS = {"5m": 0.5, "10m": 0.6, "20m": 0.7, "30m": 0.8, "1h": 1.0, "2h": 1.0,
+TF_WEIGHTS = {"1m": 0.25, "2m": 0.3, "3m": 0.35, "4m": 0.4, "5m": 0.5, "10m": 0.6, "20m": 0.7, "30m": 0.8, "1h": 1.0, "2h": 1.0,
               "3h": 1.0, "4h": 1.0, "1d": 1.3, "1M": 0.8}
 
 
@@ -160,6 +160,22 @@ def analyse_tf(tf: str, candles: list[tuple]) -> TFResult:
             parts.append((1, 0.8)); notes.append("higher highs & higher lows")
         elif not hh and not hl:
             parts.append((-1, 0.8)); notes.append("lower highs & lower lows")
+
+    # Buyers vs sellers: volume on up-bars against volume on down-bars over the last 20 bars, and volume surges
+    vols = [c[5] for c in candles[-20:]]
+    if sum(vols) > 0:
+        up = sum(c[5] for c in candles[-20:] if c[4] > c[1])
+        dn = sum(c[5] for c in candles[-20:] if c[4] < c[1])
+        press = (up - dn) / max(1.0, up + dn)
+        parts.append((press, 1.0))
+        if press >= 0.3: notes.append(f"buyers stronger ({press:+.0%} volume on up-bars)")
+        elif press <= -0.3: notes.append(f"sellers stronger ({press:+.0%} volume on down-bars)")
+        avg = sum(vols) / len(vols)
+        last3 = sum(c[5] for c in candles[-3:]) / 3
+        if avg and last3 >= 1.8 * avg:
+            moving_up = candles[-1][4] >= candles[-3][1]
+            parts.append((1 if moving_up else -1, 0.6))
+            notes.append(f"volume surge {last3 / avg:.1f}x {'with buying' if moving_up else 'with selling'}")
 
     pv, pname = candle_pattern(candles)
     if pname:

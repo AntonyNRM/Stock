@@ -156,7 +156,7 @@ function toggleTheme(){const t=document.documentElement.dataset.theme==='dark'?'
 <script>
 const EMBED=JSON.parse(document.getElementById('data').textContent);const LIVE=!EMBED;
 let D=EMBED,ST=null,tab=location.hash.slice(1)||'overview',openRows=new Set();
-const TFS=["5m","10m","20m","30m","1h","2h","3h","4h","1d","1M"];
+const TFS=["1m","2m","3m","4m","5m","10m","20m","30m","1h","2h","3h","4h","1d","1M"];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=(v,d=2)=>v==null||v===''?'–':Number(v).toLocaleString('en-IN',{maximumFractionDigits:d});
 const inr=v=>v==null?'–':'₹'+num(v,0);

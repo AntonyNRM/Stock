@@ -1,6 +1,7 @@
 """Fetch candles from SmartAPI, cache them as JSON, and build every timeframe we analyse.
 
-Angel gives 5m, 10m, 30m, 1h and 1d candles directly. The others are built from them:
+Angel gives 1m, 5m, 10m, 30m, 1h and 1d candles directly. The others are built from them:
+  1m  -> 2m, 3m, 4m   (today and the last 2 sessions: the minute-by-minute picture)
   5m  -> 10m, 20m, 30m
   1h  -> 2h, 3h, 4h
   1d  -> 1 month
@@ -16,10 +17,11 @@ from trader.data.cache import JsonCache
 # Candle = (datetime, open, high, low, close, volume)
 Candle = tuple
 
-TIMEFRAMES = ["5m", "10m", "20m", "30m", "1h", "2h", "3h", "4h", "1d", "1M"]
+TIMEFRAMES = ["1m", "2m", "3m", "4m", "5m", "10m", "20m", "30m", "1h", "2h", "3h", "4h", "1d", "1M"]
 
 # base interval -> (Angel interval name, days of history, cache max age in seconds)
 BASE = {
+    "1m": ("ONE_MINUTE", 3, 60),
     "5m": ("FIVE_MINUTE", 12, 5 * 60),
     "1h": ("ONE_HOUR", 90, 30 * 60),
     "1d": ("ONE_DAY", 800, 6 * 3600),
@@ -79,8 +81,12 @@ def resample_monthly(candles: list[Candle]) -> list[Candle]:
 
 
 def build_timeframes(base: dict[str, list[Candle]]) -> dict[str, list[Candle]]:
-    m5, h1, d1 = base.get("5m", []), base.get("1h", []), base.get("1d", [])
+    m1, m5, h1, d1 = base.get("1m", []), base.get("5m", []), base.get("1h", []), base.get("1d", [])
     return {
+        "1m": m1,
+        "2m": resample_intraday(m1, 2),
+        "3m": resample_intraday(m1, 3),
+        "4m": resample_intraday(m1, 4),
         "5m": m5,
         "10m": resample_intraday(m5, 10),
         "20m": resample_intraday(m5, 20),

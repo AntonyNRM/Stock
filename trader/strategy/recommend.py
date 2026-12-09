@@ -135,7 +135,7 @@ def explain(s: Scored) -> dict:
     bull = sum(1 for r in valid if r.score > 0.1)
     bear = sum(1 for r in valid if r.score < -0.1)
     chart = [f"Bullish on {bull}, bearish on {bear}, neutral on {len(valid) - bull - bear} of {len(valid)} timeframes"]
-    for tf in ("1M", "1d", "4h", "1h", "30m", "5m"):
+    for tf in ("1M", "1d", "4h", "1h", "30m", "5m", "1m"):
         r = t.per_tf.get(tf)
         if r and r.score is not None and r.notes:
             chart.append(f"{tf}: {', '.join(r.notes[:3])}")
@@ -190,7 +190,7 @@ def flow(s: Scored) -> dict:
     n, l = s.news, s.links or {}
     has_news = n.trusted_count > 0
     w_chart = 0.40 if has_news else 0.85
-    ins = [{"label": "Chart (10 timeframes)", "sub": f"{_trend_word(s.tech.score)} on {round(s.tech.alignment * 100)}% of timeframes",
+    ins = [{"label": "Chart (1m to 1 month, 14 timeframes)", "sub": f"{_trend_word(s.tech.score)} on {round(s.tech.alignment * 100)}% of timeframes",
             "effect": round(w_chart * s.tech.score, 3), "kind": "chart"}]
     top = n.headlines[0]["title"] if n.headlines else "no trusted news"
     ins.append({"label": f"Own news ({n.trusted_count})", "sub": top, "effect": round(0.45 * s.news_part if has_news else 0, 3),

@@ -242,7 +242,7 @@ class Pipeline:
                 self.cache.set("india_vix", vix)
             else:
                 vix = self.cache.get("india_vix")
-            self.log(f"Analysing {len(universe)} instruments on 10 timeframes ...")
+            self.log(f"Analysing {len(universe)} instruments on 14 timeframes ...")
             avg_vol: dict[str, float] = {}
             store = CandleStore(self.client, self.cache)
             techs, last_bar = {}, None
@@ -253,10 +253,11 @@ class Pipeline:
                 vols = [b[5] for b in (base.get("1d") or [])[-21:-1] if len(b) > 5 and b[5]]
                 if vols:
                     avg_vol[u.token] = sum(vols) / len(vols)
-                bars = base["5m"] or base["1d"]
+                bars = base.get("1m") or base["5m"] or base["1d"]
                 if bars:
-                    if base["5m"] and (last_bar is None or base["5m"][-1][0] > last_bar):
-                        last_bar = base["5m"][-1][0]
+                    newest = (base.get("1m") or base["5m"] or [None])[-1]
+                    if newest and (last_bar is None or newest[0] > last_bar):
+                        last_bar = newest[0]
                     prices.setdefault(u.token, bars[-1][4])
             missing = [u.key for u in universe if not prices.get(u.token)]
             if missing:

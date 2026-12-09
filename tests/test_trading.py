@@ -1221,3 +1221,13 @@ def test_auto_entries_need_short_charts_to_agree(tmp_path, monkeypatch):
     assert tm._bot_quality(row, o, 70) is None
     put = dict(o, symbol="SENSEX11DEC2685200PE")             # a put needs the short charts falling
     assert "fall" in tm._bot_quality(row, put, 70)
+
+
+def test_auto_entries_need_minute_charts_to_agree(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    o = {"kind": "stock", "symbol": "INFY-EQ", "exchange": "NSE", "side": "BUY"}
+    tf = {"1m": -0.2, "2m": -0.1, "3m": 0.2, "4m": 0.3, "5m": 0.3, "10m": 0.3, "20m": 0.3}
+    why = tm._bot_quality({"confidence": 60, "action": "BUY", "timeframes": tf}, o, 70)
+    assert why and "only 2 of 4" in why
+    tf["2m"] = 0.05
+    assert tm._bot_quality({"confidence": 60, "action": "BUY", "timeframes": tf}, o, 70) is None

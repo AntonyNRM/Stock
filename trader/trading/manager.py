@@ -1163,6 +1163,15 @@ class TradeManager:
             if against:
                 return (f"short-term charts don't confirm the {'rise' if d == 'up' else 'fall'} yet "
                         f"({', '.join(against)}; each needs {'+' if sg > 0 else '-'}{mn})")
+        micro = [tf for tf in (self.cfg.get("bot_micro_tfs") or ["1m", "2m", "3m", "4m"]) if tfs.get(tf) is not None]
+        if micro and self.cfg.get("bot_require_short_tf", True):
+            d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), o.get("side") or row.get("action"))
+            sg = 1 if d == "up" else -1
+            ok = sum(1 for tf in micro if tfs[tf] * sg > 0)
+            need = min(len(micro), int(self.cfg.get("bot_micro_need", 3)))
+            if ok < need:
+                return (f"minute charts don't confirm the {'rise' if d == 'up' else 'fall'} right now: only {ok} of "
+                        f"{len(micro)} ({', '.join(f'{tf} {tfs[tf]:+.2f}' for tf in micro)}) agree, needs {need}")
         mc, lim = self.market_change, float(self.cfg.get("bot_trend_filter_pct", 0.3))
         if mc is not None and lim and ex != "MCX":
             d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), o.get("side") or row.get("action"))

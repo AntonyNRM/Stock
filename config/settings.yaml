@@ -24,6 +24,8 @@ trading:
   bot_require_short_tf: true  # auto entries need the 5m/10m/20m charts of the underlying to agree (9 Dec audit)
   bot_short_tfs: [5m, 10m, 20m]
   bot_short_tf_min: 0.1
+  bot_micro_tfs: [1m, 2m, 3m, 4m]   # and at least bot_micro_need of the minute charts must lean the same way
+  bot_micro_need: 3
   bot_max_signal_age_min: 40   # auto trades wait for a scan made after the market open and newer than this
   allow_live: false           # REAL orders stay blocked until YOU change this to true
   paper_capital_inr: 100000   # virtual money for paper trades
