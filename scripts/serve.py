@@ -82,6 +82,7 @@ def seconds_to_next_open(t=None) -> float:
 
 def loop(state: State, settings: dict, pipe: Pipeline, log) -> None:
     srv = settings.get("server", {})
+    state.pipe = pipe                                 # lets /api/status show the scan's progress
     failures = 0
     while True:
         state.status["state"] = "updating"
@@ -183,7 +184,8 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 self._send(200, b'{"status":' + json.dumps(state.analysis_status).encode() + b',"data":' + body + b'}',
                            "application/json")
             elif self.path.startswith("/api/status"):
-                st = dict(state.status, market=market_status())       # market open/closed as of NOW, not the last scan
+                st = dict(state.status, market=market_status(),
+                          progress=getattr(getattr(state, "pipe", None), "progress", None) if state.status.get("state") == "updating" else None)       # market open/closed as of NOW, not the last scan
                 self._send(200, json.dumps(st, default=str).encode(), "application/json")
             elif self.path.startswith("/api/live"):
                 lq = getattr(state, "live", None)

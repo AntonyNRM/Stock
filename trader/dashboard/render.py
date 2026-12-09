@@ -231,7 +231,7 @@ function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
  if(!ST){el.innerHTML='<span><span class="dot starting"></span>Connecting…</span>';return}
  const nx=ST.next_update_ts?Math.max(0,Math.round((ST.next_update_ts-Date.now()/1000)/60)):null;
- const lbl={live:'Live',updating:'Updating now…',error:'Last update failed',starting:'Starting…'}[ST.state]||ST.state;
+ const lbl={live:'Live',updating:'Updating now…'+(ST.progress?' ('+ST.progress+')':''),error:'Last update failed',starting:'Starting…'}[ST.state]||ST.state;
  el.innerHTML=`<span><span class="dot ${ST.state}"></span>${lbl}</span><span>Updated ${ago(ST.last_update_ts)}</span>${ST.state!=='updating'&&nx!=null?`<span>Next update in ${nx} min</span>`:''}<span>${esc(ST.market&&ST.market.label)}</span>${D?`<span>${esc(D.data_note)}</span>`:''}<span id="lqst"></span><button class="btn" id="rf" title="Re-run the full analysis (charts, news, signals). Prices update by themselves every 2 seconds.">Refresh analysis</button>${ST.last_error?`<span class="flag">${esc(ST.last_error)}</span>`:''}`;
  document.getElementById('rf').onclick=async()=>{await fetch('/api/refresh',{method:'POST'});ST.state='updating';drawStatus()};applyLive()}
 function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recommendations,H=R.holdings||[];EK.length=0;

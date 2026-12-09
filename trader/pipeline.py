@@ -246,7 +246,8 @@ class Pipeline:
             avg_vol: dict[str, float] = {}
             store = CandleStore(self.client, self.cache)
             techs, last_bar = {}, None
-            for u in universe:
+            for i, u in enumerate(universe):
+                self.progress = f"charts {i + 1}/{len(universe)}"       # shown in the header while a scan runs
                 use_cache = self.offline or not (status["nse_open"] if u.exchange != "MCX" else status["mcx_open"])
                 base = store.base_candles(u.exchange, u.token, offline=use_cache)
                 techs[u.key] = analyse_all(build_timeframes(base))
@@ -258,6 +259,7 @@ class Pipeline:
                     if base["5m"] and (last_bar is None or base["5m"][-1][0] > last_bar):
                         last_bar = base["5m"][-1][0]
                     prices.setdefault(u.token, bars[-1][4])
+            self.progress = "news and signals"
             missing = [u.key for u in universe if not prices.get(u.token)]
             if missing:
                 warnings.append(f"No price data for: {', '.join(missing)}")
