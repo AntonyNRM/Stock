@@ -1156,3 +1156,19 @@ def test_scheduled_auto_buy_skips_weekends_holidays_and_closed_markets(tmp_path,
     assert not (tm.state.get("best") or {}).get("on") and "waiting" in tm.state["best_schedule"]["note"]
     tm.best_schedule({"on": False})
     assert not tm.state["best_schedule"]["on"]
+
+
+def test_schedule_restarts_a_run_left_on_overnight(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    clock = {"t": datetime(2026, 12, 8, 23, 44, tzinfo=M.IST)}           # started late at night, after the stop time
+    monkeypatch.setattr(M, "now_ist", lambda: clock["t"])
+    tm.best_schedule({"on": True, "cats": ["stocks"], "start": "09:15", "stop": "23:00", "budget": 100000})
+    tm.best_buy({"on": True, "cats": ["stocks"], "budget": 100000, "use_pct": 50, "picks": 1})
+    tm._schedule_tick()
+    assert tm.state["best"]["on"]                                       # started by hand after 23:00: not stopped
+    clock["t"] = datetime(2026, 12, 9, 8, 0, tzinfo=M.IST)             # Mac slept through midnight: still "on"
+    tm._schedule_tick()
+    assert not tm.state["best"]["on"] and "next start today at 09:15" in tm.state["best_schedule"]["note"]
+    clock["t"] = datetime(2026, 12, 9, 9, 15, tzinfo=M.IST)
+    tm._schedule_tick(); tm._best_tick()
+    assert tm.state["best"]["on"] and str(tm.state["best"]["started"]).startswith("2026-12-09")

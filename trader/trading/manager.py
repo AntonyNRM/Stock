@@ -1166,6 +1166,11 @@ class TradeManager:
             sc["note"] = "not a trading day"
             return
         b = self.state.get("best") or {}
+        if b.get("on") and str(b.get("started"))[:10] != day:
+            # yesterday's run (e.g. the Mac slept through midnight): close it first so today's scheduled run can start
+            self._bot_stop("best", b, "new day (the ⏰ schedule starts a fresh run)", exit_open=False)
+        if hm < sc["start"] and sc.get("last_start_day") != day:
+            sc["note"] = f"next start today at {sc['start']}"
         if sc["start"] <= hm < sc["stop"] and sc.get("last_start_day") != day:
             nse = any(c in sc["cats"] for c in ("stocks", "indexopt", "options", "futures"))
             mcx = any(c in sc["cats"] for c in ("commodities", "comopt"))
@@ -1192,7 +1197,9 @@ class TradeManager:
                 self.dlog.write("ERROR", f"Scheduled Auto buy could not start: {e}", None)
         elif hm >= sc["stop"] and sc.get("last_stop_day") != day:
             sc["last_stop_day"] = day
-            if b.get("on"):
+            sc["note"] = f"stopped for today at {sc['stop']}; next start on the next trading day at {sc['start']}"
+            # stop a run that was going during the window; one you start by hand after the stop time keeps running
+            if b.get("on") and str(b.get("started"))[11:16] < sc["stop"]:
                 self._bot_stop("best", b, f"scheduled stop at {sc['stop']}", exit_open=False)
                 sc["note"] = f"stopped at {hm}; open trades still exit by their own stops and square-off"
                 self.dlog.write("BOT", f"Scheduled Auto buy stopped at {hm}", None)
@@ -1210,7 +1217,9 @@ class TradeManager:
         if st["net"] >= b["profit_target"]:
             return self._bot_stop("best", b, f"profit target reached (+₹{st['net']:,.0f})")
         if str(b["started"])[:10] != now_ist().strftime("%Y-%m-%d"):
-            return self._bot_stop("best", b, "new day", exit_open=False)
+            why = ("new day (the ⏰ schedule starts a fresh run)" if (self.state.get("best_schedule") or {}).get("on")
+                   else "new day: Auto buy runs one day at a time; tick ⏰ to start it by itself every trading day")
+            return self._bot_stop("best", b, why, exit_open=False)
         for t in self._bot_trades(b):
             if t["state"] in ("CANCELLED", "EXPIRED") and t["token"] not in (b.get("skipped") or []):
                 b.setdefault("skipped", []).append(t["token"])
