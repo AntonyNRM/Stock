@@ -1151,6 +1151,18 @@ class TradeManager:
         last = self.cfg.get("bot_last_entry_mcx", "22:30") if ex == "MCX" else self.cfg.get("bot_last_entry", "14:30")
         if now_ist().strftime("%H:%M") >= str(last):
             return f"too late in the day for a new auto trade (after {last}; the square-off would lock in any loss)"
+        # The signal leans on the 1h-1d charts (a swing view). Intraday auto entries also need the SHORT charts of the
+        # underlying (5m, 10m, 20m) pointing the same way, so we don't buy calls while the index is sliding (8 Dec).
+        tfs = row.get("timeframes") or {}
+        need_tf = [tf for tf in (self.cfg.get("bot_short_tfs") or ["5m", "10m", "20m"]) if tfs.get(tf) is not None]
+        if need_tf and self.cfg.get("bot_require_short_tf", True):
+            d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), o.get("side") or row.get("action"))
+            sg = 1 if d == "up" else -1
+            mn = float(self.cfg.get("bot_short_tf_min", 0.1))
+            against = [f"{tf} {tfs[tf]:+.2f}" for tf in need_tf if tfs[tf] * sg < mn]
+            if against:
+                return (f"short-term charts don't confirm the {'rise' if d == 'up' else 'fall'} yet "
+                        f"({', '.join(against)}; each needs {'+' if sg > 0 else '-'}{mn})")
         mc, lim = self.market_change, float(self.cfg.get("bot_trend_filter_pct", 0.3))
         if mc is not None and lim and ex != "MCX":
             d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), o.get("side") or row.get("action"))

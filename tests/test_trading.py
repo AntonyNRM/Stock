@@ -1209,3 +1209,15 @@ def test_claude_money_and_scheduled_budget_follow_results(tmp_path, monkeypatch)
     assert tm.snapshot()["best"]["schedule"]["budget_now"] == 77000.0
     tm.best_schedule({"on": True, "cats": ["stocks"], "start": "09:15", "stop": "23:00", "budget": 77000})
     assert tm.state["best_schedule"]["budget"] == 80000.0           # re-saving the shown amount does not reset it
+
+
+def test_auto_entries_need_short_charts_to_agree(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    o = {"kind": "option_buy", "symbol": "SENSEX11DEC2685200CE", "exchange": "BFO", "side": "BUY"}
+    row = {"confidence": 60, "action": "BUY", "timeframes": {"5m": -0.3, "10m": 0.2, "20m": 0.4, "1d": 0.6}}
+    why = tm._bot_quality(row, o, 70)
+    assert why and "5m -0.30" in why                        # call while the 5-minute chart falls: skipped
+    row["timeframes"]["5m"] = 0.25
+    assert tm._bot_quality(row, o, 70) is None
+    put = dict(o, symbol="SENSEX11DEC2685200PE")             # a put needs the short charts falling
+    assert "fall" in tm._bot_quality(row, put, 70)
