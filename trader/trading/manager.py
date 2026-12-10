@@ -888,6 +888,63 @@ class TradeManager:
             except Exception as e:
                 b["status"] = f"could not place: {e}"
 
+    # ---- missed picks: top picks Auto buy did NOT buy, with the reason and how they did afterwards ---------------
+    def _miss(self, p: dict, why: str) -> str:
+        """Record a skipped top pick once per day (reason kept up to date) so you can judge if the rules cost money."""
+        day = now_ist().strftime("%Y-%m-%d")
+        box = self.state.setdefault("missed", {}).setdefault(day, {})
+        o = p["row"].get("order") or {}
+        m = box.get(p["token"])
+        if m is None:
+            if len(box) >= 40 or float(p.get("sure") or 0) < float(self.cfg.get("missed_min_sure", 50)):
+                return why
+            bk = self._book_cached(o.get("exchange") or "NSE", p["token"]) or {}
+            sg = 1 if p["side"] == "BUY" else -1
+            px = (bk.get("ask") if sg > 0 else bk.get("bid")) or bk.get("ltp") or p["row"].get("entry")
+            units = int(p.get("units") or 1) if o.get("kind") != "stock" else 1
+            m = box[p["token"]] = {"time": now_ist().strftime("%H:%M"), "symbol": p["symbol"], "tab": p.get("tab"),
+                                   "side": p["side"], "exchange": o.get("exchange") or "NSE", "sure": p["sure"],
+                                   "confidence": p.get("confidence"), "price": px, "target": p["row"].get("target"),
+                                   "stop": p["row"].get("stop"), "units": units,
+                                   "unit": "share" if o.get("kind") == "stock" else "lot",
+                                   "mult": float(p["row"].get("mult") or o.get("mult") or 1), "reasons": []}
+        r = why.split(": ", 1)[-1]
+        if not m["reasons"] or m["reasons"][-1]["why"] != r:
+            m["reasons"].append({"t": now_ist().strftime("%H:%M"), "why": r})
+            m["reasons"] = m["reasons"][-6:]
+        return why
+
+    def _missed_tick(self) -> None:
+        day = now_ist().strftime("%Y-%m-%d")
+        allm = self.state.get("missed") or {}
+        for d in [d for d in allm if d < (now_ist() - timedelta(days=10)).strftime("%Y-%m-%d")]:
+            allm.pop(d, None)
+        bought = {t["token"] for t in self.state["trades"] if str(t.get("created", "")).startswith(day)
+                  and t["state"] in ("OPEN", "EXITING", "CLOSED", "PENDING")}
+        for tok, m in (allm.get(day) or {}).items():
+            m["bought_later"] = tok in bought
+            bk = self._book_cached(m["exchange"], tok, 600) or {}
+            sg = 1 if m["side"] == "BUY" else -1
+            px = (bk.get("bid") if sg > 0 else bk.get("ask")) or bk.get("ltp")       # what you could sell it at now
+            if not px or not m.get("price"):
+                continue
+            m["now"] = px
+            m["best"] = max(m.get("best") or px, px) if sg > 0 else min(m.get("best") or px, px)
+            m["worst"] = min(m.get("worst") or px, px) if sg > 0 else max(m.get("worst") or px, px)
+            if not m.get("hit"):
+                if m.get("target") and (px - m["target"]) * sg >= 0:
+                    m["hit"] = f"target at {now_ist().strftime('%H:%M')}"
+                elif m.get("stop") and (px - m["stop"]) * sg <= 0:
+                    m["hit"] = f"stop at {now_ist().strftime('%H:%M')}"
+            per = m["units"] * m["mult"]
+            m["pnl_now"] = round((px - m["price"]) * sg * per)
+            m["pnl_best"] = round((m["best"] - m["price"]) * sg * per)
+            m["pnl_worst"] = round((m["worst"] - m["price"]) * sg * per)
+
+    def missed(self, day: str | None = None) -> list[dict]:
+        day = day or now_ist().strftime("%Y-%m-%d")
+        return sorted((self.state.get("missed") or {}).get(day, {}).values(), key=lambda m: m["time"])
+
     def _prune_skipped(self, b: dict) -> tuple[set, dict, float]:
         """Skipped picks are retried after skip_retry_min minutes. Returns (still skipped, {token: when}, seconds)."""
         at = b.setdefault("skipped_at", {})
@@ -1405,23 +1462,23 @@ class TradeManager:
                 continue
             if p["token"] in skipped:
                 left = (retry - (time.time() - at.get(p["token"], time.time()))) / 60
-                whys.append(f"{p['symbol']}: skipped earlier, tries again in {max(1, left):.0f} min")
+                whys.append(self._miss(p, f"{p['symbol']}: skipped earlier, tries again in {max(1, left):.0f} min"))
                 continue
             o_ = p["row"]["order"]
             if (p.get("key"), self._direction_of(o_.get("kind", "stock"), o_["symbol"], p["side"])) in blocked:
                 self.dlog.write("SKIP", f"{p['symbol']}: same direction on {p.get('key')} lost in the last 30 min", None, every=300)
-                whys.append(f"{p['symbol']}: same direction lost in the last 30 min")
+                whys.append(self._miss(p, f"{p['symbol']}: same direction lost in the last 30 min"))
                 continue
             ok, why_x = self._near_expiry_ok(o_, p["sure"])
             if not ok:
                 self.dlog.write("SKIP", f"{p['symbol']}: {why_x}", None, every=300)
-                whys.append(f"{p['symbol']}: {why_x}")
+                whys.append(self._miss(p, f"{p['symbol']}: {why_x}"))
                 continue
             bad = self._bot_quality(p["row"], o_, p["sure"], b["mode"])
             if bad:
                 self.dlog.write("SKIP", f"{p['symbol']}: {bad}", None, every=300)
                 last_bad = f"{p['symbol']}: {bad}"
-                whys.append(last_bad)
+                whys.append(self._miss(p, last_bad))
                 continue
             n = int(share // p["need"]) if p["need"] else 0
             if p["row"]["order"].get("kind") == "stock":
@@ -1439,10 +1496,10 @@ class TradeManager:
                     n, rest = 1, True                              # your choice: rest 1 lot in the book, wait for sellers
                 if n < 1:
                     self.dlog.write("SKIP", f"{p['symbol']}: order book too thin for 1 lot ({p['liq_why']})", None, every=300)
-                    whys.append(f"{p['symbol']}: order book too thin for 1 lot ({p['liq_why']})")
+                    whys.append(self._miss(p, f"{p['symbol']}: order book too thin for 1 lot ({p['liq_why']})"))
                     continue
             if n < 1:
-                whys.append(f"{p['symbol']}: ₹{share:,.0f} per pick can't cover 1 lot (₹{p['need']:,.0f})")
+                whys.append(self._miss(p, f"{p['symbol']}: ₹{share:,.0f} per pick can't cover 1 lot (₹{p['need']:,.0f})"))
                 continue
             min_net = float(self.cfg.get("min_auto_net_profit_inr", self.cfg.get("min_stock_net_profit_inr", 1000)))
             net_t = self._net_at_target(p["row"], o_, n)
@@ -1450,7 +1507,7 @@ class TradeManager:
                 self.dlog.write("SKIP", f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges (minimum ₹{min_net:,.0f})",
                                 None, every=300)
                 last_bad = f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges"
-                whys.append(last_bad)
+                whys.append(self._miss(p, last_bad))
                 continue
             row, o = p["row"], p["row"]["order"]
             max_loss_pct = float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5))
@@ -2153,6 +2210,10 @@ class TradeManager:
                 self._best_tick()
             except Exception as e:
                 self.log(f"Auto buy best error: {e}")
+            try:
+                self._missed_tick()
+            except Exception as e:
+                self.log(f"Missed picks error: {e}")
             self.last_tick = now_ist().strftime("%H:%M:%S")
             self._save()
 
@@ -2941,6 +3002,7 @@ class TradeManager:
             best["schedule"] = dict(sc, budget_now=self._sched_budget(sc)) if sc else {}
             best["min_sure"] = {"paper": self.min_sure("paper"), "real": self.min_sure("real")}
             best["min_conf"] = {"paper": self.min_conf("paper"), "real": self.min_conf("real")}
+            best["missed"] = self.missed()
             best["thin_rest"] = {"paper": self.thin_rest("paper"), "real": self.thin_rest("real")}
             return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],

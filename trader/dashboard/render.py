@@ -459,8 +459,17 @@ async function autoStop(c){const x=confirm('Stop Auto Trade.\n\nOK = stop AND ex
  try{await api('/api/autotrade',{cat:c,on:false,exit_open:x});pollTrades()}catch(e){alert(e.message)}}
 const BEST_CATS=[['stocks','Stocks'],['indexopt','Index options'],['options','Stock options'],['commodities','Commodities'],['comopt','Commodity options'],['futures','Futures']];
 function bestCats(){return [...document.querySelectorAll('#bestbar input.bc:checked')].map(x=>x.value)}
+function drawMissed(B){const el=document.getElementById('bestMissed');if(!el)return;const M=B.missed||[];
+ if(!M.length){el.innerHTML='';return}
+ const rs=v=>v==null?'–':`<span class="${v>0?'up':v<0?'down':''}">${v>0?'+':''}₹${num(v,0)}</span>`;
+ el.innerHTML=`<details style="margin-top:8px"><summary class="sub" style="cursor:pointer"><b>Missed picks today (${M.length})</b>: top picks Auto buy did NOT buy, why, and what 1 lot (or share) would have made since. Click to open.</summary>
+ <table><thead><tr><th>Time</th><th>Pick</th><th>Sure</th><th>Why not bought</th><th>Price then</th><th>Now</th><th>If bought: now</th><th>Best</th><th>Worst</th><th>Hit</th></tr></thead><tbody>
+ ${M.map(m=>`<tr><td>${m.time}</td><td><b>${esc(m.side)}</b> ${esc(m.symbol)}<br><small class="sub">${esc(m.tab||'')} · per 1 ${m.unit}</small></td><td>${m.sure}%</td>
+ <td><small>${m.reasons.map(r=>`${r.t} ${esc(r.why)}`).join('<br>')}</small>${m.bought_later?'<br><small class="up">bought later</small>':''}</td>
+ <td>${num(m.price,2)}</td><td>${m.now!=null?num(m.now,2):'–'}</td><td>${rs(m.pnl_now)}</td><td>${rs(m.pnl_best)}</td><td>${rs(m.pnl_worst)}</td><td>${esc(m.hit||'–')}</td></tr>`).join('')}
+ </tbody></table><div class="sub">Before charges. "Best" and "Worst" are the highest and lowest it went after the skip. "Hit" = which the signal's target or stop was reached first.</div></details>`}
 function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){el.style.display='none';return}el.style.display='block';
- const B=TR.best||{},on=!!B.on;
+ const B=TR.best||{},on=!!B.on;setTimeout(()=>drawMissed(B),0);
  if(!document.getElementById('bestForm')){const saved=B.cats&&B.cats.length?B.cats:((B.schedule||{}).cats||['stocks','indexopt','comopt']);
   el.innerHTML=`<div class="bestp" id="bestP"><div class="hd" id="bestForm"><b class="t">⚡ Auto buy best picks</b>
   <span class="sub">Tick where it may invest. It ranks by how SURE the model is (win chance + confidence), then by return, and buys the top picks with part of your budget, then sells on its own.</span></div>
@@ -475,7 +484,7 @@ function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){e
   <span id="bestBtn"></span></div>
   <div class="hd" style="margin-top:6px"><label class="ck" title="Starts Auto buy by itself at the start time on every trading day (Mon-Fri, when the ticked markets are open) and stops it at the stop time. Uses the boxes, budget, % and mode above."><input type="checkbox" id="bestSched" ${(B.schedule||{}).on?'checked':''} onchange="bestSchedule(this)"> ⏰ Run by itself every trading day</label>
   <span>from <input type="time" id="bestStartT" value="${(B.schedule||{}).start||'09:15'}" onchange="bestSchedReapply()"> to <input type="time" id="bestStopT" value="${(B.schedule||{}).stop||'23:00'}" onchange="bestSchedReapply()"></span>
-  <span class="sub" id="bestSchedNote"></span></div><div id="bestRun"></div><div id="bestRank"></div></div>`}
+  <span class="sub" id="bestSchedNote"></span></div><div id="bestRun"></div><div id="bestRank"></div><div id="bestMissed"></div></div>`}
  document.getElementById('bestP').classList.toggle('on',on);
  {const sc=B.schedule||{},n=document.getElementById('bestSchedNote');if(n)n.textContent=sc.on?`Scheduled ${sc.start}–${sc.stop} (${(sc.mode||'paper').toUpperCase()})${sc.budget_now!=null?' · budget now ₹'+num(sc.budget_now,0):''}${sc.note?' · '+sc.note:''}`:'';}
  document.getElementById('bestBtn').innerHTML=on?`<button class="btn danger" onclick="bestStop()">■ Stop Auto buy</button>`:`<button class="btn primary" onclick="bestStart()">▶ Start Auto buy (${document.getElementById('bestMode').value==='real'?'REAL':'paper'})</button>`;

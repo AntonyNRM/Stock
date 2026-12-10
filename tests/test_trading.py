@@ -1272,3 +1272,18 @@ def test_rest_order_on_thin_book_fills_only_when_sellers_come(tmp_path, monkeypa
     assert new["state"] == "OPEN" and new["entry_price"] == 100.0
     tm.set_thin_rest("paper", True)
     assert tm.thin_rest("paper") and not tm.thin_rest("real")
+
+
+def test_missed_picks_record_reason_and_what_happened(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    tm.set_min_sure("paper", 95)                                   # nothing passes: everything is "missed"
+    tm.best_buy({"on": True, "cats": ["stocks", "indexopt"], "budget": 100000, "use_pct": 50, "picks": 1})
+    tm.book["NFO:n1"] = M.book_of({"ltp": 100, "tradeVolume": 9000, "depth": _depth(99.5, 5000, 100, 5000)})
+    tm.tick()
+    ms = {m["symbol"]: m for m in tm.missed()}
+    m = ms["NIFTY09DEC2625000CE"]
+    assert "needs 95%" in m["reasons"][0]["why"] and m["price"] == 100
+    tm.book["NFO:n1"] = M.book_of({"ltp": 110, "tradeVolume": 9000, "depth": _depth(110, 5000, 110.5, 5000)})
+    tm._missed_tick()
+    assert m["now"] == 110 and m["pnl_now"] == 10 * 25 and m["pnl_best"] == 250
+    assert tm.snapshot()["best"]["missed"]
