@@ -918,7 +918,7 @@ class TradeManager:
                 if (r.get("key"), self._direction_of(o.get("kind", "stock"), o["symbol"], o.get("side") or r["action"])) in blocked:
                     continue
                 sure_r = ((e.get("win_prob") or 0) + (r.get("confidence") or 0)) / 2
-                if not self._near_expiry_ok(o, sure_r)[0] or self._bot_quality(r, o, sure_r):
+                if not self._near_expiry_ok(o, sure_r)[0] or self._bot_quality(r, o, sure_r, b["mode"]):
                     continue
                 n_sh = None
                 if o.get("kind") == "stock":
@@ -1147,7 +1147,22 @@ class TradeManager:
             return f"signals are {age:.0f} min old (limit {lim:.0f}): waiting for a fresh scan"
         return None
 
-    def _bot_quality(self, row: dict, o: dict, sure: float) -> str | None:
+    def min_sure(self, mode: str) -> float:
+        """Minimum 'sure' % for automatic entries, per mode: set on the Auto buy bar, else trading.bot_min_sure."""
+        v = (self.state.get("min_sure") or {}).get(mode)
+        return float(v if v is not None else self.cfg.get("bot_min_sure", 60))
+
+    def set_min_sure(self, mode: str, value) -> dict:
+        v = float(value)
+        if not 40 <= v <= 95:
+            raise ValueError("Min sure must be between 40 and 95%")
+        with self.lock:
+            self.state.setdefault("min_sure", {})["real" if mode == "real" else "paper"] = round(v)
+            self.dlog.write("BOT", f"Min sure for {mode.upper()} auto trades set to {v:.0f}%", None)
+            self._save()
+        return self.state["min_sure"]
+
+    def _bot_quality(self, row: dict, o: dict, sure: float, mode: str = "paper") -> str | None:
         """Why this pick is not good enough for an automatic trade (None = OK). Added after the 8 Dec losses:
         weak picks (25-45% confidence), calls on a falling market, and late buys locked in by the 3:15 square-off."""
         stale = self._signals_stale(o.get("exchange") or "NSE")
@@ -1156,8 +1171,9 @@ class TradeManager:
         conf = float(row.get("confidence") or 0)
         if conf < float(self.cfg.get("bot_min_confidence", 45)):
             return f"signal confidence {conf:.0f}% is below {self.cfg.get('bot_min_confidence', 45)}%"
-        if sure < float(self.cfg.get("bot_min_sure", 60)):
-            return f"only {sure:.0f}% sure (needs {self.cfg.get('bot_min_sure', 60)}%)"
+        need = self.min_sure(mode)
+        if sure < need:
+            return f"only {sure:.0f}% sure (needs {need:.0f}% for {mode})"
         ex = o.get("exchange") or "NSE"
         last = self.cfg.get("bot_last_entry_mcx", "22:30") if ex == "MCX" else self.cfg.get("bot_last_entry", "14:30")
         if now_ist().strftime("%H:%M") >= str(last):
@@ -1371,7 +1387,7 @@ class TradeManager:
             if not ok:
                 self.dlog.write("SKIP", f"{p['symbol']}: {why_x}", None, every=300)
                 continue
-            bad = self._bot_quality(p["row"], o_, p["sure"])
+            bad = self._bot_quality(p["row"], o_, p["sure"], b["mode"])
             if bad:
                 self.dlog.write("SKIP", f"{p['symbol']}: {bad}", None, every=300)
                 last_bad = f"{p['symbol']}: {bad}"
@@ -2854,6 +2870,7 @@ class TradeManager:
                 best["ranking"] = []
             sc = self.state.get("best_schedule") or {}
             best["schedule"] = dict(sc, budget_now=self._sched_budget(sc)) if sc else {}
+            best["min_sure"] = {"paper": self.min_sure("paper"), "real": self.min_sure("real")}
             return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}

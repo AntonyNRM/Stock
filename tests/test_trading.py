@@ -1231,3 +1231,16 @@ def test_auto_entries_need_minute_charts_to_agree(tmp_path, monkeypatch):
     assert why and "only 2 of 4" in why
     tf["2m"] = 0.05
     assert tm._bot_quality({"confidence": 60, "action": "BUY", "timeframes": tf}, o, 70) is None
+
+
+def test_min_sure_per_mode(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    o = {"kind": "stock", "symbol": "INFY-EQ", "exchange": "NSE", "side": "BUY"}
+    row = {"confidence": 60, "action": "BUY"}
+    assert "needs 60%" in tm._bot_quality(row, o, 57, "paper")
+    tm.set_min_sure("paper", 55)
+    assert tm._bot_quality(row, o, 57, "paper") is None
+    assert "needs 60%" in tm._bot_quality(row, o, 57, "real")
+    with pytest.raises(ValueError):
+        tm.set_min_sure("paper", 20)
+    assert tm.snapshot()["best"]["min_sure"] == {"paper": 55.0, "real": 60.0}
