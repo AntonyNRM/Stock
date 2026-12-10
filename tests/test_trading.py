@@ -1287,3 +1287,15 @@ def test_missed_picks_record_reason_and_what_happened(tmp_path, monkeypatch):
     tm._missed_tick()
     assert m["now"] == 110 and m["pnl_now"] == 10 * 25 and m["pnl_best"] == 250
     assert tm.snapshot()["best"]["missed"]
+
+
+def test_ranking_rows_carry_a_status_comment(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    tm.set_min_sure("paper", 95)
+    tm.best_buy({"on": True, "cats": ["stocks", "indexopt"], "budget": 100000, "use_pct": 50, "picks": 1})
+    rk = tm.snapshot()["best"]["ranking"]
+    assert rk and all(r["comment"]["kind"] == "skip" and "needs 95%" in r["comment"]["text"] for r in rk)
+    tm.set_min_sure("paper", 50)
+    tm.tick()
+    rk = tm.snapshot()["best"]["ranking"]
+    assert rk[0]["comment"]["kind"] in ("waiting", "bought") and rk[1]["comment"]["text"].startswith("Passes the checks")

@@ -941,6 +941,54 @@ class TradeManager:
             m["pnl_best"] = round((m["best"] - m["price"]) * sg * per)
             m["pnl_worst"] = round((m["worst"] - m["price"]) * sg * per)
 
+    def _pick_comment(self, p: dict, b: dict, rank: int) -> dict:
+        """One-line status for a ranking row: what Auto buy is doing with this pick right now, and why.
+        Returns {"kind": bought|waiting|skip|ready|info, "text": ...}."""
+        try:
+            day = now_ist().strftime("%Y-%m-%d")
+            mine = [t for t in self.state["trades"] if t["token"] == p["token"] and str(t.get("created", "")).startswith(day)
+                    and str(t.get("bot") or "").startswith("best:")]
+            for t in sorted(mine, key=lambda t: t["created"], reverse=True):
+                hm = str(t["created"])[11:16]
+                if t["state"] in ("OPEN", "EXITING"):
+                    return {"kind": "bought", "text": f"Bought {hm} · open, P&L ₹{(t.get('net_pnl') or t.get('pnl') or 0):+,.0f}"}
+                if t["state"] == "CLOSED":
+                    return {"kind": "bought", "text": f"Bought {hm} · closed ₹{self._net_of(t):+,.0f} ({(t.get('exit_reason') or '')[:50]})"}
+                if t["state"] == "PENDING":
+                    return {"kind": "waiting", "text": f"Order placed {hm} · " + ("resting, waiting for sellers (thin book)"
+                                                                               if t.get("rest") else "waiting for fill")}
+                if t["state"] == "ARMED":
+                    return {"kind": "waiting", "text": f"Picked {hm} · {(t.get('watch') or {}).get('status', 'waiting for entry')[:90]}"}
+            mode = b.get("mode") or "paper"
+            if p.get("open") is False:
+                return {"kind": "skip", "text": "Market closed"}
+            o = p["row"].get("order") or {}
+            bad = self._bot_quality(p["row"], o, p["sure"], mode)
+            if not bad:
+                ok, why_x = self._near_expiry_ok(o, p["sure"])
+                bad = None if ok else why_x
+            if not bad and b.get("on"):
+                _u, blocked = self._loss_guard(b)
+                if (p.get("key"), self._direction_of(o.get("kind", "stock"), o["symbol"], p["side"])) in blocked:
+                    bad = "same direction lost in the last 30 min"
+                elif p["token"] in set(b.get("skipped") or []):
+                    bad = "skipped earlier, retried after 30 min"
+            if not bad and p.get("fill_qty") is not None and p["fill_qty"] * 0.5 < (p.get("units") or 1):
+                bad = None if self.thin_rest(mode) else f"order book too thin for 1 {p.get('unit', 'lot')} ({p.get('liq_why', '')})"
+                if bad is None:
+                    return {"kind": "ready", "text": "Thin book: will place a resting order for 1 lot"}
+            if not bad and b.get("money") and b.get("picks") and p.get("need") and p["need"] > b["money"] / b["picks"]:
+                bad = f"1 {p.get('unit', 'lot')} needs ₹{p['need']:,.0f}, more than ₹{b['money'] / b['picks']:,.0f} per pick"
+            if bad:
+                return {"kind": "skip", "text": "Skipped: " + bad}
+            if not b.get("on"):
+                return {"kind": "info", "text": "Passes the checks · Auto buy is off"}
+            if rank >= int(b.get("picks") or 1):
+                return {"kind": "info", "text": f"Passes the checks · not in the top {b.get('picks')} (buys when a slot frees up)"}
+            return {"kind": "ready", "text": "Passes the checks · buying next (waits for the right entry price)"}
+        except Exception as e:
+            return {"kind": "info", "text": f"status not available ({e})"}
+
     def missed(self, day: str | None = None) -> list[dict]:
         day = day or now_ist().strftime("%Y-%m-%d")
         return sorted((self.state.get("missed") or {}).get(day, {}).values(), key=lambda m: m["time"])
@@ -2994,8 +3042,9 @@ class TradeManager:
             bb = self.state.get("best") or {}
             best = dict({k: v for k, v in bb.items()}, **(self.bot_status(bb) if bb.get("run") else {}))
             try:
-                best["ranking"] = [{k: v for k, v in p.items() if k != "row"}
-                                   for p in self.best_picks(bb.get("cats") or list(self.BEST_CATS), limit=8)]
+                rk = self.best_picks(bb.get("cats") or list(self.BEST_CATS), limit=8)
+                best["ranking"] = [dict({k: v for k, v in p.items() if k != "row"}, comment=self._pick_comment(p, bb, i))
+                                   for i, p in enumerate(rk)]
             except Exception:
                 best["ranking"] = []
             sc = self.state.get("best_schedule") or {}
