@@ -1254,3 +1254,21 @@ def test_min_confidence_per_mode(tmp_path, monkeypatch):
     tm.set_min_conf("paper", 35)
     assert tm._bot_quality(row, o, 70, "paper") is None
     assert "below 45%" in tm._bot_quality(row, o, 70, "real")
+
+
+def test_rest_order_on_thin_book_fills_only_when_sellers_come(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_bot_payload())
+    b.depth = _depth(99.95, 500, 100.0, 40)                                      # only 40 of 100 offered
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 100, "entry_mode": "auto", "price": 100,
+                  "target": 106, "stop": 97, "max_loss_pct": 5, "rest": True})
+    tm.tick(); tm.tick()
+    assert t["state"] == "FIRED"
+    new = next(x for x in tm.state["trades"] if x["id"] == t["fired_id"])
+    assert new["qty"] == 100 and new["rest"] and new["state"] == "PENDING"       # full size, resting
+    tm.tick()
+    assert new["state"] == "PENDING" and "resting" in new["watch"]["status"]
+    b.depth = _depth(99.95, 500, 100.0, 150)                                     # sellers arrived
+    tm.tick()
+    assert new["state"] == "OPEN" and new["entry_price"] == 100.0
+    tm.set_thin_rest("paper", True)
+    assert tm.thin_rest("paper") and not tm.thin_rest("real")

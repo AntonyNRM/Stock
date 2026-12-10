@@ -27,6 +27,7 @@ trading:
   bot_micro_tfs: [1m, 2m, 3m, 4m]   # and at least bot_micro_need of the minute charts must lean the same way
   bot_micro_need: 3
   skip_retry_min: 30          # a skipped or cancelled auto pick is tried again after this many minutes
+  thin_rest_minutes: 15       # "Order even if book is thin": a resting 1-lot LIMIT is cancelled if not filled in this time
   bot_max_signal_age_min: 40   # auto trades wait for a scan made after the market open and newer than this
   allow_live: false           # REAL orders stay blocked until YOU change this to true
   paper_capital_inr: 100000   # virtual money for paper trades

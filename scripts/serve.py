@@ -239,7 +239,8 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 elif self.path.startswith("/api/bestbuy"):
                     res = (tm.best_schedule(body["schedule"]) if "schedule" in body else
                            tm.set_min_sure(body.get("mode", "paper"), body["min_sure"]) if "min_sure" in body else
-                           tm.set_min_conf(body.get("mode", "paper"), body["min_conf"]) if "min_conf" in body else tm.best_buy(body))
+                           tm.set_min_conf(body.get("mode", "paper"), body["min_conf"]) if "min_conf" in body else
+                           tm.set_thin_rest(body.get("mode", "paper"), body["thin_rest"]) if "thin_rest" in body else tm.best_buy(body))
                 elif self.path.startswith("/api/autotrade"):
                     res = tm.autotrade(body)
                 elif self.path.startswith("/api/switches"):

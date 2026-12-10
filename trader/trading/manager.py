@@ -679,6 +679,7 @@ class TradeManager:
                 "ai_manage": bool(req.get("ai_manage", False)), "typed_stop": bool(req.get("typed_stop", False)),
                 "claude_full": bool(req.get("claude_full", False)), "bot": req.get("bot"),
                 "signal": req.get("signal") or {}, "state": "PENDING", "ltp": ltp, "pnl": 0.0, "pnl_pct": 0.0,
+                "rest": bool(req.get("rest")),
                 "peak_pct": 0.0, "watch": {"status": "waiting for fill", "reasons": []}, "log": [],
             }
             need = self._required(t, price)
@@ -1166,6 +1167,17 @@ class TradeManager:
             self._save()
         return self.state["min_conf"]
 
+    def thin_rest(self, mode: str) -> bool:
+        """'Order even if the book is thin': place a resting LIMIT for 1 lot and wait for sellers to arrive."""
+        return bool((self.state.get("thin_rest") or {}).get(mode, False))
+
+    def set_thin_rest(self, mode: str, on) -> dict:
+        with self.lock:
+            self.state.setdefault("thin_rest", {})["real" if mode == "real" else "paper"] = bool(on)
+            self.dlog.write("BOT", f"Order on thin books for {mode.upper()} auto trades: {'ON' if on else 'off'}", None)
+            self._save()
+        return self.state["thin_rest"]
+
     def set_min_sure(self, mode: str, value) -> dict:
         v = float(value)
         if not 40 <= v <= 95:
@@ -1418,8 +1430,12 @@ class TradeManager:
                     b.setdefault("skipped", []).append(p["token"])
                     self._bot_note(b, f"Skipped {p['symbol']}: {size_why}")
                     continue
+            rest = False
             if p.get("fill_qty"):                                  # never take more than half of what the book holds
+                n0 = n
                 n = min(n, int(p["fill_qty"] * 0.5 // max(1, p["units"])))
+                if n < 1 and n0 >= 1 and self.thin_rest(b["mode"]):
+                    n, rest = 1, True                              # your choice: rest 1 lot in the book, wait for sellers
                 if n < 1:
                     self.dlog.write("SKIP", f"{p['symbol']}: order book too thin for 1 lot ({p['liq_why']})", None, every=300)
                     whys.append(f"{p['symbol']}: order book too thin for 1 lot ({p['liq_why']})")
@@ -1441,7 +1457,7 @@ class TradeManager:
                    "entry_mode": "auto", "target": row.get("target"), "stop": row.get("stop"), "max_loss_pct": max_loss_pct,
                    "product": "INTRADAY", "auto_target": True, "smart_stop": True, "exit_on_bad_news": True,
                    "stop_mode": "claude" if self._ai_on() else "smart", "ai_manage": self._ai_on(),
-                   "confirm": b["mode"] == "real", "bot": f"best:{b['run']}",
+                   "confirm": b["mode"] == "real", "bot": f"best:{b['run']}", "rest": rest,
                    "signal": {"action": row.get("action"), "score": row.get("score"), "confidence": row.get("confidence"),
                               "est": row.get("est")}}
             try:
@@ -1771,7 +1787,11 @@ class TradeManager:
             t["watch"] = {"status": f"waiting for liquidity: {liq['why']}", "reasons": [why]}
             return
         t.pop("liq_bad_since", None)
-        if liq.get("fill_qty") and liq["fill_qty"] < t["qty"]:
+        if req.get("rest") and liq.get("fill_qty") is not None and liq["fill_qty"] < t["qty"]:
+            self._note(t, f"Order book is thin ({liq['why']}): placing a resting LIMIT for {t['qty']} anyway "
+                          f"(your 'order even if thin' setting); it fills when sellers arrive or is cancelled after "
+                          f"{self.cfg.get('thin_rest_minutes', 15)} min")
+        elif liq.get("fill_qty") and liq["fill_qty"] < t["qty"]:
             n = int(liq["fill_qty"] // unit)
             if n < 1:
                 t["watch"] = {"status": f"waiting for liquidity: {liq['why']}", "reasons": [why]}
@@ -2164,6 +2184,35 @@ class TradeManager:
 
         # 1) waiting for entry fill
         if t["state"] == "PENDING":
+            if t.get("rest"):
+                t.setdefault("rest_since", time.time())
+                close_at = dtime(23, 15) if t["exchange"] == "MCX" else dtime(15, 15)
+                mins = float(self.cfg.get("thin_rest_minutes", 15))
+                if time.time() - t["rest_since"] > mins * 60:
+                    self._cancel_entry(t, f"no sellers filled the resting order within {mins:.0f} min")
+                    return
+                if now_ist().time() >= close_at:
+                    self._cancel_entry(t, "market about to close")
+                    return
+                t["watch"] = {"status": f"resting LIMIT @ {t['entry_limit']}: waiting for sellers (thin order book)",
+                              "reasons": []}
+            if t["mode"] == "paper" and t.get("rest"):
+                # paper fills a resting order only when the book can really fill ALL of it at our price:
+                # enough sellers at or below our limit, or enough volume traded at or below it since we placed it
+                _f, fbk = self._quote_book(t["exchange"], t["token"])
+                fbk = fbk or bk or {}
+                av = fbk.get("ask_qty" if sgn > 0 else "bid_qty") or 0
+                best = fbk.get("ask" if sgn > 0 else "bid")
+                vol = float(fbk.get("volume") or 0)
+                t.setdefault("rest_vol0", vol)
+                ok_px = best and ((best <= t["entry_limit"]) if sgn > 0 else (best >= t["entry_limit"]))
+                ltp_ok = ltp and ((ltp <= t["entry_limit"]) if sgn > 0 else (ltp >= t["entry_limit"]))
+                if (ok_px and av >= t["qty"]) or (ltp_ok and vol - t["rest_vol0"] >= 2 * t["qty"]):
+                    t["entry_price"] = round(min(best or t["entry_limit"], t["entry_limit"]) if sgn > 0
+                                             else max(best or t["entry_limit"], t["entry_limit"]), 2)
+                    t["entry_quote"] = angel_stamp(t["entry_price"], "resting LIMIT filled (book/volume enough)", fbk)
+                    self._opened(t)
+                return
             if t["mode"] == "paper":
                 if not self._exchange_open(t["exchange"]):
                     t["watch"] = {"status": "market closed - paper order will fill at open if price allows", "reasons": []}
@@ -2891,6 +2940,7 @@ class TradeManager:
             best["schedule"] = dict(sc, budget_now=self._sched_budget(sc)) if sc else {}
             best["min_sure"] = {"paper": self.min_sure("paper"), "real": self.min_sure("real")}
             best["min_conf"] = {"paper": self.min_conf("paper"), "real": self.min_conf("real")}
+            best["thin_rest"] = {"paper": self.thin_rest("paper"), "real": self.thin_rest("real")}
             return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}
