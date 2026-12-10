@@ -1152,6 +1152,20 @@ class TradeManager:
         v = (self.state.get("min_sure") or {}).get(mode)
         return float(v if v is not None else self.cfg.get("bot_min_sure", 60))
 
+    def min_conf(self, mode: str) -> float:
+        v = (self.state.get("min_conf") or {}).get(mode)
+        return float(v if v is not None else self.cfg.get("bot_min_confidence", 45))
+
+    def set_min_conf(self, mode: str, value) -> dict:
+        v = float(value)
+        if not 20 <= v <= 90:
+            raise ValueError("Min confidence must be between 20 and 90%")
+        with self.lock:
+            self.state.setdefault("min_conf", {})["real" if mode == "real" else "paper"] = round(v)
+            self.dlog.write("BOT", f"Min confidence for {mode.upper()} auto trades set to {v:.0f}%", None)
+            self._save()
+        return self.state["min_conf"]
+
     def set_min_sure(self, mode: str, value) -> dict:
         v = float(value)
         if not 40 <= v <= 95:
@@ -1169,8 +1183,9 @@ class TradeManager:
         if stale:
             return stale
         conf = float(row.get("confidence") or 0)
-        if conf < float(self.cfg.get("bot_min_confidence", 45)):
-            return f"signal confidence {conf:.0f}% is below {self.cfg.get('bot_min_confidence', 45)}%"
+        mc_ = self.min_conf(mode)
+        if conf < mc_:
+            return f"signal confidence {conf:.0f}% is below {mc_:.0f}% (Min confidence, {mode})"
         need = self.min_sure(mode)
         if sure < need:
             return f"only {sure:.0f}% sure (needs {need:.0f}% for {mode})"
@@ -1382,10 +1397,12 @@ class TradeManager:
             o_ = p["row"]["order"]
             if (p.get("key"), self._direction_of(o_.get("kind", "stock"), o_["symbol"], p["side"])) in blocked:
                 self.dlog.write("SKIP", f"{p['symbol']}: same direction on {p.get('key')} lost in the last 30 min", None, every=300)
+                whys.append(f"{p['symbol']}: same direction lost in the last 30 min")
                 continue
             ok, why_x = self._near_expiry_ok(o_, p["sure"])
             if not ok:
                 self.dlog.write("SKIP", f"{p['symbol']}: {why_x}", None, every=300)
+                whys.append(f"{p['symbol']}: {why_x}")
                 continue
             bad = self._bot_quality(p["row"], o_, p["sure"], b["mode"])
             if bad:
@@ -1404,9 +1421,11 @@ class TradeManager:
             if p.get("fill_qty"):                                  # never take more than half of what the book holds
                 n = min(n, int(p["fill_qty"] * 0.5 // max(1, p["units"])))
                 if n < 1:
-                    self._bot_note(b, f"Skipped {p['symbol']} for now: order book too thin ({p['liq_why']})")
+                    self.dlog.write("SKIP", f"{p['symbol']}: order book too thin for 1 lot ({p['liq_why']})", None, every=300)
+                    whys.append(f"{p['symbol']}: order book too thin for 1 lot ({p['liq_why']})")
                     continue
             if n < 1:
+                whys.append(f"{p['symbol']}: ₹{share:,.0f} per pick can't cover 1 lot (₹{p['need']:,.0f})")
                 continue
             min_net = float(self.cfg.get("min_auto_net_profit_inr", self.cfg.get("min_stock_net_profit_inr", 1000)))
             net_t = self._net_at_target(p["row"], o_, n)
@@ -2871,6 +2890,7 @@ class TradeManager:
             sc = self.state.get("best_schedule") or {}
             best["schedule"] = dict(sc, budget_now=self._sched_budget(sc)) if sc else {}
             best["min_sure"] = {"paper": self.min_sure("paper"), "real": self.min_sure("real")}
+            best["min_conf"] = {"paper": self.min_conf("paper"), "real": self.min_conf("real")}
             return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],
                     "history": [t for t in trades if t["state"] in DONE][:300]}

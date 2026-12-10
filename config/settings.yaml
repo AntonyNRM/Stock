@@ -45,7 +45,7 @@ trading:
   book_scope: auto            # auto = Auto Trade / Auto & Claude buy-sell / Claude-managed trades only | all = every trade
   min_stock_net_profit_inr: 1000  # auto stock trades: buy enough shares to make at least this at the target after charges, else skip
   stock_intraday_leverage: 5  # intraday (MIS) margin: 1 share needs price / 5 (Angel gives up to 5x on many stocks)
-  bot_min_confidence: 45      # Auto Trade / Auto buy: skip signals below this confidence (8 Dec losers had 25-42%; signal confidence rarely tops 60)
+  bot_min_confidence: 45      # default min signal confidence for auto trades; the "Min confidence" box on the Auto buy bar overrides it per Paper/Real
   bot_min_sure: 60            # default min SURE % for auto trades; the "Min sure" box on the Auto buy bar overrides it per Paper/Real
   bot_chase: false            # Auto Trade / Auto buy never buy after the price already ran past the entry
   bot_last_entry: "14:30"     # no new auto trades after this (NSE/BSE): the 3:15 square-off locks in losers

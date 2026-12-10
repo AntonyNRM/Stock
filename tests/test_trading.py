@@ -1244,3 +1244,13 @@ def test_min_sure_per_mode(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         tm.set_min_sure("paper", 20)
     assert tm.snapshot()["best"]["min_sure"] == {"paper": 55.0, "real": 60.0}
+
+
+def test_min_confidence_per_mode(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    o = {"kind": "stock", "symbol": "INFY-EQ", "exchange": "NSE", "side": "BUY"}
+    row = {"confidence": 40, "action": "BUY"}
+    assert "below 45%" in tm._bot_quality(row, o, 70, "paper")
+    tm.set_min_conf("paper", 35)
+    assert tm._bot_quality(row, o, 70, "paper") is None
+    assert "below 45%" in tm._bot_quality(row, o, 70, "real")

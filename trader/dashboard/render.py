@@ -469,6 +469,7 @@ function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){e
   <span>Use <input type="number" id="bestPct" value="${B.use_pct||(B.schedule||{}).use_pct||50}" style="width:60px" onchange="bestSchedReapply()">%</span>
   <span>Buy top <select id="bestPicks" onchange="bestSchedReapply()"><option value="1">1</option><option value="2" ${(B.picks||(B.schedule||{}).picks)===2?'selected':''}>2</option></select></span>
   <span title="Minimum SURE % (average of win chance and confidence) before an auto trade is placed. Saved separately for Paper and Real.">Min sure <input type="number" id="bestMinSure" min="40" max="95" style="width:56px" value="${((B.min_sure||{})[(B.mode||(B.schedule||{}).mode)==='real'?'real':'paper'])||60}" onchange="bestMinSure()">%</span>
+  <span title="Minimum signal CONFIDENCE % before an auto trade is placed (a separate check from Min sure). Saved separately for Paper and Real.">Min confidence <input type="number" id="bestMinConf" min="20" max="90" style="width:56px" value="${((B.min_conf||{})[(B.mode||(B.schedule||{}).mode)==='real'?'real':'paper'])||45}" onchange="bestMinConf()">%</span>
   <span>Mode <select id="bestMode" title="Paper = practice money. Real = real orders on Angel One (needs the Real trading switch ON and your confirmation)" onchange="drawBest();bestSchedReapply();bestMinSureShow()"><option value="paper">Paper</option><option value="real" ${(B.mode||(B.schedule||{}).mode)==='real'?'selected':''}>Real</option></select></span>
   <span id="bestBtn"></span></div>
   <div class="hd" style="margin-top:6px"><label class="ck" title="Starts Auto buy by itself at the start time on every trading day (Mon-Fri, when the ticked markets are open) and stops it at the stop time. Uses the boxes, budget, % and mode above."><input type="checkbox" id="bestSched" ${(B.schedule||{}).on?'checked':''} onchange="bestSchedule(this)"> ⏰ Run by itself every trading day</label>
@@ -488,7 +489,9 @@ async function bestSchedule(el){const p=bestSchedPayload(el.checked);
   if(p.mode==='real'){if(!TR.account.allow_live){el.checked=false;return alert('Real mode needs the Real trading switch ON first, or pick Paper.')}
    if(!confirm(`REAL MONEY every trading day ${p.start}-${p.stop}: Auto buy will place real orders on Angel One by itself. Start the schedule?`)){el.checked=false;return}p.confirm=true}}
  try{await api('/api/bestbuy',{schedule:p});pollTrades()}catch(e){el.checked=!el.checked;alert(e.message)}}
-function bestMinSureShow(){const m=document.getElementById('bestMode').value,el=document.getElementById('bestMinSure');if(el)el.value=((TR.best||{}).min_sure||{})[m]||60}
+function bestMinSureShow(){const m=document.getElementById('bestMode').value,el=document.getElementById('bestMinSure'),ec=document.getElementById('bestMinConf');if(el)el.value=((TR.best||{}).min_sure||{})[m]||60;if(ec)ec.value=((TR.best||{}).min_conf||{})[m]||45}
+async function bestMinConf(){const el=document.getElementById('bestMinConf'),m=document.getElementById('bestMode').value;
+ try{await api('/api/bestbuy',{min_conf:+el.value,mode:m});pollTrades()}catch(e){alert(e.message);bestMinSureShow()}}
 async function bestMinSure(){const el=document.getElementById('bestMinSure'),m=document.getElementById('bestMode').value;
  try{await api('/api/bestbuy',{min_sure:+el.value,mode:m});pollTrades()}catch(e){alert(e.message);bestMinSureShow()}}
 async function bestSchedReapply(){const el=document.getElementById('bestSched');if(el&&el.checked)await bestSchedule(el)}
