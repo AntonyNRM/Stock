@@ -1074,7 +1074,8 @@ class TradeManager:
             if budget <= 0:
                 raise ValueError("Enter your budget (₹)")
             pct = min(100.0, max(5.0, float(req.get("use_pct") or 50)))
-            picks = 2 if int(req.get("picks") or 1) >= 2 else 1
+            # Paper: up to 5 picks at once (more data); Real stays at 1-2
+            picks = max(1, min(5 if mode == "paper" else 2, int(req.get("picks") or 1)))
             money = budget * pct / 100
             r = self.rules()
             b = {"cat": "best", "name": "Auto buy best", "on": True, "mode": mode, "cats": cats, "budget": budget,
