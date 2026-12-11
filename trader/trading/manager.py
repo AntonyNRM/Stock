@@ -941,6 +941,19 @@ class TradeManager:
             m["pnl_best"] = round((m["best"] - m["price"]) * sg * per)
             m["pnl_worst"] = round((m["worst"] - m["price"]) * sg * per)
 
+    def _same_way_full(self, b: dict, o: dict, side: str) -> str | None:
+        """At most bot_max_same_direction (2) open or waiting Auto buy picks betting the same way (up or down).
+        11 Dec: 5 puts bought together at 9:30 all lost when the market rose."""
+        lim = int(self.cfg.get("bot_max_same_direction", 2) or 0)
+        if not lim:
+            return None
+        d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), side)
+        same = sum(1 for t in self._bot_trades(b) if t["state"] in ("ARMED", "PENDING", "OPEN", "EXITING")
+                   and self._direction_of(t["kind"], t["symbol"], t["side"]) == d)
+        if same >= lim:
+            return f"already {same} picks betting on a {'rise' if d == 'up' else 'fall'} (max {lim} the same way)"
+        return None
+
     def _pick_comment(self, p: dict, b: dict, rank: int) -> dict:
         """One-line status for a ranking row: what Auto buy is doing with this pick right now, and why.
         Returns {"kind": bought|waiting|skip|ready|info, "text": ...}."""
@@ -967,6 +980,8 @@ class TradeManager:
             if not bad:
                 ok, why_x = self._near_expiry_ok(o, p["sure"])
                 bad = None if ok else why_x
+            if not bad and b.get("on") and b.get("run"):
+                bad = self._same_way_full(b, o, p["side"])
             if not bad and b.get("on"):
                 _u, blocked = self._loss_guard(b)
                 if (p.get("key"), self._direction_of(o.get("kind", "stock"), o["symbol"], p["side"])) in blocked:
@@ -1311,6 +1326,9 @@ class TradeManager:
         last = self.cfg.get("bot_last_entry_mcx", "22:30") if ex == "MCX" else self.cfg.get("bot_last_entry", "14:30")
         if now_ist().strftime("%H:%M") >= str(last):
             return f"too late in the day for a new auto trade (after {last}; the square-off would lock in any loss)"
+        first = self.cfg.get("bot_first_entry_mcx", "09:15") if ex == "MCX" else self.cfg.get("bot_first_entry", "09:30")
+        if first and now_ist().strftime("%H:%M") < str(first):
+            return f"too early: no auto entries before {first} (the first minutes after the open are the jumpiest; 11 Dec)"
         # The signal leans on the 1h-1d charts (a swing view). Intraday auto entries also need the SHORT charts of the
         # underlying (5m, 10m, 20m) pointing the same way, so we don't buy calls while the index is sliding (8 Dec).
         tfs = row.get("timeframes") or {}
@@ -1528,6 +1546,8 @@ class TradeManager:
                 whys.append(self._miss(p, f"{p['symbol']}: {why_x}"))
                 continue
             bad = self._bot_quality(p["row"], o_, p["sure"], b["mode"])
+            if not bad:
+                bad = self._same_way_full(b, o_, p["side"])
             if bad:
                 self.dlog.write("SKIP", f"{p['symbol']}: {bad}", None, every=300)
                 last_bad = f"{p['symbol']}: {bad}"

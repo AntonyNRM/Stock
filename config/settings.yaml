@@ -27,6 +27,9 @@ trading:
   bot_micro_tfs: [1m, 2m, 3m, 4m]   # and at least bot_micro_need of the minute charts must lean the same way
   bot_micro_need: 3
   skip_retry_min: 30          # a skipped or cancelled auto pick is tried again after this many minutes
+  bot_first_entry: "09:30"    # no auto entries before this (NSE/BSE); MCX: bot_first_entry_mcx
+  bot_first_entry_mcx: "09:15"
+  bot_max_same_direction: 2   # at most this many auto picks betting the same way (up or down) at once; 0 = no limit
   thin_rest_minutes: 15       # "Order even if book is thin": a resting 1-lot LIMIT is cancelled if not filled in this time
   bot_max_signal_age_min: 40   # auto trades wait for a scan made after the market open and newer than this
   allow_live: false           # REAL orders stay blocked until YOU change this to true

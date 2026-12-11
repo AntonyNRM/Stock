@@ -1316,3 +1316,18 @@ def test_auto_buy_sizes_to_the_day_target_on_the_chosen_basis(tmp_path, monkeypa
     assert mine and mine[0]["qty"] < 250                       # not all 10 affordable lots: just enough for ₹2,000
     assert tm._net_at_target(_best_payload()["recommendations"]["index_options_buy"][0],
                              _best_payload()["recommendations"]["index_options_buy"][0]["order"], mine[0]["qty"] // 25) >= 2000
+
+
+def test_same_direction_limit_and_first_entry_time(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    bb = {"run": "r1", "on": True}
+    for i in range(2):
+        tm.state["trades"].append({"id": f"p{i}", "bot": "best:r1", "state": "OPEN", "kind": "option_buy",
+                                   "symbol": f"X{i}26100PE", "side": "BUY", "token": str(i), "created": "2026-12-07 10:00:00"})
+    put = {"kind": "option_buy", "symbol": "Y26100PE"}
+    call = {"kind": "option_buy", "symbol": "Y26100CE"}
+    assert "max 2 the same way" in tm._same_way_full(bb, put, "BUY")
+    assert tm._same_way_full(bb, call, "BUY") is None
+    monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 9, 20, tzinfo=M.IST))
+    o = {"kind": "stock", "symbol": "INFY-EQ", "exchange": "NSE", "side": "BUY"}
+    assert "too early" in tm._bot_quality({"confidence": 60, "action": "BUY"}, o, 70)
