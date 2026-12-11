@@ -1320,7 +1320,7 @@ def test_auto_buy_sizes_to_the_day_target_on_the_chosen_basis(tmp_path, monkeypa
 
 def test_same_direction_limit_and_first_entry_time(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch)
-    bb = {"run": "r1", "on": True}
+    bb = {"run": "r1", "on": True, "cat": "best"}
     for i in range(2):
         tm.state["trades"].append({"id": f"p{i}", "bot": "best:r1", "state": "OPEN", "kind": "option_buy",
                                    "symbol": f"X{i}26100PE", "side": "BUY", "token": str(i), "created": "2026-12-07 10:00:00"})
