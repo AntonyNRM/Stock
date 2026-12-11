@@ -1,0 +1,160 @@
+# Main settings. Safe to commit (no secrets here).
+
+mode: paper            # paper = no real orders. Live trading is not built yet.
+
+watchlist:
+  # exchange, trading symbol as in Angel One's instrument list
+  - {exchange: NSE, symbol: RELIANCE-EQ}
+  - {exchange: NSE, symbol: TCS-EQ}
+  - {exchange: NSE, symbol: HDFCBANK-EQ}
+  - {exchange: NSE, symbol: Nifty 50}
+  - {exchange: NSE, symbol: Nifty Bank}
+
+segments:              # which parts of the instrument list to cache
+  equity: [NSE]
+  futures_options: [NFO]
+  commodities: [MCX]
+
+cache:
+  dir: data/cache
+  instruments_max_age_hours: 20   # instrument list is refreshed once a day
+
+trading:
+  market_holidays: []        # NSE holidays as "YYYY-MM-DD" (the scheduled Auto buy skips them; weekends are always skipped)
+  bot_require_short_tf: true  # auto entries need the 5m/10m/20m charts of the underlying to agree (9 Dec audit)
+  bot_short_tfs: [5m, 10m, 20m]
+  bot_short_tf_min: 0.1
+  bot_micro_tfs: [1m, 2m, 3m, 4m]   # and at least bot_micro_need of the minute charts must lean the same way
+  bot_micro_need: 3
+  skip_retry_min: 30          # a skipped or cancelled auto pick is tried again after this many minutes
+  bot_first_entry: "09:30"    # no auto entries before this (NSE/BSE); MCX: bot_first_entry_mcx
+  bot_first_entry_mcx: "09:15"
+  scalp_lots: 10              # Scalp (paper): lots per scalp, max open at once, minutes before a time exit, min sure %
+  scalp_max_open: 3
+  scalp_hold_min: 5
+  scalp_min_sure: 50
+  scalp_points: {SENSEX: 20, BANKNIFTY: 10, NIFTY: 5}   # usual points: used when a pick has no target, and (x floor share) as the minimum
+  scalp_points_mcx: 3
+  scalp_target_share_pct: 25  # scalp target = this % of the pick's normal predicted move; stop = same % of its normal stop
+  scalp_floor_share: 0.5      # never below this share of scalp_points (Nifty 2.5, Bank Nifty 5, Sensex 10)
+  scalp_max_spread_share: 0.25  # skip when bid/ask spread is more than this share of the points target
+  scalp_cooldown_s: 60
+  scalp_need_pattern: true    # scalps need a 1-minute pattern on the underlying (last 2 h) pointing the trade's way
+  scalp_pattern_min_trades: 15 # after this many scalps, a pattern winning less than scalp_pattern_min_win % is no longer used
+  scalp_pattern_min_win: 45
+  bot_max_same_direction: 2   # at most this many auto picks betting the same way (up or down) at once; 0 = no limit
+  thin_rest_minutes: 15       # "Order even if book is thin": a resting 1-lot LIMIT is cancelled if not filled in this time
+  bot_max_signal_age_min: 40   # auto trades wait for a scan made after the market open and newer than this
+  allow_live: false           # REAL orders stay blocked until YOU change this to true
+  paper_capital_inr: 100000   # virtual money for paper trades
+  daily_max_loss_inr: 500     # real trading stops for the day (kill switch) after this loss
+  max_open_trades: 3          # max open real trades at once
+  max_trades_per_day: 3       # no more new trades after this many in a day (paper and real counted separately)
+  daily_profit_target_inr: 10000  # stop for the day once today's profit reaches this
+  exit_on_target: false       # true = also close open trades when the target is reached
+  daily_target_basis: after_tax  # after_tax = profit after charges AND estimated income tax | after_charges | gross
+  claude_capital_inr: 100000  # Claude buy / sell: total money Claude may use, split over the rows you tick (change in the top bar)
+  max_order_value_inr: 200000 # refuse any single real order bigger than this
+  limit_buffer_pct: 0.3       # limit price = live price +/- this % (SEBI bans market orders for API)
+  monitor_seconds: 3          # how often open trades are checked (live P&L)
+  book_profit_inr: 4000       # auto trades: exit once a trade's profit after charges (before income tax) reaches this; 0 = off
+  book_hold_prob: 70          # ...unless the chance of reaching the target is at least this %; 10 pts below = hold with a tight floor
+  book_scope: auto            # auto = Auto Trade / Auto & Claude buy-sell / Claude-managed trades only | all = every trade
+  min_stock_net_profit_inr: 1000  # auto stock trades: buy enough shares to make at least this at the target after charges, else skip
+  stock_intraday_leverage: 5  # intraday (MIS) margin: 1 share needs price / 5 (Angel gives up to 5x on many stocks)
+  bot_min_confidence: 45      # default min signal confidence for auto trades; the "Min confidence" box on the Auto buy bar overrides it per Paper/Real
+  bot_min_sure: 60            # default min SURE % for auto trades; the "Min sure" box on the Auto buy bar overrides it per Paper/Real
+  bot_chase: false            # Auto Trade / Auto buy never buy after the price already ran past the entry
+  bot_last_entry: "14:30"     # no new auto trades after this (NSE/BSE): the 3:15 square-off locks in losers
+  bot_last_entry_mcx: "22:30"
+  bot_trend_filter_pct: 0.3   # no calls / longs when Nifty is down this much today, no puts / shorts when up this much
+  min_auto_net_profit_inr: 1000  # every auto trade must make at least this at the target after charges
+  protect_orders: true        # right after an auto entry, place a STOP-LOSS LIMIT exit order at Angel One (works if the Mac sleeps / loses internet)
+  protect_scope: auto         # auto = Auto Trade / Auto buy / Auto & Claude orders | all = every trade
+  protect_breakeven_inr: 1000 # once net profit passes this, the stop moves to break-even after charges; then it trails to lock profit
+  protect_modify_seconds: 10  # move the resting stop at most this often
+  data_gap_seconds: 30        # no live prices for this long = internet / sleep gap: logged, and...
+  after_gap_hold_seconds: 120 # ...no new auto entries for this long after prices come back
+  falling_block_pct: {option_buy: 5.0, option_sell: 5.0, stock: 0.8, future: 0.8, commodity: 0.8}  # never auto-buy into a 3-min fall bigger than this
+  loss_cooldown_min: 10       # Auto Trade / Auto buy: pause new picks this long after a losing trade
+  same_dir_block_min: 30      # ...and no new trade on the same underlying in the same direction for this long
+  near_expiry_days: 2         # options this close to expiry only when the model is at least near_expiry_min_sure % sure
+  near_expiry_min_sure: 75
+  min_chase_profit_inr: 2000  # auto order: if price jumps past the entry, buy at market only if this much (after charges) is still left to the target
+  default_max_loss_pct:       # smart stop: exit when loss reaches this % (editable per trade)
+    stock: 5
+    holding: 8
+    future: 3
+    commodity: 3
+    option_buy: 30            # option premiums swing a lot; 5% would exit on noise
+    option_sell: 50
+  allow_remote_orders: false  # keep false: no orders from phone/other devices
+
+tax:                          # estimated income tax on trading profit (intraday = speculative, F&O/MCX = business income)
+  income_tax_pct: 30          # your slab rate; change to 20 / 10 etc.
+  cess_pct: 4                 # health & education cess on the tax
+
+charges: {}                   # override any rate in trader/trading/charges.py, e.g. {options: {stt_sell: 0.15}}
+
+analysis:                     # Analysis tab: best / worst sectors for 2, 3, 5, 10 years
+  refresh_hours: 6            # sectors move slowly; re-analyse every 6 hours
+  backfill_months: 12         # read and keep the last 12 months of sector news (done once, then cached)
+  backfill_per_run: 80        # month-searches per run until the back-fill is complete (every 10 min)
+  ai_hours: 24                # Claude sector outlook at most once a day (when the analyst is on)
+
+ai:
+  enabled: true               # used only if ANTHROPIC_API_KEY is in .env
+  model: claude-opus-5-5      # best quality. Cheaper option: claude-haiku-5-5 (about 40x cheaper)
+  effort: low
+  fast_model: claude-haiku-5-5  # quick checks (Claude buy entry, minute reviews of Claude-managed trades); ~40x cheaper
+  daily_budget_usd: 2.0       # above this, Claude only watches open trades (saver mode)
+  # price_in: 4.0             # USD per million tokens, if your model's price differs
+  # price_out: 20.0
+  review_minutes_open: 15     # how often Claude re-reviews the top signals while markets are open
+  review_minutes_closed: 120
+
+risk:                  # used from step 6 onwards
+  max_loss_per_day_inr: 2000
+  max_capital_per_trade_inr: 20000
+  max_open_positions: 3
+
+server:
+  host: 127.0.0.1      # use 0.0.0.0 to open the dashboard from your phone on the same Wi-Fi
+  port: 8000
+  refresh_minutes_open: 5      # how often to re-analyse while markets are open (prices update every 2 s, see live_quotes)
+  refresh_minutes_closed: 30   # and when they're closed
+
+news:
+  refresh_minutes: 15  # how often to re-read news and Reddit
+  live_seconds: 30            # world news + news for your open trades, checked this often
+  scam_filter: rules   # built-in rule-based check; your own scam-filter app can replace it
+  reddit: true         # read r/IndianStreetBets, r/IndianStockMarket, ... (counts only 15%)
+  rss_feeds:
+    - https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms
+    - https://www.moneycontrol.com/rss/marketreports.xml
+    - https://www.livemint.com/rss/markets
+    - https://www.business-standard.com/rss/markets-106.rss
+
+live_quotes:                  # live prices on every tab (LTP, day change, bid/ask), independent of the 5-minute analysis
+  stream: true                # Angel WebSocket streaming: every tick, no request limits (REST fills gaps)
+  seconds: 3                  # REST refresh while the market is open (Angel caps requests; 1 call/s max is enforced)
+  closed_seconds: 300         # REST refresh for a closed exchange
+
+local_ai:                     # the "Engine: Local" choice in the top bar (runs on this Mac, no API credit)
+  enabled: true
+  ollama_url: http://localhost:11434
+  auto_start_ollama: true     # the dashboard opens Ollama by itself if it is installed but not running
+  model: gemma3:4b            # main LLM (Ollama). 8 GB Mac: 3-4B models; 16 GB: qwen3:8b; 24 GB+: qwen3:14b
+  second_model: llama3.2:3b   # second opinion; Ollama swaps models on an 8 GB Mac (a few seconds each)
+  finbert: ProsusAI/finbert   # news sentiment (needs: pip install -r requirements-local.txt)
+  chronos: amazon/chronos-bolt-small   # price forecast from 5-minute candles
+  low_power: true             # 8 GB Mac: one LLM in memory, second LLM only to confirm an EXIT, reuse answers for min_watch_seconds
+  min_watch_seconds: 180      # low power: ask the local models about the same open trade at most every 3 min (urgent checks still run)
+  keep_alive: 3m              # unload the main LLM from memory after 3 idle minutes
+  cpu_threads: 2              # FinBERT / Chronos use at most 2 CPU cores
+  timeout_s: 120
+  num_ctx: 4096
+  review: false               # second opinion on the top signals each cycle (heavy on an 8 GB Mac; Claude does it better)
+  review_max: 2
+  sector_outlook: false       # long, slow jobs stay on Claude unless turned on here
+  relations: false

@@ -1,0 +1,5 @@
+# Optional: models for "Engine: Local" (FinBERT news sentiment + Chronos price forecast).
+# Ollama itself is a separate app: https://ollama.com (the install script pulls the LLMs).
+torch>=2.6
+transformers>=4.46
+chronos-forecasting>=2.0
