@@ -33,8 +33,10 @@ trading:
   scalp_max_open: 3
   scalp_hold_min: 5
   scalp_min_sure: 50
-  scalp_points: {SENSEX: 20, BANKNIFTY: 10, NIFTY: 5}   # premium points for target AND stop; MCX: scalp_points_mcx
+  scalp_points: {SENSEX: 20, BANKNIFTY: 10, NIFTY: 5}   # usual points: used when a pick has no target, and (x floor share) as the minimum
   scalp_points_mcx: 3
+  scalp_target_share_pct: 25  # scalp target = this % of the pick's normal predicted move; stop = same % of its normal stop
+  scalp_floor_share: 0.5      # never below this share of scalp_points (Nifty 2.5, Bank Nifty 5, Sensex 10)
   scalp_max_spread_share: 0.25  # skip when bid/ask spread is more than this share of the points target
   scalp_cooldown_s: 60
   bot_max_same_direction: 2   # at most this many auto picks betting the same way (up or down) at once; 0 = no limit

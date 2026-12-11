@@ -900,6 +900,26 @@ class TradeManager:
             return float(pts[k])
         return float(self.cfg.get("scalp_points_mcx", 3) if exchange == "MCX" else self.cfg.get("scalp_points_default", 5))
 
+    def _scalp_levels(self, r: dict, key: str, exchange: str, share_pct: float) -> tuple[float, float, str]:
+        """Scalp target = share_pct (25%) of this pick's own predicted move (premium points); stop = the same share of
+        its own stop distance, so the model's reward:risk is kept. Floor: half of the index's usual points (Nifty 2.5,
+        Bank Nifty 5, Sensex 10, MCX 1.5) so charges and the spread can't eat the whole move. No target: usual points."""
+        base = self._scalp_points(key, exchange)
+        floor = round(base * float(self.cfg.get("scalp_floor_share", 0.5)), 2)
+        try:
+            e, tg, sp = float(r["entry"]), float(r.get("target") or 0), float(r.get("stop") or 0)
+        except (TypeError, ValueError, KeyError):
+            e = tg = sp = 0
+        share = share_pct / 100
+        if e and tg and abs(tg - e) > 0:
+            full = abs(tg - e)
+            pts = max(floor, round(full * share, 2))
+            spts = max(floor, round(abs(e - sp) * share, 2)) if sp else pts
+            return pts, spts, (f"Normal target {full:.1f} pts → {share_pct:.0f}% = {full * share:.1f}"
+                               + (f" (raised to the {floor} floor)" if full * share < floor else "")
+                               + (f"; stop {share_pct:.0f}% of the normal {abs(e - sp):.1f}" if sp else ""))
+        return base, base, f"no predicted target: usual {base} points"
+
     @staticmethod
     def _band(v: float) -> str:
         v = float(v or 0)
@@ -917,7 +937,7 @@ class TradeManager:
                     sc["run"] = uuid.uuid4().hex[:8]
                     sc["started"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
             for k, cast, lo, hi in (("lots", int, 1, 50), ("max_open", int, 1, 6), ("hold_min", float, 1, 30),
-                                    ("min_sure", float, 40, 95)):
+                                    ("min_sure", float, 40, 95), ("share_pct", float, 5, 100)):
                 if req.get(k) not in (None, ""):
                     sc[k] = max(lo, min(hi, cast(req[k])))
             if req.get("cats") is not None:
@@ -927,6 +947,7 @@ class TradeManager:
             sc.setdefault("hold_min", float(self.cfg.get("scalp_hold_min", 5)))
             sc.setdefault("min_sure", float(self.cfg.get("scalp_min_sure", 50)))
             sc.setdefault("cats", ["indexopt", "comopt"])
+            sc.setdefault("share_pct", float(self.cfg.get("scalp_target_share_pct", 25)))
             self.dlog.write("BOT", f"Scalp (paper) {'ON' if sc.get('on') else 'off'}: {sc['lots']} lots, max {sc['max_open']} open, "
                                    f"exit after {sc['hold_min']} min, min sure {sc['min_sure']}%", None)
             self._save()
@@ -940,12 +961,13 @@ class TradeManager:
         info = t.setdefault("scalp_info", {})
         if not info.get("set"):
             pts = info.get("points") or 5
+            spts = info.get("stop_points") or pts
             t["target"] = round_tick(e + pts * sgn, float(t.get("tick") or 0.05))
-            t["soft_stop"] = round_tick(e - pts * sgn, float(t.get("tick") or 0.05))
+            t["soft_stop"] = round_tick(e - spts * sgn, float(t.get("tick") or 0.05))
             info["set"] = True
             info["opened_ts"] = time.time()
-            self._note(t, f"Scalp: target {t['target']} (+{pts} pts), stop {t['soft_stop']} (-{pts} pts), "
-                          f"exit after {info.get('hold_min', 5)} min")
+            self._note(t, f"Scalp: target {t['target']} (+{pts} pts), stop {t['soft_stop']} (-{spts} pts), "
+                          f"exit after {info.get('hold_min', 5)} min. {info.get('how', '')}")
         hold = float(info.get("hold_min") or 5) * 60
         if time.time() - info.get("opened_ts", time.time()) > hold:
             self._exit(t, f"scalp time exit after {hold / 60:.0f} min", ltp)
@@ -1002,7 +1024,7 @@ class TradeManager:
                 if hm < str(first) or hm >= str(last_e):
                     why_last = f"outside scalp hours ({first}-{last_e})"
                     continue
-                pts = self._scalp_points(key, ex)
+                pts, stop_pts, how = self._scalp_levels(r, key, ex, float(sc.get("share_pct", 25)))
                 bk = self._book_cached(ex, o["token"], 10) or {}
                 bid, ask = bk.get("bid"), bk.get("ask")
                 if not bid or not ask:
@@ -1017,12 +1039,13 @@ class TradeManager:
                     why_last = f"already {same} scalps betting the same way"
                     continue
                 band = self._band(sure)
-                cands.append((done_bands.get(band, 0), -sure, r, o, sure, pts, bk))
+                cands.append((done_bands.get(band, 0), -sure, r, o, sure, (pts, stop_pts, how), bk))
         if not cands:
             sc["status"] = f"no scalp right now{(': ' + why_last) if why_last else ''}"
             return
         cands.sort(key=lambda c: (c[0], c[1]))      # spread the experiment over the sureness bands, then surest first
-        _n, _s, r, o, sure, pts, bk = cands[0]
+        _n, _s, r, o, sure, lv, bk = cands[0]
+        pts, stop_pts, how = lv
         lot = int(r.get("units") or o.get("lot") or 1)
         lots = int(sc.get("lots", 10))
         depth = bk.get("ask_qty") or 0
@@ -1041,11 +1064,11 @@ class TradeManager:
             sc["status"] = f"could not place {o['symbol']}: {e}"
             return
         t["scalp"] = True
-        t["scalp_info"] = {"points": pts, "hold_min": float(sc.get("hold_min", 5)), "sure": round(sure),
+        t["scalp_info"] = {"points": pts, "stop_points": stop_pts, "how": how, "hold_min": float(sc.get("hold_min", 5)), "sure": round(sure),
                            "confidence": round(conf), "win": (r.get("est") or {}).get("win_prob"),
                            "sure_band": self._band(sure), "conf_band": self._band(conf), "lots": lots,
                            "underlying": r.get("key")}
-        sc["status"] = f"scalped {o['symbol']} × {lots} lots ({round(sure)}% sure, ±{pts} pts)"
+        sc["status"] = f"scalped {o['symbol']} × {lots} lots ({round(sure)}% sure, +{pts} / -{stop_pts} pts)"
         self.dlog.write("BUY", f"Scalp {o['symbol']} x{lots} lots: {round(sure)}% sure, confidence {round(conf)}%, ±{pts} pts", t)
 
     def scalp_stats(self) -> dict:
