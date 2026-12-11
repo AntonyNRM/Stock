@@ -1299,3 +1299,20 @@ def test_ranking_rows_carry_a_status_comment(tmp_path, monkeypatch):
     tm.tick()
     rk = tm.snapshot()["best"]["ranking"]
     assert rk[0]["comment"]["kind"] in ("waiting", "bought") and rk[1]["comment"]["text"].startswith("Passes the checks")
+
+
+def test_auto_buy_sizes_to_the_day_target_on_the_chosen_basis(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    row = {"entry": 100.0, "target": 112.0, "units": 25}
+    o = {"kind": "option_buy", "exchange": "NFO", "side": "BUY", "lot": 25}
+    g = tm._net_at_target(row, o, 2, "gross")
+    c = tm._net_at_target(row, o, 2, "after_charges")
+    t = tm._net_at_target(row, o, 2, "after_tax")
+    assert g == 600 and g > c > t > 0
+    tm.set_switches({"rules": {"daily_profit_target_inr": 2000, "target_basis": "after_charges"}})
+    tm.best_buy({"on": True, "cats": ["indexopt"], "budget": 100000, "use_pct": 50, "picks": 1})
+    tm.tick()
+    mine = [x for x in tm.state["trades"] if (x.get("bot") or "").startswith("best:")]
+    assert mine and mine[0]["qty"] < 250                       # not all 10 affordable lots: just enough for ₹2,000
+    assert tm._net_at_target(_best_payload()["recommendations"]["index_options_buy"][0],
+                             _best_payload()["recommendations"]["index_options_buy"][0]["order"], mine[0]["qty"] // 25) >= 2000

@@ -1341,8 +1341,9 @@ class TradeManager:
                 return f"bets on a fall while Nifty is up {mc:+.2f}% today"
         return None
 
-    def _net_at_target(self, row: dict, o: dict, n: int) -> float:
-        """Net rupees at the target for n lots (n shares for stocks) after all charges."""
+    def _net_at_target(self, row: dict, o: dict, n: int, basis: str | None = None) -> float:
+        """Rupees at the target for n lots (n shares for stocks), counted the way your day target is counted
+        (Day rules: take-home after charges + est. income tax / after charges / gross)."""
         units = n if o.get("kind") == "stock" else n * int(row.get("units") or o.get("lot") or 1)
         mult = float(row.get("mult") or o.get("mult") or 1)
         e, tg = float(row["entry"]), float(row.get("target") or 0)
@@ -1352,7 +1353,11 @@ class TradeManager:
             ch = CH.compute(o.get("kind", "stock"), "INTRADAY", o.get("exchange"), side, units * mult, e, tg, self.charge_cfg)["total"]
         except Exception:
             ch = 0.0
-        return gross - ch
+        b = basis or self._basis()
+        if b == "gross":
+            return gross
+        net = gross - ch
+        return net - CH.income_tax(net, self.tax_cfg) if b == "after_tax" else net
 
     # ---- scheduled Auto buy: on at the start time every trading day, off at the stop time -------------------
     def best_schedule(self, req: dict) -> dict:
@@ -1549,12 +1554,28 @@ class TradeManager:
             if n < 1:
                 whys.append(self._miss(p, f"{p['symbol']}: ₹{share:,.0f} per pick can't cover 1 lot (₹{p['need']:,.0f})"))
                 continue
+            # size to the day target: the fewest lots/shares whose profit at the target (counted on your Day-rules basis)
+            # covers this pick's share of what is still missing today; if even all we can afford is not enough, take that
+            size_note = ""
+            tgt_day = float(self.rules().get("daily_profit_target_inr") or 0)
+            if tgt_day and not rest and n > 1:
+                left = max(0.0, tgt_day - self.today_target_pnl(b["mode"]))
+                slots = max(1, b["picks"] - (st["open"] + st["waiting"]))
+                want = left / slots
+                k = next((k for k in range(1, n + 1) if self._net_at_target(p["row"], o_, k) >= want), None)
+                if k is not None:
+                    size_note = (f"; sized to {k} of {n} affordable to make ≈ ₹{self._net_at_target(p['row'], o_, k):,.0f} "
+                                 f"({self._basis_word()}) toward today's ₹{tgt_day:,.0f} target")
+                    n = k
+                else:
+                    size_note = (f"; all {n} affordable make ≈ ₹{self._net_at_target(p['row'], o_, n):,.0f} "
+                                 f"({self._basis_word()}), less than the ₹{want:,.0f} still needed from this pick")
             min_net = float(self.cfg.get("min_auto_net_profit_inr", self.cfg.get("min_stock_net_profit_inr", 1000)))
             net_t = self._net_at_target(p["row"], o_, n)
             if net_t < min_net:
-                self.dlog.write("SKIP", f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges (minimum ₹{min_net:,.0f})",
+                self.dlog.write("SKIP", f"{p['symbol']}: only ₹{net_t:,.0f} at the target {self._basis_word()} (minimum ₹{min_net:,.0f})",
                                 None, every=300)
-                last_bad = f"{p['symbol']}: only ₹{net_t:,.0f} at the target after charges"
+                last_bad = f"{p['symbol']}: only ₹{net_t:,.0f} at the target {self._basis_word()}"
                 whys.append(self._miss(p, last_bad))
                 continue
             row, o = p["row"], p["row"]["order"]
@@ -1574,7 +1595,8 @@ class TradeManager:
                 continue
             self._bot_note(b, f"Picked #{st['entered'] + st['waiting'] + 1}: {p['side']} {p['symbol']} ({p['tab']}) × {n} {p['unit']}"
                               f"{'s' if n > 1 else ''} ≈ ₹{n * p['need']:,.0f}: {p['sure']}% sure (win {p['win']}%, "
-                              f"confidence {p['confidence']}%), return ≈ {p['return_pct']:.1f}% per {p['unit']}; liquidity {p['liquidity']}/100: {p['liq_why']}")
+                              f"confidence {p['confidence']}%), return ≈ {p['return_pct']:.1f}% per {p['unit']}; liquidity {p['liquidity']}/100: {p['liq_why']}"
+                              f"{size_note}")
             b["status"] = f"picked {p['symbol']}: waiting for the right entry"
             return
         if whys:
