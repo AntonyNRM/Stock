@@ -1338,10 +1338,20 @@ def test_scalp_paper_quarter_target_and_band_stats(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
     b.depth = _depth(99.9, 5000, 100.0, 5000)
     tm.book["NFO:n1"] = M.book_of({"ltp": 100, "tradeVolume": 90000, "depth": _depth(99.9, 5000, 100.0, 5000)})
+    from datetime import timedelta as _td
+    def candles(ex, tok, interval, start, end):              # Nifty rising steadily for 2 hours
+        t0 = datetime(2026, 12, 7, 9, 0)
+        return [[(t0 + _td(minutes=i)).isoformat(), 25000 + i * 2, 25000 + i * 2 + 3, 25000 + i * 2 - 1,
+                 25000 + i * 2 + 2, 0] for i in range(120)]
+    b.candles = candles
+    pay = _best_payload()
+    pay["recommendations"]["index_options_buy"][0] |= {"u_token": "99926000", "u_ex": "NSE"}
+    tm.get_payload = lambda: pay
     tm.scalp_set({"on": True, "lots": 4, "cats": ["indexopt"]})
     tm.tick()
     t = next(x for x in tm.state["trades"] if x.get("scalp"))
     assert t["mode"] == "paper" and t["qty"] == 100 and t["scalp_info"]["sure_band"] == "70-75"
+    assert "all_tf_aligned" in t["scalp_info"]["patterns"]
     tm.tick()
     # normal move 30 pts -> 25% = 7.5 target; normal stop 15 -> 25% = 3.75 stop (both above the 2.5 Nifty floor)
     assert t["target"] == 107.5 and t["soft_stop"] == 96.25 and "Normal target 30.0" in t["scalp_info"]["how"]
@@ -1350,6 +1360,7 @@ def test_scalp_paper_quarter_target_and_band_stats(tmp_path, monkeypatch):
     tm.tick()
     assert t["state"] == "CLOSED" and "target" in t["exit_reason"]
     st = tm.scalp_stats()
+    assert st["by_pattern"] and st["by_pattern"][0]["wins"] == 1
     assert st["total"]["trades"] == 1 and st["by_sure"][0]["band"] == "70-75" and st["by_sure"][0]["wins"] == 1
     tm.scalp_set({"on": False})
     assert not tm.snapshot()["best"]["scalp"]["on"]

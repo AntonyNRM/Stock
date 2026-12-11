@@ -39,6 +39,9 @@ trading:
   scalp_floor_share: 0.5      # never below this share of scalp_points (Nifty 2.5, Bank Nifty 5, Sensex 10)
   scalp_max_spread_share: 0.25  # skip when bid/ask spread is more than this share of the points target
   scalp_cooldown_s: 60
+  scalp_need_pattern: true    # scalps need a 1-minute pattern on the underlying (last 2 h) pointing the trade's way
+  scalp_pattern_min_trades: 15 # after this many scalps, a pattern winning less than scalp_pattern_min_win % is no longer used
+  scalp_pattern_min_win: 45
   bot_max_same_direction: 2   # at most this many auto picks betting the same way (up or down) at once; 0 = no limit
   thin_rest_minutes: 15       # "Order even if book is thin": a resting 1-lot LIMIT is cancelled if not filled in this time
   bot_max_signal_age_min: 40   # auto trades wait for a scan made after the market open and newer than this

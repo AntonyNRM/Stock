@@ -928,6 +928,42 @@ class TradeManager:
         lo = int(v // 5 * 5)
         return f"{lo}-{lo + 5}"
 
+    def _scalp_chart(self, ex: str, token: str) -> dict | None:
+        """Patterns from the last 2 hours of the UNDERLYING's 1-minute candles (index / future). Fetched from Angel at
+        most once a minute per underlying, and only one underlying per tick, so it stays far inside the rate limit."""
+        from trader.strategy.patterns import analyse
+        cache = self.__dict__.setdefault("_pat_cache", {})
+        key = f"{ex}:{token}"
+        got = cache.get(key)
+        if got and time.time() - got[0] < float(self.cfg.get("scalp_chart_refresh_s", 60)):
+            return got[1]
+        if getattr(self, "_pat_fetched_this_tick", False):
+            return got[1] if got else None
+        c = self.get_client()
+        if not c or not hasattr(c, "candles"):
+            return got[1] if got else None
+        self._pat_fetched_this_tick = True
+        try:
+            end = datetime.now()
+            rows = c.candles(ex, str(token), "ONE_MINUTE", end - timedelta(hours=4), end)
+            res = analyse(rows, bars=int(self.cfg.get("scalp_chart_bars", 120)))
+        except Exception as e:
+            res = {"error": str(e)[:120], "patterns": [], "tf": {}, "bars": 0}
+        cache[key] = (time.time(), res)
+        return res
+
+    def _pattern_record(self) -> dict[str, dict]:
+        """Win rate after charges per pattern name, from closed scalps."""
+        out: dict[str, dict] = {}
+        for t in self.state["trades"]:
+            if not t.get("scalp") or t["state"] != "CLOSED":
+                continue
+            for name in (t.get("scalp_info") or {}).get("patterns") or ["none"]:
+                a = out.setdefault(name, {"trades": 0, "wins": 0})
+                a["trades"] += 1
+                a["wins"] += self._net_of(t) > 0
+        return out
+
     def scalp_set(self, req: dict) -> dict:
         with self.lock:
             sc = self.state.setdefault("scalp", {})
@@ -1034,18 +1070,38 @@ class TradeManager:
                     why_last = f"{o['symbol']}: spread {ask - bid:.2f} too wide for a {pts}-point scalp"
                     continue
                 d = self._direction_of("option_buy", o["symbol"], "BUY")
+                chart = self._scalp_chart(r.get("u_ex") or ex, r.get("u_token")) if r.get("u_token") else None
+                pats = [x for x in ((chart or {}).get("patterns") or []) if x["dir"] == d]
+                if self.cfg.get("scalp_need_pattern", True):
+                    if chart is None:
+                        why_last = f"{o['symbol']}: waiting for the 1-minute chart of {r.get('key')}"
+                        continue
+                    if not pats:
+                        why_last = (f"{o['symbol']}: no 1-minute pattern pointing {d} on {r.get('key')} "
+                                    f"(5m trend {(chart or {}).get('trend', 0):+d})")
+                        continue
+                    # learn: stop using a pattern that keeps losing after charges
+                    rec = self._pattern_record()
+                    min_n, min_win = int(self.cfg.get("scalp_pattern_min_trades", 15)), float(self.cfg.get("scalp_pattern_min_win", 45))
+                    good = [x for x in pats if not (rec.get(x["name"], {}).get("trades", 0) >= min_n and
+                                                    100 * rec[x["name"]]["wins"] / rec[x["name"]]["trades"] < min_win)]
+                    if not good:
+                        why_last = f"{o['symbol']}: only losing patterns right now ({', '.join(x['name'] for x in pats)})"
+                        continue
+                    pats = good
                 same = sum(1 for t in live if self._direction_of(t["kind"], t["symbol"], t["side"]) == d)
                 if same >= int(self.cfg.get("bot_max_same_direction", 2) or 99):
                     why_last = f"already {same} scalps betting the same way"
                     continue
                 band = self._band(sure)
-                cands.append((done_bands.get(band, 0), -sure, r, o, sure, (pts, stop_pts, how), bk))
+                pscore = max([x["strength"] for x in pats] or [0])
+                cands.append((done_bands.get(band, 0), -pscore, -sure, r, o, sure, (pts, stop_pts, how, pats, chart), bk))
         if not cands:
             sc["status"] = f"no scalp right now{(': ' + why_last) if why_last else ''}"
             return
-        cands.sort(key=lambda c: (c[0], c[1]))      # spread the experiment over the sureness bands, then surest first
-        _n, _s, r, o, sure, lv, bk = cands[0]
-        pts, stop_pts, how = lv
+        cands.sort(key=lambda c: (c[0], c[1], c[2]))  # spread over the sureness bands, then strongest pattern, then surest
+        _n, _p, _s, r, o, sure, lv, bk = cands[0]
+        pts, stop_pts, how, pats, chart = lv
         lot = int(r.get("units") or o.get("lot") or 1)
         lots = int(sc.get("lots", 10))
         depth = bk.get("ask_qty") or 0
@@ -1064,12 +1120,14 @@ class TradeManager:
             sc["status"] = f"could not place {o['symbol']}: {e}"
             return
         t["scalp"] = True
-        t["scalp_info"] = {"points": pts, "stop_points": stop_pts, "how": how, "hold_min": float(sc.get("hold_min", 5)), "sure": round(sure),
+        t["scalp_info"] = {"patterns": [x["name"] for x in pats], "trend_5m": (chart or {}).get("trend"),
+                           "tf": (chart or {}).get("tf"), "points": pts, "stop_points": stop_pts, "how": how, "hold_min": float(sc.get("hold_min", 5)), "sure": round(sure),
                            "confidence": round(conf), "win": (r.get("est") or {}).get("win_prob"),
                            "sure_band": self._band(sure), "conf_band": self._band(conf), "lots": lots,
                            "underlying": r.get("key")}
         sc["status"] = f"scalped {o['symbol']} × {lots} lots ({round(sure)}% sure, +{pts} / -{stop_pts} pts)"
-        self.dlog.write("BUY", f"Scalp {o['symbol']} x{lots} lots: {round(sure)}% sure, confidence {round(conf)}%, ±{pts} pts", t)
+        self.dlog.write("BUY", f"Scalp {o['symbol']} x{lots} lots: {round(sure)}% sure, confidence {round(conf)}%, "
+                               f"+{pts}/-{stop_pts} pts, patterns: {', '.join(x['name'] for x in pats) or 'none'}", t)
 
     def scalp_stats(self) -> dict:
         rows = [t for t in self.state["trades"] if t.get("scalp") and t["state"] == "CLOSED"]
@@ -1090,11 +1148,20 @@ class TradeManager:
             return sorted(out.values(), key=lambda a: a["band"])
         recent = sorted(rows, key=lambda t: str(t.get("closed")), reverse=True)[:15]
         tot = sum(self._net_of(t) for t in rows)
-        return {"by_sure": agg("sure_band"), "by_conf": agg("conf_band"), "by_underlying": agg("underlying"),
+        pat_rows: dict[str, dict] = {}
+        for t in rows:
+            for name in (t.get("scalp_info") or {}).get("patterns") or ["none"]:
+                a = pat_rows.setdefault(name, {"band": name, "trades": 0, "wins": 0, "net": 0.0})
+                n = self._net_of(t)
+                a["trades"] += 1; a["wins"] += n > 0; a["net"] += n
+        for a in pat_rows.values():
+            a["win_pct"] = round(100 * a["wins"] / a["trades"]); a["avg"] = round(a["net"] / a["trades"]); a["net"] = round(a["net"])
+        return {"by_pattern": sorted(pat_rows.values(), key=lambda a: -a["win_pct"]), "by_sure": agg("sure_band"), "by_conf": agg("conf_band"), "by_underlying": agg("underlying"),
                 "total": {"trades": len(rows), "wins": sum(self._net_of(t) > 0 for t in rows), "net": round(tot)},
                 "recent": [{"time": str(t.get("closed"))[5:16], "symbol": t["symbol"], "lots": (t.get("scalp_info") or {}).get("lots"),
                             "sure": (t.get("scalp_info") or {}).get("sure"), "conf": (t.get("scalp_info") or {}).get("confidence"),
                             "entry": t.get("entry_price"), "exit": t.get("exit_price"), "net": round(self._net_of(t)),
+                            "patterns": (t.get("scalp_info") or {}).get("patterns"),
                             "why": (t.get("exit_reason") or "")[:40]} for t in recent]}
 
     # ---- missed picks: top picks Auto buy did NOT buy, with the reason and how they did afterwards ---------------
@@ -2509,6 +2576,7 @@ class TradeManager:
                 self._best_tick()
             except Exception as e:
                 self.log(f"Auto buy best error: {e}")
+            self._pat_fetched_this_tick = False
             try:
                 self._scalp_tick()
             except Exception as e:
