@@ -1364,3 +1364,17 @@ def test_scalp_paper_quarter_target_and_band_stats(tmp_path, monkeypatch):
     assert st["total"]["trades"] == 1 and st["by_sure"][0]["band"] == "70-75" and st["by_sure"][0]["wins"] == 1
     tm.scalp_set({"on": False})
     assert not tm.snapshot()["best"]["scalp"]["on"]
+
+
+def test_pattern_chart_view(tmp_path, monkeypatch):
+    from datetime import timedelta as _td
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    def candles(ex, tok, interval, start, end):
+        t0 = datetime(2026, 12, 7, 9, 15)
+        return [[(t0 + _td(minutes=i)).isoformat(), 100 + i * 0.5, 100 + i * 0.5 + 0.8, 100 + i * 0.5 - 0.2,
+                 100 + i * 0.5 + 0.6, 10] for i in range(120)]
+    b.candles = candles
+    v = tm.chart_view("NSE", "99926000")
+    assert len(v["candles"]) == 120 and v["candles"][0][0] == "09:15" and v["trend"] == 1
+    assert any(m["dir"] == "up" for m in v["marks"]) and v["tf"]["5m"] == 1
+    assert tm.chart_list()[0]["key"] == "NIFTY"

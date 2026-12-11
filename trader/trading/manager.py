@@ -952,6 +952,57 @@ class TradeManager:
         cache[key] = (time.time(), res)
         return res
 
+    CHART_DEFAULTS = [("NIFTY", "NSE", "99926000"), ("BANKNIFTY", "NSE", "99926009"), ("SENSEX", "BSE", "99919000")]
+
+    def chart_list(self) -> list[dict]:
+        """Underlyings for the Pattern chart: the main indices plus every index/commodity behind an option signal."""
+        seen, out = set(), []
+        for k, ex, tok in self.CHART_DEFAULTS:
+            seen.add(tok); out.append({"key": k, "exchange": ex, "token": tok})
+        recs = (self.get_payload() or {}).get("recommendations") or {}
+        for lst in ("index_options_buy", "commodity_options_buy", "commodities"):
+            for r in recs.get(lst, []):
+                if r.get("u_token") and r["u_token"] not in seen:
+                    seen.add(r["u_token"]); out.append({"key": r.get("key"), "exchange": r.get("u_ex"), "token": r["u_token"]})
+        return out
+
+    def chart_view(self, ex: str, token: str) -> dict:
+        """Last ~2 hours of 1-minute candles for the Pattern chart, the live price on the last candle, the patterns
+        found at every minute (to mark on the chart) and what fires right now."""
+        from trader.strategy.patterns import analyse
+        from trader.data.candles import parse_rows
+        cache = self.__dict__.setdefault("_chart_cache", {})
+        key = f"{ex}:{token}"
+        got = cache.get(key)
+        if not got or time.time() - got[0] > float(self.cfg.get("chart_refresh_s", 30)):
+            c = self.get_client()
+            rows = []
+            if c and hasattr(c, "candles"):
+                end = datetime.now()
+                try:
+                    rows = c.candles(ex, str(token), "ONE_MINUTE", end - timedelta(hours=4), end)
+                except Exception as e:
+                    return {"error": f"Angel candles: {e}", "candles": [], "marks": []}
+            cand = parse_rows(rows)[-150:]
+            marks = []
+            for i in range(30, len(cand) + 1):
+                for pt in analyse(cand[:i], bars=120)["patterns"]:
+                    marks.append({"i": i - 1, "name": pt["name"], "dir": pt["dir"]})
+            got = (time.time(), cand, marks)
+            cache[key] = got
+        _t, cand, marks = got
+        cand = [list(x) for x in cand]
+        bk = self._book_cached(ex, token, 10) or {}
+        live = bk.get("ltp")
+        if live and cand:                                        # move the last candle with the live price
+            last = cand[-1]
+            last[2], last[3], last[4] = max(last[2], live), min(last[3], live), live
+        now = analyse([tuple(x) for x in cand], bars=120) if cand else {"patterns": [], "tf": {}, "trend": 0}
+        rec = self._pattern_record()
+        return {"candles": [[str(x[0])[11:16], x[1], x[2], x[3], x[4], x[5]] for x in cand], "marks": marks,
+                "now": now["patterns"], "tf": now.get("tf"), "trend": now.get("trend"), "live": live,
+                "record": rec, "updated": now_ist().strftime("%H:%M:%S")}
+
     def _pattern_record(self) -> dict[str, dict]:
         """Win rate after charges per pattern name, from closed scalps."""
         out: dict[str, dict] = {}

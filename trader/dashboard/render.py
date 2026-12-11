@@ -226,7 +226,7 @@ function moneyCell(r){const ex=r.order||{},u=r.units||r.lot||1,v=lqv(ex.exchange
 C.est={h:'Est. profit / lot',n:1,f:r=>estCell(r)};
 C.ltp={h:'Live',n:1,f:r=>{const o=r.order||{};const opt=/option/.test(o.kind||'')||o.kind==='future';
  return (o.token?lq(o.exchange,o.token,r.premium||r.price):lq(r.u_ex,r.u_token,r.price))+(opt&&r.u_token?`<span class="lqs">${esc(r.underlying||r.key)} ${lq(r.u_ex,r.u_token,r.price)}</span>`:'')}};
-const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["logs","Logs"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["comopt","Commodity options"],["options","Stock options"],["news","News"],["all","All data"]];
+const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["logs","Logs"],["chart","Pattern chart"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["comopt","Commodity options"],["options","Stock options"],["news","News"],["all","All data"]];
 function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
  if(!ST){el.innerHTML='<span><span class="dot starting"></span>Connecting…</span>';return}
@@ -250,7 +250,7 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
  table('ov',[...R.stocks.slice(0,3),...R.commodities.slice(0,2),...R.futures.slice(0,2),...R.options_buy.slice(0,2),...(R.index_options_buy||[]).slice(0,2)],[C.act,C.what,C.ltp,C.entry,C.stop,C.target,C.est,C.conf,C.trade],'No strong signals right now. Waiting is also a position.')+
  `</div><div>${D.ai&&D.ai.market_view?`<h2>Claude's market view</h2><div class="item">${esc(D.ai.market_view)}</div>`:''}<h2>World events now</h2><p class="note">These move the whole market.</p>${world.length?world.map(n=>`<div class="item">${link(n)}<div class="meta">${esc(n.source)} · ${n.age_h}h ago · ${sent(n.sentiment)}</div></div>`).join(''):'<div class="empty">No major world news picked up.</div>'}</div></div></section>`;
  M+=`<section id="analysis"><div id="ana"><div class="empty">Loading sector analysis…</div></div></section>`;
- M+=`<section id="daily"><div id="dpl"></div></section><section id="positions"><div id="pos"></div></section><section id="journal"><div id="jrn"></div></section><section id="logs"><div id="lgs"></div></section>`;
+ M+=`<section id="daily"><div id="dpl"></div></section><section id="positions"><div id="pos"></div></section><section id="journal"><div id="jrn"></div></section><section id="logs"><div id="lgs"></div></section><section id="chart"><div id="pch"></div></section>`;
  M+=`<section id="holdings"><h2>My holdings: hold, sell, buy more or average down</h2><p class="note">From your Angel One account. Updated every cycle. Click a row for the full reasons.</p>`+
  table('h',H,[{h:'Verdict',f:r=>act(r.verdict)},{h:'Stock · why',f:r=>`<div class="what">${esc(r.key)}</div><div class="plain">${esc(r.plain)}</div><div class="vline"><b>Show all reasons ▾</b></div>`},{h:'Qty',n:1,f:r=>r.qty},{h:'Avg',n:1,f:r=>num(r.avg)},{h:'Now',n:1,f:r=>lq(r.order.exchange,r.order.token,r.ltp)},{h:'P&L',n:1,f:r=>inr(r.pnl)+'<br>'+pct(r.pnl_pct)},{h:'Stop-loss',n:1,f:r=>num(r.stop)},
  {h:'Revenue (latest FY)',n:1,f:r=>{const f=r.fund;if(!f||!f.years||!f.years.length)return '–';const y=f.years[0];return (y.revenue?'₹'+num(y.revenue/1e7,0)+' Cr':'–')+'<br>'+pct(f.revenue_growth_pct)}},
@@ -291,7 +291,7 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
   document.getElementById('alltbl').innerHTML=table('a',rows,[{h:'Name',f:r=>`<b>${esc(r.name)}</b><div class="sub">${r.category}</div>`},{h:'Price',n:1,f:r=>lq(r.u_ex,r.u_token,r.price)},C.act,{h:'Score',n:1,f:r=>r.score},{h:'Chart',n:1,f:r=>r.tech},{h:'News',n:1,f:r=>r.news+` <span class="sub">(${r.news_count})</span>`},{h:'Social',n:1,f:r=>r.social+` <span class="sub">(${r.social_count})</span>`},C.trade,C.tf],'Nothing matches.')}
  ['q','cat','ac'].forEach(id=>document.getElementById(id).addEventListener('input',drawAll));drawAll();
  drawTrades();drawAnalysis();showTab(tab);applyLive();drawBots()}
-function showTab(t){if(t==='logs'&&typeof loadLogs==='function')setTimeout(loadLogs,0);tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
+function showTab(t){if(t==='logs'&&typeof loadLogs==='function')setTimeout(loadLogs,0);if(t==='chart')setTimeout(chartStart,0);tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
 document.addEventListener('click',e=>{const nb=e.target.closest('nav button');if(nb){showTab(nb.dataset.t);return}
  if(e.target.closest('a,button,input,select,label,.rc'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
 const TOKEN="__TOKEN__";let TR=null;const ROWS={};let rowSeq=0;
@@ -536,6 +536,34 @@ async function bestStop(){const x=confirm('Stop Auto buy.\n\nOK = stop AND exit 
 const LOGK={BUY:'buy',SELL:'sell',FIRE:'buy',ARM:'',EXIT:'sell',CLOSE:'sell',AI:'',BOT:'',FEED:'bad',ERROR:'bad',CHECK:'',NOTE:'',SKIP:''};
 let LOGF={day:'',trade:'',symbol:'',kind:''};
 function openLog(id,sym){LOGF={day:'',trade:id,symbol:'',kind:'',label:sym};showTab('logs');loadLogs()}
+let CH={key:null,ex:null,token:null,timer:null,list:[]};
+const PNAME={pullback_in_trend:'Pullback in trend',momentum_run:'Momentum run',breakout_15m:'15-min breakout',reversal_after_run:'Reversal after a run',range_bounce:'Range bounce',all_tf_aligned:'All timeframes aligned'};
+async function chartStart(){const el=document.getElementById('pch');if(!el)return;if(!LIVE){el.innerHTML='<div class="empty">The pattern chart needs the live dashboard.</div>';return}
+ if(!CH.list.length){try{CH.list=(await (await fetch('/api/chart')).json()).list||[]}catch(e){}}
+ if(!CH.token&&CH.list.length){CH.key=CH.list[0].key;CH.ex=CH.list[0].exchange;CH.token=CH.list[0].token}
+ if(!document.getElementById('pchSel')){el.innerHTML=`<div class="tools"><select id="pchSel" onchange="const o=CH.list[this.value];CH.key=o.key;CH.ex=o.exchange;CH.token=o.token;chartLoad()">${CH.list.map((o,i)=>`<option value="${i}">${esc(o.key)} (${esc(o.exchange)})</option>`).join('')}</select>
+  <span class="sub">1-minute candles, last ~2 hours, live price on the last candle. ▲/▼ = a pattern fired at that minute (pointing up / down). Updates every 5 s.</span></div>
+  <canvas id="pchC" style="width:100%;height:420px;display:block"></canvas><div id="pchInfo"></div>`}
+ chartLoad();clearInterval(CH.timer);CH.timer=setInterval(()=>{if(tab==='chart')chartLoad();else clearInterval(CH.timer)},5000)}
+async function chartLoad(){if(!CH.token)return;let d;try{d=await (await fetch(`/api/chart?ex=${CH.ex}&token=${CH.token}`)).json()}catch(e){return}
+ const info=document.getElementById('pchInfo');if(d.error){info.innerHTML=`<div class="flag">${esc(d.error)}</div>`;return}
+ chartDraw(d);const tf=d.tf||{},rec=d.record||{};
+ info.innerHTML=`<div class="sub" style="margin:6px 0">Live ${d.live!=null?num(d.live,2):'–'} · updated ${esc(d.updated||'')} · 5-min trend <b class="${d.trend>0?'up':d.trend<0?'down':''}">${d.trend>0?'UP':d.trend<0?'DOWN':'FLAT'}</b> · timeframes: ${Object.entries(tf).map(([k,v])=>`${k} <b class="${v>0?'up':v<0?'down':''}">${v>0?'▲':v<0?'▼':'–'}</b>`).join(' ')}</div>
+ <div><b>Firing now:</b> ${(d.now||[]).length?d.now.map(p=>`<span class="${p.dir==='up'?'up':'down'}">${p.dir==='up'?'▲':'▼'} ${esc(PNAME[p.name]||p.name)}</span>`).join(' · '):'<span class="sub">no pattern right now</span>'}</div>
+ <table style="margin-top:8px"><tr><th>Pattern</th><th>What it means</th><th class="n">Scalps</th><th class="n">Win %</th></tr>${Object.keys(PNAME).map(k=>{const r=rec[k]||{trades:0,wins:0};return `<tr><td>${PNAME[k]}</td><td><small>${({pullback_in_trend:'5-min trend one way, a 2-4 candle dip against it, then a candle back past the last high/low',momentum_run:'3+ candles the same way, each closing further, 3-min chart agrees',breakout_15m:'Close beyond the last 15 minutes\' range, with the 5-min trend',reversal_after_run:'4+ candles one way, then a strong candle the other way (counter-trend, riskier)',range_bounce:'Bounce off the 2-hour low/high while the 5-min trend is flat',all_tf_aligned:'1, 2, 3, 4, 5, 10 and 15-minute charts all pointing the same way'})[k]}</small></td><td class="n">${r.trades}</td><td class="n">${r.trades?Math.round(100*r.wins/r.trades)+'%':'–'}</td></tr>`}).join('')}</table>`}
+function chartDraw(d){const cv=document.getElementById('pchC');if(!cv)return;const W=cv.clientWidth,H=cv.clientHeight,dpr=window.devicePixelRatio||1;cv.width=W*dpr;cv.height=H*dpr;
+ const g=cv.getContext('2d');g.scale(dpr,dpr);const cs=getComputedStyle(document.body);const col=v=>cs.getPropertyValue(v).trim()||'#888';
+ g.clearRect(0,0,W,H);const C=d.candles||[];if(!C.length){g.fillStyle=col('--mute');g.fillText('No candles yet',10,20);return}
+ const lo=Math.min(...C.map(c=>c[3])),hi=Math.max(...C.map(c=>c[2])),pad=(hi-lo)*0.08||1,L=lo-pad,Hh=hi+pad,left=8,right=60,top=10,bot=22;
+ const y=v=>top+(Hh-v)/(Hh-L)*(H-top-bot),bw=(W-left-right)/C.length,x=i=>left+i*bw+bw/2;
+ g.strokeStyle=col('--line');g.fillStyle=col('--mute');g.font='11px system-ui';g.lineWidth=1;
+ for(let k=0;k<=4;k++){const v=L+(Hh-L)*k/4,yy=y(v);g.beginPath();g.moveTo(left,yy);g.lineTo(W-right,yy);g.stroke();g.fillText(num(v,2),W-right+4,yy+4)}
+ C.forEach((c,i)=>{if(i%15===0)g.fillText(c[0],x(i)-12,H-6)});
+ C.forEach((c,i)=>{const up=c[4]>=c[1];g.strokeStyle=g.fillStyle=up?col('--buy'):col('--sell');g.beginPath();g.moveTo(x(i),y(c[2]));g.lineTo(x(i),y(c[3]));g.stroke();
+  const t=Math.min(y(c[1]),y(c[4])),h=Math.max(1,Math.abs(y(c[1])-y(c[4])));g.fillRect(x(i)-Math.max(1,bw*0.35),t,Math.max(2,bw*0.7),h)});
+ const seen={};(d.marks||[]).forEach(m=>{if(m.i>=C.length)return;const k=m.i+m.dir;seen[k]=(seen[k]||0)+1;const c=C[m.i];g.fillStyle=m.dir==='up'?col('--buy'):col('--sell');
+  const yy=m.dir==='up'?y(c[3])+12+(seen[k]-1)*10:y(c[2])-6-(seen[k]-1)*10;g.fillText(m.dir==='up'?'▲':'▼',x(m.i)-4,yy)});
+ const lv=d.live;if(lv!=null){g.strokeStyle=col('--wait');g.setLineDash([4,3]);g.beginPath();g.moveTo(left,y(lv));g.lineTo(W-right,y(lv));g.stroke();g.setLineDash([]);g.fillStyle=col('--wait');g.fillText(num(lv,2),W-right+4,y(lv)-4)}}
 async function loadLogs(){const el=document.getElementById('lgs');if(!el)return;if(!LIVE){el.innerHTML='<div class="empty">Logs need the live dashboard (scripts/serve.py).</div>';return}
  const q=new URLSearchParams();for(const k of ['day','trade','symbol','kind'])if(LOGF[k])q.set(k,LOGF[k]);
  let j;try{j=await (await fetch('/api/decisions?'+q)).json()}catch(e){el.innerHTML='<div class="empty">Could not load logs.</div>';return}

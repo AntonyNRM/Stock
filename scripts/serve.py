@@ -194,6 +194,11 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 self._send(200, json.dumps(tm.live_estimates(), default=str).encode(), "application/json")
             elif self.path.startswith("/api/trades"):
                 self._send(200, json.dumps(tm.snapshot(), default=str).encode(), "application/json")
+            elif self.path.startswith("/api/chart"):
+                from urllib.parse import parse_qs, urlparse
+                q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                res = tm.chart_view(q["ex"], q["token"]) if q.get("token") else {"list": tm.chart_list()}
+                self._send(200, json.dumps(res, default=str).encode(), "application/json")
             elif self.path.startswith("/api/decisions"):
                 from urllib.parse import parse_qs, urlparse
                 q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
