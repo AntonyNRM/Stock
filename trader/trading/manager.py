@@ -888,6 +888,192 @@ class TradeManager:
             except Exception as e:
                 b["status"] = f"could not place: {e}"
 
+    # ---- Scalp (paper): many quick trades, fixed points target and stop, time exit, results recorded by band -------
+    SCALP_POINTS = {"SENSEX": 20, "BANKNIFTY": 10, "NIFTY": 5, "FINNIFTY": 5, "MIDCPNIFTY": 5, "NIFTYNXT50": 10,
+                    "BANKEX": 10, "SENSEX50": 10}
+    SCALP_LISTS = {"indexopt": "index_options_buy", "comopt": "commodity_options_buy"}
+
+    def _scalp_points(self, key: str, exchange: str) -> float:
+        pts = {**self.SCALP_POINTS, **(self.cfg.get("scalp_points") or {})}
+        k = str(key or "").upper()
+        if k in pts:
+            return float(pts[k])
+        return float(self.cfg.get("scalp_points_mcx", 3) if exchange == "MCX" else self.cfg.get("scalp_points_default", 5))
+
+    @staticmethod
+    def _band(v: float) -> str:
+        v = float(v or 0)
+        if v >= 75:
+            return "75+"
+        lo = int(v // 5 * 5)
+        return f"{lo}-{lo + 5}"
+
+    def scalp_set(self, req: dict) -> dict:
+        with self.lock:
+            sc = self.state.setdefault("scalp", {})
+            if "on" in req:
+                sc["on"] = bool(req["on"])
+                if sc["on"]:
+                    sc["run"] = uuid.uuid4().hex[:8]
+                    sc["started"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
+            for k, cast, lo, hi in (("lots", int, 1, 50), ("max_open", int, 1, 6), ("hold_min", float, 1, 30),
+                                    ("min_sure", float, 40, 95)):
+                if req.get(k) not in (None, ""):
+                    sc[k] = max(lo, min(hi, cast(req[k])))
+            if req.get("cats") is not None:
+                sc["cats"] = [c for c in req["cats"] if c in self.SCALP_LISTS] or ["indexopt"]
+            sc.setdefault("lots", int(self.cfg.get("scalp_lots", 10)))
+            sc.setdefault("max_open", int(self.cfg.get("scalp_max_open", 3)))
+            sc.setdefault("hold_min", float(self.cfg.get("scalp_hold_min", 5)))
+            sc.setdefault("min_sure", float(self.cfg.get("scalp_min_sure", 50)))
+            sc.setdefault("cats", ["indexopt", "comopt"])
+            self.dlog.write("BOT", f"Scalp (paper) {'ON' if sc.get('on') else 'off'}: {sc['lots']} lots, max {sc['max_open']} open, "
+                                   f"exit after {sc['hold_min']} min, min sure {sc['min_sure']}%", None)
+            self._save()
+            return sc
+
+    def _scalp_trade_tick(self, t: dict, ltp: float, sgn: int) -> bool:
+        """Fixed points from the actual fill: target = entry + points, stop = entry - points; exit after hold_min."""
+        e = t.get("entry_price")
+        if not e:
+            return False
+        info = t.setdefault("scalp_info", {})
+        if not info.get("set"):
+            pts = info.get("points") or 5
+            t["target"] = round_tick(e + pts * sgn, float(t.get("tick") or 0.05))
+            t["soft_stop"] = round_tick(e - pts * sgn, float(t.get("tick") or 0.05))
+            info["set"] = True
+            info["opened_ts"] = time.time()
+            self._note(t, f"Scalp: target {t['target']} (+{pts} pts), stop {t['soft_stop']} (-{pts} pts), "
+                          f"exit after {info.get('hold_min', 5)} min")
+        hold = float(info.get("hold_min") or 5) * 60
+        if time.time() - info.get("opened_ts", time.time()) > hold:
+            self._exit(t, f"scalp time exit after {hold / 60:.0f} min", ltp)
+            return True
+        return False
+
+    def _scalp_tick(self) -> None:
+        sc = self.state.get("scalp") or {}
+        if not sc.get("on"):
+            return
+        mine = [t for t in self.state["trades"] if str(t.get("bot") or "").startswith("scalp:")]
+        live = [t for t in mine if t["state"] in ("PENDING", "OPEN", "EXITING")]
+        if self.state.get("kill_switch"):
+            sc["status"] = "kill switch is ON"
+            return
+        if len(live) >= int(sc.get("max_open", 3)):
+            sc["status"] = f"{len(live)} scalps open (max {sc.get('max_open', 3)})"
+            return
+        recs = (self.get_payload() or {}).get("recommendations") or {}
+        busy_keys = {t.get("key") for t in live}
+        cool = float(self.cfg.get("scalp_cooldown_s", 60))
+        recent = {t.get("key"): t for t in mine if t["state"] == "CLOSED" and t.get("closed")}
+        done_bands: dict[str, int] = {}
+        for t in mine:
+            if t.get("scalp_info"):
+                bd = t["scalp_info"].get("sure_band")
+                done_bands[bd] = done_bands.get(bd, 0) + 1
+        cands, why_last = [], None
+        for cat in sc.get("cats") or ["indexopt"]:
+            for r in recs.get(self.SCALP_LISTS[cat], []):
+                o, e = r.get("order") or {}, r.get("est") or {}
+                if not o.get("token") or r.get("action") != "BUY" or o.get("kind") != "option_buy":
+                    continue
+                ex = o.get("exchange") or "NSE"
+                if not self._exchange_open(ex):
+                    continue
+                sure = ((e.get("win_prob") or 0) + (r.get("confidence") or 0)) / 2
+                if sure < float(sc.get("min_sure", 50)):
+                    continue
+                key = r.get("key")
+                if key in busy_keys:
+                    continue
+                last = recent.get(key)
+                if last:
+                    try:
+                        ago = time.time() - datetime.strptime(str(last["closed"])[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST).timestamp()
+                        if ago < cool:
+                            continue
+                    except ValueError:
+                        pass
+                hm = now_ist().strftime("%H:%M")
+                first = self.cfg.get("bot_first_entry_mcx", "09:15") if ex == "MCX" else self.cfg.get("bot_first_entry", "09:30")
+                last_e = self.cfg.get("scalp_last_entry_mcx", "23:00") if ex == "MCX" else self.cfg.get("scalp_last_entry", "15:00")
+                if hm < str(first) or hm >= str(last_e):
+                    why_last = f"outside scalp hours ({first}-{last_e})"
+                    continue
+                pts = self._scalp_points(key, ex)
+                bk = self._book_cached(ex, o["token"], 10) or {}
+                bid, ask = bk.get("bid"), bk.get("ask")
+                if not bid or not ask:
+                    why_last = f"{o['symbol']}: no live bid/ask"
+                    continue
+                if ask - bid > pts * float(self.cfg.get("scalp_max_spread_share", 0.25)):
+                    why_last = f"{o['symbol']}: spread {ask - bid:.2f} too wide for a {pts}-point scalp"
+                    continue
+                d = self._direction_of("option_buy", o["symbol"], "BUY")
+                same = sum(1 for t in live if self._direction_of(t["kind"], t["symbol"], t["side"]) == d)
+                if same >= int(self.cfg.get("bot_max_same_direction", 2) or 99):
+                    why_last = f"already {same} scalps betting the same way"
+                    continue
+                band = self._band(sure)
+                cands.append((done_bands.get(band, 0), -sure, r, o, sure, pts, bk))
+        if not cands:
+            sc["status"] = f"no scalp right now{(': ' + why_last) if why_last else ''}"
+            return
+        cands.sort(key=lambda c: (c[0], c[1]))      # spread the experiment over the sureness bands, then surest first
+        _n, _s, r, o, sure, pts, bk = cands[0]
+        lot = int(r.get("units") or o.get("lot") or 1)
+        lots = int(sc.get("lots", 10))
+        depth = bk.get("ask_qty") or 0
+        if depth:
+            lots = min(lots, max(1, int(depth * 0.5 // lot)))
+        per = float(bk["ask"]) * lot * float(o.get("mult") or 1)
+        lots = max(1, min(lots, int(self.paper_balance() * 0.9 // per) if per else lots))
+        conf = float(r.get("confidence") or 0)
+        try:
+            t = self.place({"mode": "paper", "side": "BUY", "key": r.get("key"), "order": o, "lots": lots,
+                            "order_type": "MARKET", "stop_mode": "hard", "auto_target": True, "smart_stop": False,
+                            "exit_on_bad_news": False, "max_loss_pct": 60, "product": "INTRADAY",
+                            "bot": f"scalp:{sc.get('run')}",
+                            "signal": {"action": "BUY", "confidence": conf, "est": r.get("est")}})
+        except ValueError as e:
+            sc["status"] = f"could not place {o['symbol']}: {e}"
+            return
+        t["scalp"] = True
+        t["scalp_info"] = {"points": pts, "hold_min": float(sc.get("hold_min", 5)), "sure": round(sure),
+                           "confidence": round(conf), "win": (r.get("est") or {}).get("win_prob"),
+                           "sure_band": self._band(sure), "conf_band": self._band(conf), "lots": lots,
+                           "underlying": r.get("key")}
+        sc["status"] = f"scalped {o['symbol']} × {lots} lots ({round(sure)}% sure, ±{pts} pts)"
+        self.dlog.write("BUY", f"Scalp {o['symbol']} x{lots} lots: {round(sure)}% sure, confidence {round(conf)}%, ±{pts} pts", t)
+
+    def scalp_stats(self) -> dict:
+        rows = [t for t in self.state["trades"] if t.get("scalp") and t["state"] == "CLOSED"]
+
+        def agg(key):
+            out: dict[str, dict] = {}
+            for t in rows:
+                k = (t.get("scalp_info") or {}).get(key) or "?"
+                a = out.setdefault(k, {"band": k, "trades": 0, "wins": 0, "net": 0.0})
+                n = self._net_of(t)
+                a["trades"] += 1
+                a["wins"] += n > 0
+                a["net"] += n
+            for a in out.values():
+                a["win_pct"] = round(100 * a["wins"] / a["trades"]) if a["trades"] else 0
+                a["avg"] = round(a["net"] / a["trades"]) if a["trades"] else 0
+                a["net"] = round(a["net"])
+            return sorted(out.values(), key=lambda a: a["band"])
+        recent = sorted(rows, key=lambda t: str(t.get("closed")), reverse=True)[:15]
+        tot = sum(self._net_of(t) for t in rows)
+        return {"by_sure": agg("sure_band"), "by_conf": agg("conf_band"), "by_underlying": agg("underlying"),
+                "total": {"trades": len(rows), "wins": sum(self._net_of(t) > 0 for t in rows), "net": round(tot)},
+                "recent": [{"time": str(t.get("closed"))[5:16], "symbol": t["symbol"], "lots": (t.get("scalp_info") or {}).get("lots"),
+                            "sure": (t.get("scalp_info") or {}).get("sure"), "conf": (t.get("scalp_info") or {}).get("confidence"),
+                            "entry": t.get("entry_price"), "exit": t.get("exit_price"), "net": round(self._net_of(t)),
+                            "why": (t.get("exit_reason") or "")[:40]} for t in recent]}
+
     # ---- missed picks: top picks Auto buy did NOT buy, with the reason and how they did afterwards ---------------
     def _miss(self, p: dict, why: str) -> str:
         """Record a skipped top pick once per day (reason kept up to date) so you can judge if the rules cost money."""
@@ -2301,6 +2487,10 @@ class TradeManager:
             except Exception as e:
                 self.log(f"Auto buy best error: {e}")
             try:
+                self._scalp_tick()
+            except Exception as e:
+                self.log(f"Scalp error: {e}")
+            try:
                 self._missed_tick()
             except Exception as e:
                 self.log(f"Missed picks error: {e}")
@@ -2425,6 +2615,8 @@ class TradeManager:
             return
         if t.get("pending_exit") and self._exchange_open(t["exchange"]):
             self._exit(t, t.pop("pending_exit"), ltp)
+            return
+        if t.get("scalp") and self._scalp_trade_tick(t, ltp, sgn):
             return
 
         # 3) target
@@ -2671,6 +2863,11 @@ class TradeManager:
                     or any(str(x.get("msg", "")).startswith("Placed by ") for x in t.get("log") or []))
 
     def _book_profit(self, t: dict) -> str | None:
+        if t.get("scalp"):
+            return None
+        return self._book_profit_rule(t)
+
+    def _book_profit_rule(self, t: dict) -> str | None:
         """Book about ₹4,000 net (after charges, before income tax) and look for the next trade.
         Hold past it only when the chance of reaching the target is high:
           chance >= 70%  hold, but exit if net falls to 75% of its best (never below ₹4,000)
@@ -2804,6 +3001,8 @@ class TradeManager:
 
     # ---- protective stop order: rests at Angel One right after the entry, trails up as profit grows -----------
     def _protected(self, t: dict) -> bool:
+        if t.get("scalp"):                       # scalps have their own fixed-point target, stop and time exit
+            return False
         if not self.cfg.get("protect_orders", True):
             return False
         return self.cfg.get("protect_scope", "auto") == "all" or self._automated(t)
@@ -3094,6 +3293,7 @@ class TradeManager:
             best["min_sure"] = {"paper": self.min_sure("paper"), "real": self.min_sure("real")}
             best["min_conf"] = {"paper": self.min_conf("paper"), "real": self.min_conf("real")}
             best["missed"] = self.missed()
+            best["scalp"] = dict(self.state.get("scalp") or {}, stats=self.scalp_stats())
             best["thin_rest"] = {"paper": self.thin_rest("paper"), "real": self.thin_rest("real")}
             return {"account": self.account(), "stats": self.stats(), "daily": self.daily(), "bots": bots, "best": best,
                     "open": [t for t in trades if t["state"] not in DONE],

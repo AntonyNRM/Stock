@@ -459,6 +459,20 @@ async function autoStop(c){const x=confirm('Stop Auto Trade.\n\nOK = stop AND ex
  try{await api('/api/autotrade',{cat:c,on:false,exit_open:x});pollTrades()}catch(e){alert(e.message)}}
 const BEST_CATS=[['stocks','Stocks'],['indexopt','Index options'],['options','Stock options'],['commodities','Commodities'],['comopt','Commodity options'],['futures','Futures']];
 function bestCats(){return [...document.querySelectorAll('#bestbar input.bc:checked')].map(x=>x.value)}
+function drawScalp(B){const el=document.getElementById('scalpBox');if(!el)return;const S=B.scalp||{},st=S.stats||{},T=st.total||{};
+ const tb=(rows,h)=>rows&&rows.length?`<table><tr><th>${h}</th><th class="n">Trades</th><th class="n">Wins</th><th class="n">Win %</th><th class="n">Net</th><th class="n">Avg / trade</th></tr>${rows.map(a=>`<tr><td>${esc(a.band)}</td><td class="n">${a.trades}</td><td class="n">${a.wins}</td><td class="n ${a.win_pct>=60?'up':a.win_pct<50?'down':''}">${a.win_pct}%</td><td class="n ${a.net>0?'up':a.net<0?'down':''}">₹${num(a.net,0)}</td><td class="n">₹${num(a.avg,0)}</td></tr>`).join('')}</table>`:'';
+ if(!document.getElementById('scalpOn')){el.innerHTML=`<div class="hd" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px"><label class="ck" title="PAPER only. Many quick trades on liquid index / commodity options with 50%+ sure: target and stop are fixed points from the fill (Sensex 20, Bank Nifty 10, Nifty 5, MCX 3), exit after the hold time. Every trade is recorded by sure and confidence band."><input type="checkbox" id="scalpOn" onchange="scalpSet({on:this.checked})"> <b>⚡ Scalp (paper)</b></label>
+  <span>Lots <input type="number" id="scalpLots" style="width:56px" min="1" max="50" onchange="scalpSet({lots:+this.value})"></span>
+  <span>Max open <input type="number" id="scalpMax" style="width:48px" min="1" max="6" onchange="scalpSet({max_open:+this.value})"></span>
+  <span>Exit after <input type="number" id="scalpHold" style="width:48px" min="1" max="30" onchange="scalpSet({hold_min:+this.value})"> min</span>
+  <span>Min sure <input type="number" id="scalpSure" style="width:52px" min="40" max="95" onchange="scalpSet({min_sure:+this.value})">%</span>
+  <span class="sub" id="scalpSt"></span></div><details id="scalpStats"><summary class="sub" style="cursor:pointer">Scalp results by band (click)</summary><div id="scalpTbl"></div></details>`}
+ const f=(id,v)=>{const x=document.getElementById(id);if(x&&document.activeElement!==x&&v!=null)x.value=v};
+ document.getElementById('scalpOn').checked=!!S.on;f('scalpLots',S.lots||10);f('scalpMax',S.max_open||3);f('scalpHold',S.hold_min||5);f('scalpSure',S.min_sure||50);
+ document.getElementById('scalpSt').innerHTML=`${S.on?'<b>ON</b> · ':''}${esc(S.status||'')} · ${T.trades||0} scalps, ${T.wins||0} wins, net <b class="${(T.net||0)>=0?'up':'down'}">₹${num(T.net||0,0)}</b> after charges`;
+ document.getElementById('scalpTbl').innerHTML=tb(st.by_sure,'Sure band')+tb(st.by_conf,'Confidence band')+tb(st.by_underlying,'Underlying')+
+  ((st.recent||[]).length?`<table><tr><th>Closed</th><th>Pick</th><th class="n">Lots</th><th class="n">Sure · conf</th><th class="n">Entry → exit</th><th class="n">Net</th><th>Why</th></tr>${st.recent.map(r=>`<tr><td>${esc(r.time)}</td><td>${esc(r.symbol)}</td><td class="n">${r.lots||''}</td><td class="n">${r.sure}% · ${r.conf}%</td><td class="n">${r.entry} → ${r.exit}</td><td class="n ${r.net>0?'up':'down'}">₹${num(r.net,0)}</td><td><small>${esc(r.why)}</small></td></tr>`).join('')}</table>`:'')}
+async function scalpSet(b){try{await api('/api/scalp',b);pollTrades()}catch(e){alert(e.message)}}
 function drawMissed(B){const el=document.getElementById('bestMissed');if(!el)return;const M=B.missed||[];
  if(!M.length){el.innerHTML='';return}
  const rs=v=>v==null?'–':`<span class="${v>0?'up':v<0?'down':''}">${v>0?'+':''}₹${num(v,0)}</span>`;
@@ -469,7 +483,7 @@ function drawMissed(B){const el=document.getElementById('bestMissed');if(!el)ret
  <td>${num(m.price,2)}</td><td>${m.now!=null?num(m.now,2):'–'}</td><td>${rs(m.pnl_now)}</td><td>${rs(m.pnl_best)}</td><td>${rs(m.pnl_worst)}</td><td>${esc(m.hit||'–')}</td></tr>`).join('')}
  </tbody></table><div class="sub">Before charges. "Best" and "Worst" are the highest and lowest it went after the skip. "Hit" = which the signal's target or stop was reached first.</div></details>`}
 function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){el.style.display='none';return}el.style.display='block';
- const B=TR.best||{},on=!!B.on;setTimeout(()=>drawMissed(B),0);
+ const B=TR.best||{},on=!!B.on;setTimeout(()=>{drawMissed(B);drawScalp(B)},0);
  if(!document.getElementById('bestForm')){const saved=B.cats&&B.cats.length?B.cats:((B.schedule||{}).cats||['stocks','indexopt','comopt']);
   el.innerHTML=`<div class="bestp" id="bestP"><div class="hd" id="bestForm"><b class="t">⚡ Auto buy best picks</b>
   <span class="sub">Tick where it may invest. It ranks by how SURE the model is (win chance + confidence), then by return, and buys the top picks with part of your budget, then sells on its own.</span></div>
@@ -484,7 +498,7 @@ function drawBest(){const el=document.getElementById('bestbar');if(!LIVE||!TR){e
   <span id="bestBtn"></span></div>
   <div class="hd" style="margin-top:6px"><label class="ck" title="Starts Auto buy by itself at the start time on every trading day (Mon-Fri, when the ticked markets are open) and stops it at the stop time. Uses the boxes, budget, % and mode above."><input type="checkbox" id="bestSched" ${(B.schedule||{}).on?'checked':''} onchange="bestSchedule(this)"> ⏰ Run by itself every trading day</label>
   <span>from <input type="time" id="bestStartT" value="${(B.schedule||{}).start||'09:15'}" onchange="bestSchedReapply()"> to <input type="time" id="bestStopT" value="${(B.schedule||{}).stop||'23:00'}" onchange="bestSchedReapply()"></span>
-  <span class="sub" id="bestSchedNote"></span></div><div id="bestRun"></div><div id="bestRank"></div><div id="bestMissed"></div></div>`}
+  <span class="sub" id="bestSchedNote"></span></div><div id="bestRun"></div><div id="bestRank"></div><div id="bestMissed"></div><div id="scalpBox"></div></div>`}
  document.getElementById('bestP').classList.toggle('on',on);
  {const sc=B.schedule||{},n=document.getElementById('bestSchedNote');if(n)n.textContent=sc.on?`Scheduled ${sc.start}–${sc.stop} (${(sc.mode||'paper').toUpperCase()})${sc.budget_now!=null?' · budget now ₹'+num(sc.budget_now,0):''}${sc.note?' · '+sc.note:''}`:'';}
  document.getElementById('bestBtn').innerHTML=on?`<button class="btn danger" onclick="bestStop()">■ Stop Auto buy</button>`:`<button class="btn primary" onclick="bestStart()">▶ Start Auto buy (${document.getElementById('bestMode').value==='real'?'REAL':'paper'})</button>`;

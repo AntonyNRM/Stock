@@ -29,6 +29,14 @@ trading:
   skip_retry_min: 30          # a skipped or cancelled auto pick is tried again after this many minutes
   bot_first_entry: "09:30"    # no auto entries before this (NSE/BSE); MCX: bot_first_entry_mcx
   bot_first_entry_mcx: "09:15"
+  scalp_lots: 10              # Scalp (paper): lots per scalp, max open at once, minutes before a time exit, min sure %
+  scalp_max_open: 3
+  scalp_hold_min: 5
+  scalp_min_sure: 50
+  scalp_points: {SENSEX: 20, BANKNIFTY: 10, NIFTY: 5}   # premium points for target AND stop; MCX: scalp_points_mcx
+  scalp_points_mcx: 3
+  scalp_max_spread_share: 0.25  # skip when bid/ask spread is more than this share of the points target
+  scalp_cooldown_s: 60
   bot_max_same_direction: 2   # at most this many auto picks betting the same way (up or down) at once; 0 = no limit
   thin_rest_minutes: 15       # "Order even if book is thin": a resting 1-lot LIMIT is cancelled if not filled in this time
   bot_max_signal_age_min: 40   # auto trades wait for a scan made after the market open and newer than this

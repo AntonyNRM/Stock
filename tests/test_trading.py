@@ -1331,3 +1331,24 @@ def test_same_direction_limit_and_first_entry_time(tmp_path, monkeypatch):
     monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 9, 20, tzinfo=M.IST))
     o = {"kind": "stock", "symbol": "INFY-EQ", "exchange": "NSE", "side": "BUY"}
     assert "too early" in tm._bot_quality({"confidence": 60, "action": "BUY"}, o, 70)
+
+
+def test_scalp_paper_fixed_points_time_exit_and_band_stats(tmp_path, monkeypatch):
+    import time as _t
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    b.depth = _depth(99.9, 5000, 100.0, 5000)
+    tm.book["NFO:n1"] = M.book_of({"ltp": 100, "tradeVolume": 90000, "depth": _depth(99.9, 5000, 100.0, 5000)})
+    tm.scalp_set({"on": True, "lots": 4, "cats": ["indexopt"]})
+    tm.tick()
+    t = next(x for x in tm.state["trades"] if x.get("scalp"))
+    assert t["mode"] == "paper" and t["qty"] == 100 and t["scalp_info"]["sure_band"] == "70-75"
+    tm.tick()
+    assert t["target"] == 105.0 and t["soft_stop"] == 95.0                 # NIFTY: ±5 points from the fill
+    b.price = 105.5
+    b.depth = _depth(105.5, 5000, 105.6, 5000)
+    tm.tick()
+    assert t["state"] == "CLOSED" and "target" in t["exit_reason"]
+    st = tm.scalp_stats()
+    assert st["total"]["trades"] == 1 and st["by_sure"][0]["band"] == "70-75" and st["by_sure"][0]["wins"] == 1
+    tm.scalp_set({"on": False})
+    assert not tm.snapshot()["best"]["scalp"]["on"]
