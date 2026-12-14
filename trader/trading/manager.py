@@ -1414,6 +1414,13 @@ class TradeManager:
             return float(r["entry"]) * units * float(r.get("mult") or o.get("mult") or 1), units, "lot"
         return float(r.get("margin_approx") or r["entry"] * units * 0.2), units, "lot"
 
+    def _money_in_use(self, t: dict) -> float:
+        """Rupees a bot trade ties up: premium for option buys, margin (value / leverage) for intraday stocks."""
+        v = (t.get("entry_price") or t.get("want_price") or 0) * t["qty"] * (t.get("mult") or 1)
+        if t.get("kind") == "stock" and (t.get("product") or "INTRADAY") == "INTRADAY":
+            v /= float(self.cfg.get("stock_intraday_leverage", 5)) or 1
+        return v
+
     def _stock_size(self, row: dict, side: str, money: float, max_loss_rs: float | None = None,
                     fill_all: bool = True) -> tuple[int, str]:
         """How many shares for an intraday stock trade so the move to the target is worth it after charges.
@@ -1836,9 +1843,11 @@ class TradeManager:
             b["status"] = "prices just came back after a gap: waiting for fresh data before buying"
             return
         mine = {t["token"] for t in self._bot_trades(b) if t["state"] not in ("CANCELLED", "EXPIRED", "CLOSED")}
-        used = sum((t.get("entry_price") or t.get("want_price") or 0) * t["qty"] * (t.get("mult") or 1)
-                   for t in self._bot_trades(b) if t["state"] in ("OPEN", "PENDING", "ARMED", "EXITING")
-                   and t["kind"] in ("stock", "option_buy"))
+        # money already in use = MARGIN blocked, not contract value: an intraday stock trade blocks price / 5
+        # (same leverage _stock_size sizes with). Counting full value made one ₹18.8k PIDILITIND buy look like
+        # ₹93.9k, so every later stock pick got 1-2 shares and was skipped as "not worth it" (14 Dec).
+        used = sum(self._money_in_use(t) for t in self._bot_trades(b)
+                   if t["state"] in ("OPEN", "PENDING", "ARMED", "EXITING") and t["kind"] in ("stock", "option_buy"))
         share = min(b["money"] / b["picks"], b["money"] - used)
         cash = self.paper_balance() if b["mode"] == "paper" else float((self.funds() or {}).get("available") or 0)
         if cash:

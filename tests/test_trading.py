@@ -1378,3 +1378,14 @@ def test_pattern_chart_view(tmp_path, monkeypatch):
     assert len(v["candles"]) == 120 and v["candles"][0][0] == "09:15" and v["trend"] == 1
     assert any(m["dir"] == "up" for m in v["marks"]) and v["tf"]["5m"] == 1
     assert tm.chart_list()[0]["key"] == "NIFTY"
+
+
+def test_money_in_use_counts_intraday_stock_margin_not_full_value(tmp_path, monkeypatch):
+    # 14 Dec: one ₹18.8k-margin PIDILITIND buy (57 × 1646.5 = ₹93.9k value) used up the whole ₹94k budget,
+    # so every later stock pick got 1-2 shares and was skipped as "not worth it"
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    stock = {"kind": "stock", "product": "INTRADAY", "entry_price": 1646.5, "qty": 57}
+    assert round(tm._money_in_use(stock)) == round(57 * 1646.5 / 5)
+    assert tm._money_in_use(dict(stock, product="DELIVERY")) == 57 * 1646.5
+    opt = {"kind": "option_buy", "product": "INTRADAY", "entry_price": 100.0, "qty": 75, "mult": 1}
+    assert tm._money_in_use(opt) == 7500
