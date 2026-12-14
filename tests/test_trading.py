@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 import trader.trading.manager as M
+from trader.broker import lock as LOCK
 
 OPEN = {"nse_open": True, "mcx_open": True, "any_open": True, "label": "NSE open"}
 
@@ -98,7 +99,7 @@ def test_smart_stop_watches_then_exits_at_max_loss(tmp_path, monkeypatch):
     assert t["state"] == "CLOSED" and "max loss" in t["exit_reason"]
 
 
-def test_real_needs_allow_live_and_confirm(tmp_path, monkeypatch):
+def test_real_needs_allow_live_and_confirm(unlock_real, tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, allow_live=False)
     with pytest.raises(ValueError, match="Real trading is off"):
         tm.place({"mode": "real", "side": "BUY", "order": ORDER, "qty": 1, "confirm": True})
@@ -109,7 +110,7 @@ def test_real_needs_allow_live_and_confirm(tmp_path, monkeypatch):
         tm2.place({"mode": "real", "side": "BUY", "order": ORDER, "qty": 1, "price": 120, "confirm": True})
 
 
-def test_real_flow_target_order_after_fill(tmp_path, monkeypatch):
+def test_real_flow_target_order_after_fill(unlock_real, tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, allow_live=True)
     t = tm.place({"mode": "real", "side": "BUY", "order": ORDER, "qty": 5, "target": 103, "stop": 98, "confirm": True})
     assert t["state"] == "PENDING" and t["entry_order_id"] == "O1"
@@ -119,7 +120,7 @@ def test_real_flow_target_order_after_fill(tmp_path, monkeypatch):
     assert t["state"] == "CLOSED" and t["exit_reason"] == "target hit"
 
 
-def test_kill_switch_exits_real(tmp_path, monkeypatch):
+def test_kill_switch_exits_real(unlock_real, tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, allow_live=True)
     t = tm.place({"mode": "real", "side": "BUY", "order": ORDER, "qty": 5, "target": 103, "confirm": True})
     b.fill("O1"); tm.tick()
@@ -171,7 +172,7 @@ class FakeAI:
                 "max_loss_pct": 2.0, "confidence": 80, "reason": "pullback done", "at": _t.time()}
 
 
-def test_top_bar_switches(tmp_path, monkeypatch):
+def test_top_bar_switches(unlock_real, tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, allow_live=False)
     with pytest.raises(ValueError):
         tm.place({"mode": "real", "side": "BUY", "order": ORDER, "qty": 1, "confirm": True})
@@ -1057,7 +1058,7 @@ def test_protective_stop_trails_up_and_exits_paper(tmp_path, monkeypatch):
     assert t2["state"] == "CLOSED" and t2["exit_reason"].startswith("protective stop hit") and t2["net_pnl"] > 0
 
 
-def test_protective_stop_order_rests_at_angel_for_real_auto_trades(tmp_path, monkeypatch):
+def test_protective_stop_order_rests_at_angel_for_real_auto_trades(unlock_real, tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch, allow_live=True)
     t = tm.place({"mode": "real", "confirm": True, "side": "BUY", "order": ORDER, "qty": 10, "price": 100,
                   "max_loss_pct": 5, "target": 120, "stop": 97, "auto_target": True})
@@ -1389,3 +1390,18 @@ def test_money_in_use_counts_intraday_stock_margin_not_full_value(tmp_path, monk
     assert tm._money_in_use(dict(stock, product="DELIVERY")) == 57 * 1646.5
     opt = {"kind": "option_buy", "product": "INTRADAY", "entry_price": 100.0, "qty": 75, "mult": 1}
     assert tm._money_in_use(opt) == 7500
+
+
+@pytest.fixture
+def unlock_real(monkeypatch):
+    """Real-order tests run with the code lock lifted (fake broker only; nothing is sent anywhere)."""
+    monkeypatch.setattr(LOCK, "REAL_ORDERS_LOCKED", False)
+
+
+def test_real_money_locked_in_code(tmp_path, monkeypatch):
+    # 14 Dec: Antony wants no real money used until he says so: the switch cannot turn on, config can't either
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    tm.cfg["allow_live"] = True
+    tm.set_switches({"allow_live": True})
+    assert tm.allow_live is False and tm.account()["real_locked"] is True
+    assert tm.state["allow_live"] is False

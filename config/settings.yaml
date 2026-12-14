@@ -45,7 +45,7 @@ trading:
   bot_max_same_direction: 2   # at most this many auto picks betting the same way (up or down) at once; 0 = no limit
   thin_rest_minutes: 15       # "Order even if book is thin": a resting 1-lot LIMIT is cancelled if not filled in this time
   bot_max_signal_age_min: 40   # auto trades wait for a scan made after the market open and newer than this
-  allow_live: false           # REAL orders stay blocked until YOU change this to true
+  allow_live: false           # REAL orders: also LOCKED in code (trader/broker/lock.py) during paper testing
   paper_capital_inr: 100000   # virtual money for paper trades
   daily_max_loss_inr: 500     # real trading stops for the day (kill switch) after this loss
   max_open_trades: 3          # max open real trades at once

@@ -13,6 +13,7 @@ from datetime import datetime
 
 import pyotp
 
+from trader.broker import lock as _lock
 from trader.config import AngelCredentials
 
 
@@ -113,6 +114,8 @@ class AngelClient:
     # and MARKET / IOC orders are not allowed for algos. So we only send LIMIT orders.
     def place_limit_order(self, symbol: str, token: str, exchange: str, side: str, qty: int,
                           price: float, product: str) -> tuple[str | None, str | None]:
+        if _lock.REAL_ORDERS_LOCKED:
+            return None, _lock.LOCKED_MSG
         params = {
             "variety": "NORMAL", "tradingsymbol": symbol, "symboltoken": str(token),
             "transactiontype": side, "exchange": exchange, "ordertype": "LIMIT",
@@ -133,6 +136,8 @@ class AngelClient:
                        price: float, product: str) -> tuple[str | None, str | None]:
         """Stop-loss LIMIT order that rests at Angel One: when the price touches `trigger`, a LIMIT order at `price`
         goes to the exchange. It works even if this Mac sleeps or loses internet (allowed for API algos: it is a limit order)."""
+        if _lock.REAL_ORDERS_LOCKED:
+            return None, _lock.LOCKED_MSG
         params = {
             "variety": "STOPLOSS", "tradingsymbol": symbol, "symboltoken": str(token),
             "transactiontype": side, "exchange": exchange, "ordertype": "STOPLOSS_LIMIT",
@@ -147,6 +152,8 @@ class AngelClient:
     def modify_sl_order(self, order_id: str, symbol: str, token: str, exchange: str, qty: int, trigger: float,
                         price: float, product: str) -> str | None:
         """Move a resting stop-loss order (trailing). Returns an error message or None."""
+        if _lock.REAL_ORDERS_LOCKED:
+            return _lock.LOCKED_MSG
         resp = self.api.modifyOrder({
             "variety": "STOPLOSS", "orderid": str(order_id), "ordertype": "STOPLOSS_LIMIT", "producttype": product,
             "duration": "DAY", "price": f"{price:.2f}", "triggerprice": f"{trigger:.2f}", "quantity": str(int(qty)),

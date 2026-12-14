@@ -22,6 +22,7 @@ from pathlib import Path
 from trader.pipeline import IST, market_status, now_ist
 from trader.strategy import estimate
 from trader.trading import charges as CH
+from trader.broker import lock as _lock
 from trader.trading.decisions import DecisionLog
 
 DONE = {"CLOSED", "REJECTED", "CANCELLED", "FIRED", "EXPIRED"}
@@ -209,8 +210,16 @@ class TradeManager:
                 "price_age_s": round(now - t["ltp_ts"], 1) if t.get("ltp_ts") else None}
 
     @property
+    def real_locked(self) -> bool:
+        """Real money locked in the code (trader/broker/lock.py REAL_ORDERS_LOCKED). Paper only."""
+        return bool(_lock.REAL_ORDERS_LOCKED)
+
+    @property
     def allow_live(self) -> bool:
-        """Top-bar switch wins; config/settings.yaml trading.allow_live is the starting value."""
+        """Top-bar switch wins; config/settings.yaml trading.allow_live is the starting value.
+        Always False while real orders are locked in the code."""
+        if self.real_locked:
+            return False
         v = self.state.get("allow_live")
         return bool(self.cfg.get("allow_live", False)) if v is None else bool(v)
 
@@ -270,7 +279,10 @@ class TradeManager:
 
     def set_switches(self, fields: dict) -> dict:
         with self.lock:
-            if "allow_live" in fields:
+            if "allow_live" in fields and fields["allow_live"] and self.real_locked:
+                self.state["allow_live"] = False
+                self.log("Real trading switch refused: real orders are locked in the code (paper testing only)")
+            elif "allow_live" in fields:
                 self.state["allow_live"] = bool(fields["allow_live"])
                 self.log(f"Real trading switched {'ON' if self.state['allow_live'] else 'OFF'} from the dashboard")
             if "rules" in fields:
@@ -495,7 +507,7 @@ class TradeManager:
 
     def account(self) -> dict:
         return {
-            "allow_live": self.allow_live, "kill_switch": self.state.get("kill_switch", False),
+            "allow_live": self.allow_live, "real_locked": self.real_locked, "kill_switch": self.state.get("kill_switch", False),
             "funds": self.funds(), "paper_balance": self.paper_balance(), "paper_account": self.paper_account(),
             "today_real": self.today_pnl("real"), "today_paper": self.today_pnl("paper"),
             "today_net": {m: self.today_net(m) for m in ("paper", "real")},
