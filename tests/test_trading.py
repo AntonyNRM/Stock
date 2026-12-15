@@ -1405,3 +1405,23 @@ def test_real_money_locked_in_code(tmp_path, monkeypatch):
     tm.set_switches({"allow_live": True})
     assert tm.allow_live is False and tm.account()["real_locked"] is True
     assert tm.state["allow_live"] is False
+
+
+def test_auto_buy_one_bet_per_underlying(tmp_path, monkeypatch):
+    # 15 Dec: TIINDIA put + TIINDIA short taken together; both stopped out
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    run = {"cat": "best", "mode": "paper"}
+    tm.state["trades"].append({"bot": "best:x", "state": "OPEN", "kind": "option_buy", "symbol": "TIINDIA30DEC262100PE",
+                               "side": "BUY", "key": "TIINDIA", "mode": "paper"})
+    monkeypatch.setattr(tm, "_bot_trades", lambda b: [t for t in tm.state["trades"] if t.get("bot") == "best:x"])
+    why = tm._same_way_full(run, {"kind": "stock", "symbol": "TIINDIA-EQ", "key": "TIINDIA"}, "SELL")
+    assert why and "TIINDIA" in why
+    assert tm._same_way_full(run, {"kind": "stock", "symbol": "SBIN-EQ", "key": "SBIN"}, "BUY") is None
+
+
+def test_scalp_paused_in_settings(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    tm.state["scalp"] = {"on": True}
+    tm.cfg["scalp_paused"] = True
+    tm._scalp_tick()
+    assert "paused" in tm.state["scalp"]["status"]

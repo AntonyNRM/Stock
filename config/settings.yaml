@@ -27,7 +27,9 @@ trading:
   bot_micro_tfs: [1m, 2m, 3m, 4m]   # and at least bot_micro_need of the minute charts must lean the same way
   bot_micro_need: 3
   skip_retry_min: 30          # a skipped or cancelled auto pick is tried again after this many minutes
-  bot_first_entry: "09:30"    # no auto entries before this (NSE/BSE); MCX: bot_first_entry_mcx
+  bot_first_entry: "12:00"    # no auto entries before this (NSE/BSE); 15 Dec review: 9:30-12:00 entries lost ₹19k, afternoon made money
+  bot_one_per_underlying: true  # Auto buy holds at most one trade per stock/index (no option + shares on the same name)
+  scalp_paused: true          # 15 Dec: Scalp lost ₹5.5k on its first day; paused (pattern code kept)
   bot_first_entry_mcx: "09:15"
   scalp_lots: 10              # Scalp (paper): lots per scalp, max open at once, minutes before a time exit, min sure %
   scalp_max_open: 3

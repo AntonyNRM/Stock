@@ -1077,6 +1077,9 @@ class TradeManager:
         sc = self.state.get("scalp") or {}
         if not sc.get("on"):
             return
+        if self.cfg.get("scalp_paused"):
+            sc["status"] = "paused in settings (scalp_paused): no new scalps"
+            return
         mine = [t for t in self.state["trades"] if str(t.get("bot") or "").startswith("scalp:")]
         live = [t for t in mine if t["state"] in ("PENDING", "OPEN", "EXITING")]
         if self.state.get("kill_switch"):
@@ -1287,6 +1290,12 @@ class TradeManager:
         if not lim:
             return None
         d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), side)
+        key = o.get("key")
+        if self.cfg.get("bot_one_per_underlying", True) and key:
+            # 15 Dec: TIINDIA put + TIINDIA short at 10:08 = one bet doubled, both stopped (−₹5,391)
+            for t in self._bot_trades(b):
+                if t["state"] in ("ARMED", "PENDING", "OPEN", "EXITING") and t.get("key") == key:
+                    return f"already holding a {key} trade (one bet per stock/index)"
         same = sum(1 for t in self._bot_trades(b) if t["state"] in ("ARMED", "PENDING", "OPEN", "EXITING")
                    and self._direction_of(t["kind"], t["symbol"], t["side"]) == d)
         if same >= lim:
@@ -1895,7 +1904,7 @@ class TradeManager:
                 continue
             bad = self._bot_quality(p["row"], o_, p["sure"], b["mode"])
             if not bad:
-                bad = self._same_way_full(b, o_, p["side"])
+                bad = self._same_way_full(b, dict(o_, key=p.get("key") or p["row"].get("key")), p["side"])
             if bad:
                 self.dlog.write("SKIP", f"{p['symbol']}: {bad}", None, every=300)
                 last_bad = f"{p['symbol']}: {bad}"
