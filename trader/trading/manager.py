@@ -1844,7 +1844,10 @@ class TradeManager:
                    else "new day: Auto buy runs one day at a time; tick ⏰ to start it by itself every trading day")
             return self._bot_stop("best", b, why, exit_open=False)
         for t in self._bot_trades(b):
-            if t["state"] in ("CANCELLED", "EXPIRED") and t["token"] not in (b.get("skipped") or []):
+            # once per cancelled order: re-adding it after every 30-min retry blocked the pick all day and
+            # logged the same "Skipped" line every 30 min (16 Dec)
+            if t["state"] in ("CANCELLED", "EXPIRED") and not t.get("skip_noted") and t["token"] not in (b.get("skipped") or []):
+                t["skip_noted"] = True
                 b.setdefault("skipped", []).append(t["token"])
                 self._bot_note(b, f"Skipped {t['symbol']}: {((t.get('log') or [{}])[-1].get('msg') or '')[:160]}")
         busy = st["open"] + st["waiting"]
