@@ -26,4 +26,6 @@ p = BaseChronosPipeline.from_pretrained("amazon/chronos-bolt-small", device_map=
 q, m = p.predict_quantiles(torch.arange(60, dtype=torch.float32), prediction_length=12, quantile_levels=[0.1, 0.5, 0.9])
 print("Chronos OK, forecast shape", tuple(q.shape))
 PY
-echo "Done. In the dashboard top bar choose: Engine: Local (on this Mac)."
+echo "Building trader-gemma (gemma3:4b with this app's rules, features and your track record) ..."
+.venv/bin/python scripts/build_trader_model.py || true
+echo "Done. In the dashboard top bar choose: Engine: Local (on this Mac). Ask questions in the Ask AI tab."

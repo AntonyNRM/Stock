@@ -157,8 +157,17 @@ local_ai:                     # the "Engine: Local" choice in the top bar (runs 
   keep_alive: 3m              # unload the main LLM from memory after 3 idle minutes
   cpu_threads: 2              # FinBERT / Chronos use at most 2 CPU cores
   timeout_s: 120
-  num_ctx: 4096
+  num_ctx: 6144               # room for the trade, option maths, memory and the playbook (was 4096)
+  playbook_in_trades: true    # add the app's rules and lessons (trader/ai/playbook.py) to every trade question
   review: false               # second opinion on the top signals each cycle (heavy on an 8 GB Mac; Claude does it better)
   review_max: 2
   sector_outlook: false       # long, slow jobs stay on Claude unless turned on here
   relations: false
+  ask_num_ctx: 8192           # Ask AI tab: bigger window so the model sees your data (needs ~1 GB more memory while answering)
+  ask_timeout_s: 240
+
+ai_memory:                    # the AI's memory of your own history (trader/ai/memory.py), added to every AI question
+  enabled: true
+  news_months: 3              # months of data/news_archive kept searchable
+  news_items: 5               # archived headlines added per trade question
+  refresh_minutes: 10         # re-read trades and news this often

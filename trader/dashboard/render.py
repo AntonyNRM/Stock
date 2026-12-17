@@ -151,7 +151,10 @@ function toggleTheme(){const t=document.documentElement.dataset.theme==='dark'?'
 <div class="acct" id="acct" style="display:none"></div>
 <div id="bestbar" style="display:none"></div>
 <nav id="nav"></nav>
-<div class="modal" id="modal"><div class="ticket" id="ticket"></div></div><aside id="cpanel"></aside><main id="main"><div class="empty">Loading… the first analysis can take 2 to 4 minutes after starting.</div></main>
+<div class="modal" id="modal"><div class="ticket" id="ticket"></div></div><aside id="cpanel"></aside><main id="main"><div class="empty">Loading… the first analysis can take 2 to 4 minutes after starting.</div></main><main id="askmain" style="padding-top:0"><section id="ask"><h2>Ask AI (runs on this Mac)</h2><p class="note">Your local model (Ollama) answers using the app's own data: live signals, open trades, option maths (fair premium, IV, time decay, delta, vega, break-even) calculated by the app, your past trades and the news archive with its scam / pump flags. Nothing leaves this Mac. On an 8 GB Mac an answer takes 20-90 seconds.</p>
+<div id="asklog"></div>
+<div class="tools" style="display:flex;gap:8px;align-items:flex-start;margin-top:10px"><textarea id="askq" rows="3" style="flex:1;border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit" placeholder="e.g. Is the NIFTY put overpriced today? How much does it lose per day from time decay? What happened to my SENSEX trades before?"></textarea>
+<div style="display:flex;flex-direction:column;gap:6px"><button class="btn" id="askgo" onclick="askSend()">Ask</button><button class="btn" onclick="ASKH=[];askDraw()">Clear</button></div></div></section></main>
 <script id="data" type="application/json">__DATA__</script>
 <script>
 const EMBED=JSON.parse(document.getElementById('data').textContent);const LIVE=!EMBED;
@@ -226,7 +229,7 @@ function moneyCell(r){const ex=r.order||{},u=r.units||r.lot||1,v=lqv(ex.exchange
 C.est={h:'Est. profit / lot',n:1,f:r=>estCell(r)};
 C.ltp={h:'Live',n:1,f:r=>{const o=r.order||{};const opt=/option/.test(o.kind||'')||o.kind==='future';
  return (o.token?lq(o.exchange,o.token,r.premium||r.price):lq(r.u_ex,r.u_token,r.price))+(opt&&r.u_token?`<span class="lqs">${esc(r.underlying||r.key)} ${lq(r.u_ex,r.u_token,r.price)}</span>`:'')}};
-const TABS=[["overview","Overview"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["logs","Logs"],["chart","Pattern chart"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["comopt","Commodity options"],["options","Stock options"],["news","News"],["all","All data"]];
+const TABS=[["overview","Overview"],["ask","Ask AI"],["analysis","Analysis"],["positions","Positions"],["daily","Daily P&L"],["journal","Journal"],["logs","Logs"],["chart","Pattern chart"],["holdings","My holdings"],["stocks","Stocks"],["commodities","Commodities"],["futures","Futures"],["indexopt","Index options"],["comopt","Commodity options"],["options","Stock options"],["news","News"],["all","All data"]];
 function drawStatus(){const el=document.getElementById('status');
  if(!LIVE){el.innerHTML=`<span><span class="dot static"></span>Snapshot · ${esc(D&&D.generated)}</span><span>Start <code>python scripts/serve.py</code> for the live dashboard</span>`;return}
  if(!ST){el.innerHTML='<span><span class="dot starting"></span>Connecting…</span>';return}
@@ -294,7 +297,14 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
 function showTab(t){if(t==='logs'&&typeof loadLogs==='function')setTimeout(loadLogs,0);if(t==='chart')setTimeout(chartStart,0);tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
 document.addEventListener('click',e=>{const nb=e.target.closest('nav button');if(nb){showTab(nb.dataset.t);return}
  if(e.target.closest('a,button,input,select,label,.rc'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
-const TOKEN="__TOKEN__";let TR=null;const ROWS={};let rowSeq=0;
+const TOKEN="__TOKEN__";let ASKH=[];
+function askDraw(){const el=document.getElementById('asklog');if(!el)return;el.innerHTML=ASKH.length?ASKH.map(m=>`<div class="bot" style="${m.role==='user'?'':'border-color:var(--accent)'}"><b>${m.role==='user'?'You':'AI'+(m.model?' ('+esc(m.model)+(m.seconds?', '+m.seconds+' s':'')+')':'')}</b><div style="white-space:pre-wrap;margin-top:4px">${esc(m.content)}</div></div>`).join(''):'<div class="empty">Ask anything about the market, your trades, an option premium or the news.</div>'}
+async function askSend(){const q=document.getElementById('askq'),b=document.getElementById('askgo');const t=(q.value||'').trim();if(!t)return;
+ if(!LIVE){alert('Ask AI needs the live dashboard (scripts/serve.py).');return}
+ const hist=ASKH.filter(m=>!m.err).map(m=>({role:m.role,content:m.content}));ASKH.push({role:'user',content:t});ASKH.push({role:'assistant',content:'Thinking… (the local model reads your data first)'});askDraw();q.value='';b.disabled=true;
+ try{const j=await api('/api/ask',{question:t,history:hist});ASKH[ASKH.length-1]=j.error?{role:'assistant',content:'⚠ '+j.error,err:1}:{role:'assistant',content:j.answer||'(empty answer)',model:j.model,seconds:j.seconds}}
+ catch(e){ASKH[ASKH.length-1]={role:'assistant',content:'⚠ '+e.message,err:1}}b.disabled=false;askDraw()}
+document.addEventListener('DOMContentLoaded',askDraw);let TR=null;const ROWS={};let rowSeq=0;
 async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(body||{})});const j=await r.json().catch(()=>({error:'bad response'}));if(r.status===403&&/bad token/.test(j.error||'')){location.reload();throw new Error('Dashboard was restarted: reloading the page')}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function tradeBtns(r){if(!LIVE||!r.order)return '<span class="sub">–</span>';const id='r'+(++rowSeq);ROWS[id]=r;const live=TR&&TR.account.allow_live;
  const dis=live?'':'disabled title="Real trading is off. Turn on the Real trading switch at the top"';

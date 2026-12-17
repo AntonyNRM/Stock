@@ -14,6 +14,7 @@ import csv
 import json
 import math
 import threading
+import re
 import time
 import uuid
 from datetime import datetime, time as dtime, timedelta, timezone
@@ -3440,6 +3441,123 @@ class TradeManager:
                 self._ai_busy.add(t["id"])
                 threading.Thread(target=self._ask_ai, args=(t["id"], "BREAKING NEWS", [item["title"]]), daemon=True).start()
 
+    def option_math(self, t: dict, row: dict | None = None) -> dict | None:
+        """Fair premium, IV, theta, delta, vega and break-even for an option trade, calculated in code
+        (trader/strategy/optcalc.py) so the AI reads numbers instead of guessing them."""
+        sym = str(t.get("symbol") or "")
+        if not sym.upper().endswith(("CE", "PE")):
+            return None
+        from trader.strategy import optcalc
+        try:
+            row = row if row is not None else self._row_for(t)
+            u = self._underlying(t)
+            spot = None
+            if u:
+                try:
+                    spot = self._ltp(u[1], str(u[0]))
+                except Exception:
+                    spot = None
+            spot = spot or (row or {}).get("price")
+            prem = t.get("ltp") or t.get("entry_price") or t.get("entry_limit") or t.get("want_price")
+            hv = self._underlying_hv(u[1], str(u[0])) if u else None
+            key = str(t.get("key") or "").upper()
+            if self.vix and ((row or {}).get("category") == "index" or key in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY",
+                                                                                  "SENSEX", "BANKEX", "NIFTYNXT50")):
+                hv = max(hv or 0, self.vix / 100)
+            return optcalc.analyse(sym, prem, spot, hv, lot=t.get("lot"),
+                                   max_iv_ratio=float(self.cfg.get("option_max_iv_ratio", 1.5)))
+        except Exception as e:
+            return {"error": f"option maths failed: {str(e)[:80]}"}
+
+    def memory_for(self, t: dict) -> dict | None:
+        """Past trades, track record and archived news relevant to this trade (trader/ai/memory.py)."""
+        mem = getattr(self, "memory", None)
+        if mem is None:
+            return None
+        try:
+            return mem.for_trade(t)
+        except Exception as e:
+            return {"error": f"memory failed: {str(e)[:80]}"}
+
+    def ask_context(self, question: str) -> dict:
+        """What the Ask box sends to the local LLM: market, open trades, top signals, anything the question
+        names (with option maths), and memory (track record + archived news matching the question)."""
+        payload = self.get_payload() or {}
+        recs = payload.get("recommendations") or {}
+        rows = recs.get("all", []) or []
+        q = question.upper()
+        words = set(re.findall(r"[A-Z0-9&]+", q))
+        ctx: dict = {"time_now_ist": now_ist().strftime("%a %d %b %Y %H:%M"),
+                     "market": {"status": (payload.get("market") or {}).get("label"), "nifty_change_today_pct": self.market_change,
+                                "india_vix": self.vix, "market_news_mood": (payload.get("market_news") or {}).get("score"),
+                                "breadth": (payload.get("market_ctx") or {}).get("breadth")}}
+
+        def brief(r: dict) -> dict:
+            est = r.get("est") if isinstance(r.get("est"), dict) else {}
+            return {"key": r.get("key"), "name": r.get("name"), "signal": r.get("action"), "confidence": r.get("confidence"),
+                    "price": r.get("price"), "what": r.get("what"), "win_prob": est.get("win_prob"),
+                    "profit_at_target_1lot": est.get("profit_at_target"), "loss_at_stop_1lot": est.get("loss_at_stop"),
+                    "reasons": (r.get("reasons") or [])[:4], "flags": r.get("flags"), "per_timeframe": r.get("timeframes")}
+
+        with self.lock:
+            trades = [dict(t) for t in self.state["trades"]]
+        open_ = [t for t in trades if t["state"] not in DONE]
+        ctx["open_trades"] = []
+        for t in open_[:8]:
+            item = {k: t.get(k) for k in ("symbol", "side", "kind", "mode", "qty", "entry_price", "ltp", "pnl", "pnl_pct",
+                                          "soft_stop", "target", "state")}
+            om = self.option_math(t)
+            if om:
+                item["option_math"] = om
+            ctx["open_trades"].append(item)
+        ctx["today_pnl"] = next((d for d in self.daily() if d.get("day") == now_ist().strftime("%Y-%m-%d")), None)
+        named = [r for r in rows if str(r.get("key") or "").upper() in words or
+                 (r.get("name") and str(r["name"]).upper() in q)][:3]
+        ctx["asked_about"] = []
+        for r in named:
+            item = brief(r)
+            opts = []
+            for cat in ("index_options_buy", "index_options_sell", "options_buy", "options_sell",
+                        "commodity_options_buy", "commodity_options_sell"):
+                for orow in recs.get(cat, []) or []:
+                    if orow.get("key") == r.get("key") and (orow.get("order") or {}).get("symbol"):
+                        od = orow["order"]
+                        t = {"symbol": od["symbol"], "ltp": orow.get("premium") or orow.get("entry"), "lot": od.get("lot"),
+                             "key": r.get("key"), "kind": od.get("kind"), "token": str(od.get("token")),
+                             "u_token": orow.get("u_token"), "u_ex": orow.get("u_ex")}
+                        om = self.option_math(t, orow)
+                        if om:
+                            opts.append(dict(om, list=cat))
+            if opts:
+                item["option_math"] = opts[:3]
+            mem = self.memory_for({"key": r.get("key"), "symbol": r.get("key"), "kind": (r.get("order") or {}).get("kind")})
+            if mem:
+                item["memory"] = mem
+            ctx["asked_about"].append(item)
+        top = sorted((r for r in rows if r.get("action") in ("BUY", "SELL")), key=lambda r: -(r.get("confidence") or 0))
+        ctx["top_signals_now"] = [brief(r) for r in top[:8]]
+        mem = getattr(self, "memory", None)
+        if mem is not None:
+            try:
+                ctx["my_track_record"] = mem.track_record(None)
+                ctx["archived_news_matching_question"] = mem.search_news(question, 8)
+            except Exception as e:
+                ctx["memory_error"] = str(e)[:80]
+        return ctx
+
+    def ask(self, question: str, history: list | None = None) -> dict:
+        """Ask box: a plain-English question answered by the LOCAL model with the app's data."""
+        question = str(question or "").strip()[:1000]
+        if not question:
+            raise ValueError("Type a question")
+        local = getattr(self.analyst, "local", None) or (self.analyst if hasattr(self.analyst, "chat") else None)
+        if local is None:
+            raise ValueError("The local AI engine is off (settings: local_ai.enabled)")
+        ctx = self.ask_context(question)
+        res = local.chat(question, ctx, history)
+        self.dlog.write("AI", f"Ask: {question[:120]} -> {(res.get('answer') or res.get('error') or '')[:160]}", None)
+        return res | {"used": {k: (len(v) if isinstance(v, list) else 1) for k, v in ctx.items() if v}}
+
     def context(self, t: dict, verdict: str, reasons: list[str]) -> dict:
         """Everything Claude sees about an open trade (also used to explain decisions)."""
         from trader.graph.links import pack_for_claude
@@ -3450,7 +3568,14 @@ class TradeManager:
         nifty = next((r for r in recs.get("all", []) if r.get("key") == "NIFTY"), {}) or {}
         live = self.live.snapshot(t.get("key")) if self.live else {}
         sig_est = (t.get("signal") or {}).get("est")
-        return {
+        extra = {}
+        om = self.option_math(t, row)
+        if om:
+            extra["option_math"] = om
+        mem = self.memory_for(t)
+        if mem:
+            extra["memory"] = mem
+        return extra | {
             "why_asking": verdict, "monitor_notes": reasons,
             "market_trend": {"nifty_change_today_pct": self.market_change, "nifty_signal": nifty.get("action"),
                              "nifty_chart_score": nifty.get("tech"), "market_news_mood": (payload.get("market_news") or {}).get("score"),
