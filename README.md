@@ -275,3 +275,17 @@ plus the playbook; no extra disk). Use it anywhere with `ollama run trader-gemma
 **Training data** (optional): `.venv/bin/python scripts/export_training.py` writes `data/training/trades.jsonl`,
 `news.jsonl` and `options.jsonl` (chat format) for a later LoRA fine-tune. Fine-tuning is not run automatically:
 on an 8 GB M1 it takes hours and needs far more trades than exist so far.
+
+### Daily self-review (the learning loop)
+
+`trader/ai/learn.py` runs after the NSE close (15:45 IST), after the MCX close (23:35 IST), and when you press
+**Review now** in the Ask AI tab:
+
+1. Reviews the last 30 days of closed trades (net after charges) by who placed them, entry time, up/down bets,
+   kind, sure % band, confidence band, stock/index and how they ended.
+2. Turns clear patterns (6+ trades) into AVOID / FAVOUR lessons, saved in `data/ai/lessons.json`.
+3. Adds the lessons to the playbook of **both** engines: the local models and Claude (`ai.playbook: true`).
+4. Rebuilds **trader-gemma3** in Ollama, refreshes `data/training/`, and says when there are enough trades
+   (`learn.finetune_min_trades`, 300) for a real fine-tune. The fine-tune is never started automatically.
+
+The lessons advise the models only; your trading rules in `config/settings.yaml` stay as you set them.

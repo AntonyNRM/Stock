@@ -148,6 +148,7 @@ class Analyst:
         self.effort = cfg.get("effort", "low")
         self.enabled = bool(cfg.get("enabled", True)) and bool(
             os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or cfg.get("use_ant_login"))
+        self.ai_cfg = cfg
         self.log = log
         self.lock = threading.Lock()
         self.calls = 0
@@ -230,6 +231,13 @@ class Analyst:
                 "daily_budget_usd": self.daily_budget, "mode": self.budget_mode(), "topup_url": TOPUP_URL,
                 "last_error": self.last_error}
 
+    def _system(self) -> str:
+        """SYSTEM plus the playbook (app rules + lessons from the daily review, trader/ai/learn.py), when set."""
+        pb = getattr(self, "playbook", "") or ""
+        if not pb or not (getattr(self, "ai_cfg", None) or {}).get("playbook", True):
+            return SYSTEM
+        return SYSTEM + "\n\nTHE TRADER'S PLAYBOOK:\n" + pb
+
     def _ask(self, prompt: str, schema: dict, max_tokens: int = 8000, priority: str = "normal",
              fast: bool = False) -> dict | None:
         """priority 'trade' = protecting an open trade (still allowed in saver mode)."""
@@ -250,7 +258,7 @@ class Analyst:
                 resp = self._client.beta.messages.create(
                     model=model,
                     max_tokens=max_tokens,
-                    system=SYSTEM,
+                    system=self._system(),
                     betas=["server-side-fallback-2026-07-01"],
                     fallbacks="default",
                     output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
@@ -260,7 +268,7 @@ class Analyst:
                 resp = self._client.messages.create(
                     model=model,
                     max_tokens=min(max_tokens, 1500),
-                    system=SYSTEM,
+                    system=self._system(),
                     thinking={"type": "disabled"},
                     output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
                     messages=[{"role": "user", "content": prompt}],

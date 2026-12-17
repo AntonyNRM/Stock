@@ -114,6 +114,7 @@ ai:
   effort: low
   fast_model: claude-haiku-5-5  # quick checks (Claude buy entry, minute reviews of Claude-managed trades); ~40x cheaper
   daily_budget_usd: 2.0       # above this, Claude only watches open trades (saver mode)
+  playbook: true              # Claude also gets the playbook + daily lessons (trader/ai/learn.py), ~1,000 tokens per question
   # price_in: 4.0             # USD per million tokens, if your model's price differs
   # price_out: 20.0
   review_minutes_open: 15     # how often Claude re-reviews the top signals while markets are open
@@ -167,6 +168,20 @@ local_ai:                     # the "Engine: Local" choice in the top bar (runs 
   relations: false
   ask_num_ctx: 8192           # Ask AI tab: bigger window so the model sees your data (needs ~1 GB more memory while answering)
   ask_timeout_s: 240
+
+learn:                        # daily self-review (trader/ai/learn.py): lessons from your trades -> local model playbook
+  enabled: true
+  times: ["15:45", "23:35"]   # IST: after the NSE close and after the MCX close (and on demand from the Ask AI tab)
+  lookback_days: 30           # review the last 30 days of closed trades
+  min_trades_per_lesson: 6    # a pattern needs at least this many trades before it becomes a lesson
+  lesson_avg_loss_rs: 300     # AVOID when a slice loses on average more than this per trade
+  lesson_avg_win_rs: 200      # FAVOUR when a slice makes on average more than this per trade
+  max_lessons: 12
+  rebuild_model: true         # re-create trader-gemma3 in Ollama with the new lessons (seconds, no extra disk)
+  base_model: gemma3:4b
+  model_name: trader-gemma3
+  export_training: true       # refresh data/training/*.jsonl after each review
+  finetune_min_trades: 300    # below this a LoRA fine-tune would mostly memorise noise
 
 ai_memory:                    # the AI's memory of your own history (trader/ai/memory.py), added to every AI question
   enabled: true
