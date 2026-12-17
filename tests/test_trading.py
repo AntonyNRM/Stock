@@ -1454,5 +1454,9 @@ def test_option_overpriced_check(tmp_path, monkeypatch):
     assert tm._option_overpriced(sym, fair, row)[0] is None
     why, info = tm._option_overpriced(sym, rich, row)
     assert why and "overpriced" in why and info["ratio"] > 1.5
+    mid = optmodel.price(1000.0, 1000.0, t, 0.28, True)          # 1.4x: too rich for NSE (1.3), fine for MCX (1.5)
+    assert tm._option_overpriced(sym, mid, row)[0]
+    cache.set("candles_MCX_99_1d", rows)
+    assert tm._option_overpriced(sym, mid, dict(row, u_ex="MCX"))[0] is None
     tm.cfg["option_iv_check"] = False
     assert tm._option_overpriced(sym, rich, row)[0] is None
