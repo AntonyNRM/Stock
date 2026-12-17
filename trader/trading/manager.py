@@ -1719,7 +1719,13 @@ class TradeManager:
             return None, info
         ratio = iv / ref
         info["ratio"] = round(ratio, 2)
-        lim = float(self.cfg.get("option_max_iv_ratio", 1.5))
+        # 17 Dec backtest (47 option buys): NSE/BSE options at 1.3-1.5x lost 4 of 4 (−₹5.3k); MCX options normally
+        # price at 1.2-1.4x their 20-day volatility, so they keep 1.5x
+        lim_cfg = self.cfg.get("option_max_iv_ratio", {"NSE": 1.3, "MCX": 1.5})
+        if isinstance(lim_cfg, dict):
+            lim = float(lim_cfg.get("MCX" if (row.get("u_ex") or row.get("exchange")) == "MCX" else "NSE", 1.5))
+        else:
+            lim = float(lim_cfg)
         if ratio > lim:
             return (f"option overpriced: implied volatility {iv * 100:.0f}% vs normal {ref * 100:.0f}% "
                     f"({ratio:.1f}x, limit {lim:.1f}x); premium likely to shrink"), info
