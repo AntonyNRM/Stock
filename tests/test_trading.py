@@ -1425,3 +1425,34 @@ def test_scalp_paused_in_settings(tmp_path, monkeypatch):
     tm.cfg["scalp_paused"] = True
     tm._scalp_tick()
     assert "paused" in tm.state["scalp"]["status"]
+
+
+def test_option_overpriced_check(tmp_path, monkeypatch):
+    # 17 Dec (Antony): don't buy an option whose premium is far above the underlying's normal volatility
+    import math
+    from datetime import timedelta
+    from trader.data.cache import JsonCache
+    from trader.strategy import optmodel
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    cache = JsonCache(tmp_path / "cache")
+    tm._candle_cache = cache
+    base = datetime(2026, 11, 1)
+    px, rows = 1000.0, []
+    for i in range(30):                                     # ~20% annual volatility: ±1.26% alternating days
+        px *= math.exp(0.0126 if i % 2 else -0.0126)
+        rows.append([(base + timedelta(days=i)).isoformat(), px, px, px, px, 1000])
+    cache.set("candles_NSE_99_1d", rows)
+    hv = tm._underlying_hv("NSE", "99")
+    assert 0.17 < hv < 0.23
+    exp = (M.now_ist() + timedelta(days=20)).strftime("%d%b%y").upper()
+    sym = f"ABC{exp}1000CE"
+    row = {"u_ex": "NSE", "u_token": "99", "price": 1000.0, "key": "ABC", "category": "stock"}
+    monkeypatch.setattr(tm, "_ltp", lambda ex, tok: None)
+    t = optmodel.years_left(optmodel.parse(sym)["expiry"])
+    fair = optmodel.price(1000.0, 1000.0, t, 0.20, True)
+    rich = optmodel.price(1000.0, 1000.0, t, 0.45, True)
+    assert tm._option_overpriced(sym, fair, row)[0] is None
+    why, info = tm._option_overpriced(sym, rich, row)
+    assert why and "overpriced" in why and info["ratio"] > 1.5
+    tm.cfg["option_iv_check"] = False
+    assert tm._option_overpriced(sym, rich, row)[0] is None

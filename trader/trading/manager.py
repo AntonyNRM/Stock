@@ -151,6 +151,7 @@ def mark_price(ltp: float, bk: dict) -> float:
 class TradeManager:
     def __init__(self, settings: dict, data_dir: Path, get_client, get_payload, analyst=None, log=print):
         self.cfg = settings.get("trading", {}) or {}
+        self.settings_cache_dir = (settings.get("cache") or {}).get("dir")
         self.charge_cfg = settings.get("charges") or {}
         self.tax_cfg = settings.get("tax") or {}
         self.dir = Path(data_dir)
@@ -1664,6 +1665,65 @@ class TradeManager:
             self._save()
         return self.state["min_sure"]
 
+    # ---- is this option overpriced? (17 Dec, Antony) ---------------------------------------
+    def _underlying_hv(self, ex: str, token: str, days: int = 20) -> float | None:
+        """Annualised historical volatility of the underlying from its cached daily candles (last `days` closes)."""
+        import math as _m
+        from trader.data.cache import JsonCache
+        try:
+            if not getattr(self, "_candle_cache", None):
+                root = Path(__file__).resolve().parents[2]
+                self._candle_cache = JsonCache(root / ((self.settings_cache_dir or "data/cache")))
+            rows = sorted(self._candle_cache.get(f"candles_{ex}_{token}_1d") or [], key=lambda r: str(r[0]))
+            closes = [float(r[4]) for r in rows[-(days + 1):] if r and float(r[4]) > 0]
+        except Exception:
+            return None
+        if len(closes) < 10:
+            return None
+        rets = [_m.log(b / a) for a, b in zip(closes, closes[1:])]
+        mu = sum(rets) / len(rets)
+        sd = (sum((x - mu) ** 2 for x in rets) / (len(rets) - 1)) ** 0.5
+        return sd * _m.sqrt(252) if sd > 0 else None
+
+    def _option_overpriced(self, symbol: str, prem: float | None, row: dict) -> tuple[str | None, dict]:
+        """Option BUY check: implied volatility (from the premium we would pay, Black-Scholes) vs the underlying's
+        normal volatility (20-day historical, and India VIX for index options). Paying far above normal means the
+        premium can shrink even if the direction is right (after big news, before results).
+        Returns (reason to skip or None, info). Unknown data never blocks."""
+        from trader.strategy import optmodel
+        info: dict = {}
+        if not self.cfg.get("option_iv_check", True) or not prem or not row:
+            return None, info
+        o = optmodel.parse(symbol)
+        spot = None
+        if row.get("u_token"):
+            try:
+                spot = self._ltp(row.get("u_ex") or "NSE", str(row["u_token"]))
+            except Exception:
+                spot = None
+        spot = spot or row.get("price")
+        if not o or not spot:
+            return None, info
+        t_years = optmodel.years_left(o["expiry"])
+        if t_years < 1.0 / 365:                     # expiry day: time value too small for a stable IV
+            return None, {"note": "expiry day: IV check skipped"}
+        iv = optmodel.implied_vol(float(prem), float(spot), o["strike"], t_years, o["call"])
+        ref = self._underlying_hv(row.get("u_ex") or "NSE", str(row.get("u_token") or ""))
+        if row.get("category") == "index" or str(row.get("key") or "").upper() in ("NIFTY", "BANKNIFTY", "FINNIFTY",
+                                                                                 "MIDCPNIFTY", "SENSEX", "BANKEX", "NIFTYNXT50"):
+            if self.vix:
+                ref = max(ref or 0, self.vix / 100)
+        info = {"iv": round(iv * 100, 1), "normal_vol": round(ref * 100, 1) if ref else None}
+        if not ref or iv <= 0.06:                 # no history, or premium at/below intrinsic: nothing to judge
+            return None, info
+        ratio = iv / ref
+        info["ratio"] = round(ratio, 2)
+        lim = float(self.cfg.get("option_max_iv_ratio", 1.5))
+        if ratio > lim:
+            return (f"option overpriced: implied volatility {iv * 100:.0f}% vs normal {ref * 100:.0f}% "
+                    f"({ratio:.1f}x, limit {lim:.1f}x); premium likely to shrink"), info
+        return None, info
+
     def _bot_quality(self, row: dict, o: dict, sure: float, mode: str = "paper") -> str | None:
         """Why this pick is not good enough for an automatic trade (None = OK). Added after the 8 Dec losses:
         weak picks (25-45% confidence), calls on a falling market, and late buys locked in by the 3:15 square-off."""
@@ -1684,6 +1744,15 @@ class TradeManager:
         first = self.cfg.get("bot_first_entry_mcx", "09:15") if ex == "MCX" else self.cfg.get("bot_first_entry", "09:30")
         if first and now_ist().strftime("%H:%M") < str(first):
             return f"too early: no auto entries before {first} (the first minutes after the open are the jumpiest; 11 Dec)"
+        if o.get("kind") == "option_buy":
+            prem = None
+            try:
+                prem = self._ltp(o.get("exchange") or "NFO", str(o.get("token")))
+            except Exception:
+                prem = None
+            bad_iv, _i = self._option_overpriced(o.get("symbol", ""), prem or row.get("entry"), row)
+            if bad_iv:
+                return bad_iv
         # The signal leans on the 1h-1d charts (a swing view). Intraday auto entries also need the SHORT charts of the
         # underlying (5m, 10m, 20m) pointing the same way, so we don't buy calls while the index is sliding (8 Dec).
         tfs = row.get("timeframes") or {}
@@ -2276,6 +2345,14 @@ class TradeManager:
             self.dlog.write("SKIP", f"entry blocked: price moving {mom:+.2f}% in 3 min against the trade (limit {lim}%)", t,
                             every=60, momentum_3m=mom, price=price)
             return
+        # option BUY: don't pay a premium far above the underlying's normal volatility (17 Dec)
+        if t["kind"] == "option_buy" and t["side"] == "BUY":
+            bad_iv, ivi = self._option_overpriced(t["symbol"], price, self._row_for(t))
+            t["iv_check"] = ivi
+            if bad_iv:
+                t["watch"] = {"status": f"not entering: {bad_iv}. Waiting for the premium to cool", "reasons": [why]}
+                self.dlog.write("SKIP", f"{t['symbol']}: {bad_iv}", t, every=300, **ivi)
+                return
         # liquidity first: is anyone on the other side, and how much can we take without chasing?
         _l, fbk = self._quote_book(t["exchange"], t["token"])
         o = req.get("order") or {}

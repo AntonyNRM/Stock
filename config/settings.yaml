@@ -28,6 +28,8 @@ trading:
   bot_micro_need: 3
   skip_retry_min: 30          # a skipped or cancelled auto pick is tried again after this many minutes
   bot_first_entry: "12:00"    # no auto entries before this (NSE/BSE); 15 Dec review: 9:30-12:00 entries lost ₹19k, afternoon made money
+  option_iv_check: true       # option BUYs (auto/armed): skip when the premium is overpriced
+  option_max_iv_ratio: 1.5    # overpriced = implied volatility > 1.5x the underlying's 20-day volatility (index: also VIX)
   bot_one_per_underlying: true  # Auto buy holds at most one trade per stock/index (no option + shares on the same name)
   scalp_paused: true          # 15 Dec: Scalp lost ₹5.5k on its first day; paused (pattern code kept)
   bot_first_entry_mcx: "09:15"
