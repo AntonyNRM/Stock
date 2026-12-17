@@ -152,7 +152,7 @@ function toggleTheme(){const t=document.documentElement.dataset.theme==='dark'?'
 <div id="bestbar" style="display:none"></div>
 <nav id="nav"></nav>
 <div class="modal" id="modal"><div class="ticket" id="ticket"></div></div><aside id="cpanel"></aside><main id="main"><div class="empty">Loading… the first analysis can take 2 to 4 minutes after starting.</div></main><main id="askmain" style="padding-top:0"><section id="ask"><h2>Ask AI (runs on this Mac)</h2><p class="note">Your local model (Ollama) answers using the app's own data: live signals, open trades, option maths (fair premium, IV, time decay, delta, vega, break-even) calculated by the app, your past trades and the news archive with its scam / pump flags. Nothing leaves this Mac. On an 8 GB Mac an answer takes 20-90 seconds.</p>
-<div id="asklog"></div>
+<div id="learnbox"></div><div id="asklog"></div>
 <div class="tools" style="display:flex;gap:8px;align-items:flex-start;margin-top:10px"><textarea id="askq" rows="3" style="flex:1;border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit" placeholder="e.g. Is the NIFTY put overpriced today? How much does it lose per day from time decay? What happened to my SENSEX trades before?"></textarea>
 <div style="display:flex;flex-direction:column;gap:6px"><button class="btn" id="askgo" onclick="askSend()">Ask</button><button class="btn" onclick="ASKH=[];askDraw()">Clear</button></div></div></section></main>
 <script id="data" type="application/json">__DATA__</script>
@@ -294,7 +294,7 @@ function draw(){if(!D)return;for(const k in ROWS)delete ROWS[k];const R=D.recomm
   document.getElementById('alltbl').innerHTML=table('a',rows,[{h:'Name',f:r=>`<b>${esc(r.name)}</b><div class="sub">${r.category}</div>`},{h:'Price',n:1,f:r=>lq(r.u_ex,r.u_token,r.price)},C.act,{h:'Score',n:1,f:r=>r.score},{h:'Chart',n:1,f:r=>r.tech},{h:'News',n:1,f:r=>r.news+` <span class="sub">(${r.news_count})</span>`},{h:'Social',n:1,f:r=>r.social+` <span class="sub">(${r.social_count})</span>`},C.trade,C.tf],'Nothing matches.')}
  ['q','cat','ac'].forEach(id=>document.getElementById(id).addEventListener('input',drawAll));drawAll();
  drawTrades();drawAnalysis();showTab(tab);applyLive();drawBots()}
-function showTab(t){if(t==='logs'&&typeof loadLogs==='function')setTimeout(loadLogs,0);if(t==='chart')setTimeout(chartStart,0);tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
+function showTab(t){if(t==='ask')setTimeout(()=>learnLoad(0),0);if(t==='logs'&&typeof loadLogs==='function')setTimeout(loadLogs,0);if(t==='chart')setTimeout(chartStart,0);tab=t;history.replaceState(null,'','#'+t);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===t));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t))}
 document.addEventListener('click',e=>{const nb=e.target.closest('nav button');if(nb){showTab(nb.dataset.t);return}
  if(e.target.closest('a,button,input,select,label,.rc'))return;const tr=e.target.closest('tr.row');if(!tr)return;const k=tr.dataset.k;const det=tr.nextElementSibling;det.classList.toggle('open');det.classList.contains('open')?openRows.add(k):openRows.delete(k)});
 const TOKEN="__TOKEN__";let ASKH=[];
@@ -304,6 +304,13 @@ async function askSend(){const q=document.getElementById('askq'),b=document.getE
  const hist=ASKH.filter(m=>!m.err).map(m=>({role:m.role,content:m.content}));ASKH.push({role:'user',content:t});ASKH.push({role:'assistant',content:'Thinking… (the local model reads your data first)'});askDraw();q.value='';b.disabled=true;
  try{const j=await api('/api/ask',{question:t,history:hist});ASKH[ASKH.length-1]=j.error?{role:'assistant',content:'⚠ '+j.error,err:1}:{role:'assistant',content:j.answer||'(empty answer)',model:j.model,seconds:j.seconds}}
  catch(e){ASKH[ASKH.length-1]={role:'assistant',content:'⚠ '+e.message,err:1}}b.disabled=false;askDraw()}
+async function learnLoad(run){const el=document.getElementById('learnbox');if(!el||!LIVE)return;
+ if(run){el.innerHTML='<div class="empty">Reviewing your trades and rebuilding the model…</div>';try{await api('/api/ai/learn',{})}catch(e){alert(e.message)}}
+ let j;try{j=await (await fetch('/api/ai/learn')).json()}catch(e){return}
+ if(j.off){el.innerHTML='';return}const r=(j.runs||[])[0]||{},t=j.total||{};
+ el.innerHTML=`<div class="bot"><b>What the AI learned from your trades</b> <span class="sub">${j.at?'last review '+esc(j.at)+(t.trades?` · ${t.trades} trades since ${esc(t.since)}, ${t.win_rate_pct}% won, net ₹${num(t.net_rs,0)}`:''):'no review yet'}</span> <button class="btn" onclick="learnLoad(1)">Review now</button>
+ ${(j.lessons||[]).length?'<ol style="margin:6px 0 4px 18px;padding:0">'+j.lessons.map(x=>`<li style="color:var(${x.type==='AVOID'?'--sell':'--buy'})">${esc(x.text)}</li>`).join('')+'</ol>':'<div class="sub">No clear pattern yet: a lesson needs at least 6 trades in the same group.</div>'}
+ <div class="sub">Both engines (local models and Claude) get these lessons with every decision. ${r.model?'Model: '+esc(r.model)+'. ':''}${r.finetune?'Fine-tune: '+esc(r.finetune)+'.':''}${(r.new_lessons||[]).length?' New today: '+esc(r.new_lessons.join(', '))+'.':''}</div></div>`}
 document.addEventListener('DOMContentLoaded',askDraw);let TR=null;const ROWS={};let rowSeq=0;
 async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(body||{})});const j=await r.json().catch(()=>({error:'bad response'}));if(r.status===403&&/bad token/.test(j.error||'')){location.reload();throw new Error('Dashboard was restarted: reloading the page')}if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function tradeBtns(r){if(!LIVE||!r.order)return '<span class="sub">–</span>';const id='r'+(++rowSeq);ROWS[id]=r;const live=TR&&TR.account.allow_live;

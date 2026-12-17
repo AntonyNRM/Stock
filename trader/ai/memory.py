@@ -112,9 +112,13 @@ class Memory:
                 "id": t.get("id"), "day": created[:10], "time": created[11:16], "band": _time_band(created[11:16]),
                 "key": t.get("key"), "symbol": t.get("symbol"), "kind": t.get("kind"), "side": t.get("side"),
                 "mode": t.get("mode"), "by": _who(t),
-                "pnl": round(float(t.get("pnl") or 0)), "pnl_pct": t.get("pnl_pct"),
+                "pnl": round(float(t.get("net_pnl") if t.get("net_pnl") is not None else t.get("pnl") or 0)),
+                "pnl_pct": t.get("pnl_pct"), "peak_pct": t.get("peak_pct"),
+                "direction": ("up" if (t.get("side") == "BUY") != str(t.get("symbol", "")).endswith("PE") else "down")
+                if str(t.get("kind", "")).startswith("option") else ("up" if t.get("side") == "BUY" else "down"),
                 "signal": sig.get("action"), "confidence": sig.get("confidence"),
-                "win_prob": (sig.get("est") or {}).get("win_prob"), "exit": exit_msg[:160],
+                "win_prob": (sig.get("est") or {}).get("win_prob"),
+                "exit": (t.get("exit_reason") or exit_msg)[:160], "ai_engine": (t.get("ai") or {}).get("engine") if isinstance(t.get("ai"), dict) else None,
             })
         return out
 

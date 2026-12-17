@@ -96,3 +96,64 @@ def test_local_chat_sends_data_and_playbook(monkeypatch):
     assert "PLAYBOOK" in sent["messages"][0]["content"]
     assert "implied_vol_pct" in sent["messages"][-1]["content"] and len(sent["messages"]) == 4
     assert "format" not in sent                          # free text, not JSON
+
+
+def _many_trades(root):
+    (root / "data" / "trades").mkdir(parents=True)
+    tr = []
+    for i in range(8):     # mornings: auto buy puts that lose
+        tr.append({"id": f"m{i}", "created": f"2026-12-1{i % 8}T10:1{i}:00".replace("T", " "), "state": "CLOSED",
+                   "key": "NIFTY", "symbol": "NIFTY22DEC2625650PE", "kind": "option_buy", "side": "BUY", "bot": "best:1",
+                   "pnl": -900, "net_pnl": -1000, "signal": {"confidence": 40, "est": {"win_prob": 75}},
+                   "exit_reason": "smart stop: max loss"})
+    for i in range(7):     # afternoons by hand that win
+        tr.append({"id": f"a{i}", "created": f"2026-12-1{i}T13:0{i}:00".replace("T", " "), "state": "CLOSED",
+                   "key": "SENSEX", "symbol": "SENSEX26D1883900CE", "kind": "option_buy", "side": "BUY",
+                   "pnl": 1600, "net_pnl": 1500, "signal": {"confidence": 60, "est": {"win_prob": 62}},
+                   "exit_reason": "target hit"})
+    (root / "data" / "trades" / "trades.json").write_text(json.dumps({"trades": tr}))
+
+
+def test_learner_finds_lessons_and_feeds_both_engines(tmp_path, monkeypatch):
+    from trader.ai import learn
+    from trader.ai.learn import Learner
+    _many_trades(tmp_path)
+    monkeypatch.setattr(learn.Learner, "rebuild_model", lambda self, pb: "skipped in test")
+
+    class Eng:
+        playbook = ""
+    local, claude = Eng(), Eng()
+    lr = Learner(tmp_path, {"learn": {"lookback_days": 3650, "export_training": False}}, Memory(tmp_path),
+                 local=local, claude=claude, log=lambda m: None)
+    run = lr.run("test")
+    texts = " ".join(x["text"] for x in lr.state["lessons"])
+    assert "AVOID" in texts and "9:30-12:00" in texts and "Auto buy best" in texts
+    assert "FAVOUR" in texts and "12:00-14:30" in texts
+    assert run["trades"] == 15 and "not yet" in run["finetune"]
+    assert "LEARNED FROM" in local.playbook and local.playbook == claude.playbook
+    assert (tmp_path / "data" / "ai" / "lessons.json").exists()
+    # net after charges is used, not gross
+    assert lr.state["total"]["net_rs"] == 8 * -1000 + 7 * 1500
+
+
+def test_learner_schedule():
+    from trader.ai.learn import IST, Learner
+    lr = Learner.__new__(Learner)
+    lr.cfg = {"times": ["15:45", "23:35"]}
+    lr.state = {"at": "2026-12-17 09:00"}
+    assert lr.due(datetime(2026, 12, 17, 15, 0, tzinfo=IST)) is None
+    assert lr.due(datetime(2026, 12, 17, 15, 50, tzinfo=IST)) == "after 15:45"
+    lr.state = {"at": "2026-12-17 15:50"}
+    assert lr.due(datetime(2026, 12, 17, 16, 0, tzinfo=IST)) is None
+    assert lr.due(datetime(2026, 12, 17, 23, 40, tzinfo=IST)) == "after 23:35"
+
+
+def test_claude_gets_playbook():
+    from trader.ai.analyst import SYSTEM, Analyst
+    a = Analyst.__new__(Analyst)
+    a.ai_cfg = {}
+    assert a._system() == SYSTEM
+    a.playbook = "1. LIMIT orders only."
+    assert "PLAYBOOK" in a._system() and a._system().startswith(SYSTEM)
+    a.ai_cfg = {"playbook": False}
+    assert a._system() == SYSTEM

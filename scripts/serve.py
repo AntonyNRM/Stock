@@ -205,6 +205,9 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 rows = tm.dlog.read(q.get("day"), q.get("trade"), q.get("symbol"),
                                     q["kind"].split(",") if q.get("kind") else None, int(q.get("limit") or 3000))
                 self._send(200, json.dumps({"days": tm.dlog.days()[:60], "rows": rows}, default=str).encode(), "application/json")
+            elif self.path.startswith("/api/ai/learn"):
+                lr = getattr(tm, "learner", None)
+                self._send(200, json.dumps(lr.snapshot() if lr else {"off": True}, default=str).encode(), "application/json")
             elif self.path.startswith("/api/journal.csv"):
                 body = tm.journal.read_bytes() if tm.journal.exists() else b"no trades yet\n"
                 self.send_response(200)
@@ -231,6 +234,11 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 elif self.path.startswith("/api/analysis/refresh"):
                     state.analysis_wake.set()
                     res = {"ok": True}
+                elif self.path.startswith("/api/ai/learn"):
+                    lr = getattr(tm, "learner", None)
+                    if not lr:
+                        raise ValueError("The learning review is off (settings: learn.enabled)")
+                    res = lr.run("started from the Ask AI tab")
                 elif self.path.startswith("/api/ask"):
                     res = tm.ask(body.get("question", ""), body.get("history") or [])
                 elif not allow_orders:
@@ -303,10 +311,18 @@ def main() -> int:
     tm = TradeManager(settings, ROOT / "data" / "trades", lambda: pipe.client, lambda: state.payload, analyst, log)
     from trader.ai.memory import Memory
     tm.memory = Memory(ROOT, settings.get("ai_memory") or {}, log=log) if (settings.get("ai_memory") or {}).get("enabled", True) else None
-    if local is not None:
-        from trader.ai import playbook
+    tm.learner = None
+    if tm.memory is not None and (settings.get("learn") or {}).get("enabled", True):
+        from trader.ai.learn import Learner
+        tm.learner = Learner(ROOT, settings, tm.memory, local=local, log=log, claude=claude)
+        threading.Thread(target=tm.learner.loop, daemon=True).start()
+    from trader.ai import playbook
+    if True:
         try:
-            local.playbook = playbook.build(settings, tm.memory)
+            pb = playbook.build(settings, tm.memory, lessons=tm.learner.lessons_text() if tm.learner else "")
+            if local is not None:
+                local.playbook = pb
+            claude.playbook = pb                 # Claude gets the same rules and lessons
         except Exception as e:
             log(f"playbook: {e}")
     threading.Thread(target=loop, args=(state, settings, pipe, log), daemon=True).start()
