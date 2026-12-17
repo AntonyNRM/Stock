@@ -251,3 +251,27 @@ Claude buy / SL / exit decision and in Auto Trade:
 They vote; the reason on the trade names each model's view. Missing models are skipped.
 Install once: `./scripts/install_local_ai.sh` (pulls the two LLMs, PyTorch, FinBERT and Chronos; ~6 GB disk).
 Models and limits are in `config/settings.yaml` → `local_ai`.
+
+### What the local models know (the "overlay")
+
+Every question the app asks a local model (and the **Ask AI** tab) now carries:
+
+1. **Option maths, calculated in code** (`trader/strategy/optcalc.py`): fair premium at normal volatility, implied
+   volatility, IV vs normal (overpriced / fair / cheap), time decay per day (per unit and per lot), delta, gamma,
+   vega, chance of expiring in the money, break-even, "what if the underlying moves ±0.5% / ±1%" and tomorrow's
+   premium if nothing moves. The model quotes these numbers instead of guessing them.
+2. **Memory of your own history** (`trader/ai/memory.py`): track record (overall, this stock/index, this kind of
+   trade, this time of day, by who placed it), the closest past trades with their result, and the most relevant
+   headlines from `data/news_archive` (credibility and pump / fear flags kept). Settings: `ai_memory`.
+3. **The playbook** (`trader/ai/playbook.py`): the app's features, your day rules, option rules, order rules and the
+   lessons from the December reviews, rebuilt from `config/settings.yaml` at every start.
+
+**Ask AI tab**: type a question ("Is the NIFTY put overpriced? How much does it lose per day?", "How did my SENSEX
+trades go?", "What is the news on HDFC Bank, and is any of it a pump?"). The local model answers from the live data.
+
+**Your own model**: `.venv/bin/python scripts/build_trader_model.py` creates **trader-gemma** in Ollama (gemma3:4b
+plus the playbook; no extra disk). Use it anywhere with `ollama run trader-gemma`, or set `local_ai.model: trader-gemma`.
+
+**Training data** (optional): `.venv/bin/python scripts/export_training.py` writes `data/training/trades.jsonl`,
+`news.jsonl` and `options.jsonl` (chat format) for a later LoRA fine-tune. Fine-tuning is not run automatically:
+on an 8 GB M1 it takes hours and needs far more trades than exist so far.

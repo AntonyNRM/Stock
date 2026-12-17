@@ -231,6 +231,8 @@ def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool)
                 elif self.path.startswith("/api/analysis/refresh"):
                     state.analysis_wake.set()
                     res = {"ok": True}
+                elif self.path.startswith("/api/ask"):
+                    res = tm.ask(body.get("question", ""), body.get("history") or [])
                 elif not allow_orders:
                     raise ValueError("Orders are disabled when the dashboard is opened from another device")
                 elif self.path.startswith("/api/order"):
@@ -299,6 +301,14 @@ def main() -> int:
     eng = SectorEngine(settings, ROOT, pipe.cache, analyst=analyst, log=log)
     pipe.archive = eng.archive                   # every article the dashboard reads is archived
     tm = TradeManager(settings, ROOT / "data" / "trades", lambda: pipe.client, lambda: state.payload, analyst, log)
+    from trader.ai.memory import Memory
+    tm.memory = Memory(ROOT, settings.get("ai_memory") or {}, log=log) if (settings.get("ai_memory") or {}).get("enabled", True) else None
+    if local is not None:
+        from trader.ai import playbook
+        try:
+            local.playbook = playbook.build(settings, tm.memory)
+        except Exception as e:
+            log(f"playbook: {e}")
     threading.Thread(target=loop, args=(state, settings, pipe, log), daemon=True).start()
     if not pipe.offline:
         threading.Thread(target=analysis_loop, args=(state, settings, eng, log), daemon=True).start()

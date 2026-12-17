@@ -1460,3 +1460,30 @@ def test_option_overpriced_check(tmp_path, monkeypatch):
     assert tm._option_overpriced(sym, mid, dict(row, u_ex="MCX"))[0] is None
     tm.cfg["option_iv_check"] = False
     assert tm._option_overpriced(sym, rich, row)[0] is None
+
+
+def test_ask_box_sends_option_maths_and_memory(tmp_path, monkeypatch):
+    payload = {"recommendations": {"all": [{"key": "NIFTY", "name": "NIFTY 50", "action": "SELL", "confidence": 50,
+                                            "price": 25666.7, "category": "index"}],
+                                   "index_options_buy": [{"key": "NIFTY", "premium": 151.45, "price": 25666.7,
+                                                          "u_token": "99926000", "u_ex": "NSE", "category": "index",
+                                                          "order": {"symbol": "NIFTY22DEC2625650PE", "token": "58630",
+                                                                    "lot": 65, "kind": "option_buy"}}]}}
+    tm, b = make(tmp_path, monkeypatch, payload=payload)
+    b.price = 25666.7
+    tm.vix = 14.7
+
+    class Local:
+        def chat(self, q, ctx, hist):
+            self.ctx = ctx
+            return {"answer": "1. Fair.", "model": "gemma3:4b"}
+    loc = Local()
+    tm.analyst = type("R", (), {"local": loc})()
+    from trader.ai.memory import Memory
+    tm.memory = Memory(tmp_path)
+    res = tm.ask("Is the NIFTY put overpriced?")
+    assert res["answer"] == "1. Fair."
+    item = loc.ctx["asked_about"][0]
+    om = item["option_math"][0]
+    assert om["symbol"] == "NIFTY22DEC2625650PE" and om["normal_vol_pct"] >= 14.7 and "theta_per_day" in om
+    assert "memory" in item and "top_signals_now" in loc.ctx

@@ -269,7 +269,7 @@ class LocalAnalyst(Analyst):
                 r = requests.post(f"{self.host}/api/chat", timeout=float(self.cfg.get("timeout_s", 120)), json={
                     "model": model, "stream": False, "format": schema, "keep_alive": keep,
                     "options": {"temperature": 0.2, "num_ctx": int(self.cfg.get("num_ctx", 4096)), "num_predict": max_tokens},
-                    "messages": [{"role": "system", "content": SYSTEM + " Answer only with the JSON asked for."},
+                    "messages": [{"role": "system", "content": SYSTEM + self._playbook(trade=True) + " Answer only with the JSON asked for."},
                                  {"role": "user", "content": prompt}]})
                 j = r.json()
                 if "error" in j:
@@ -417,6 +417,52 @@ class LocalAnalyst(Analyst):
         main["reason"] = (main.get("reason", "") + (" | " + "; ".join(notes) if notes else ""))[:600]
         self.last_votes = {"at": time.time(), "symbol": trade.get("symbol"), "decision": main.get("decision"), "notes": notes}
         return main | {"engine": "local", "at": time.time()}
+
+    def _playbook(self, trade: bool = False) -> str:
+        """The app's rules and lessons (trader/ai/playbook.py), set by the dashboard at start-up."""
+        pb = getattr(self, "playbook", "") or ""
+        if not pb or (trade and not self.cfg.get("playbook_in_trades", True)):
+            return ""
+        return "\n\nTHE TRADER'S PLAYBOOK:\n" + pb
+
+    # ---- Ask box: plain-English questions about your data ----------------------------------------
+    def chat(self, question: str, context: dict, history: list | None = None) -> dict:
+        """Free-text answer from the main local LLM, with the app's data (and memory) pasted in.
+        Works whichever engine the top bar uses, so the Claude engine can stay for trades."""
+        if not self._has(self.model):
+            self._wake_ollama()
+            if not self._has(self.model):
+                fix = FIX_INSTALL if self.ollama_state in ("not installed", "error") else "Ollama is starting: ask again in 20 seconds."
+                return {"answer": "", "error": f"Local model {self.model} is not ready ({self.ollama_state}). {fix}"}
+        sysmsg = (SYSTEM + " You are the built-in assistant of this trader's dashboard and you run on the trader's own Mac. "
+                  "Answer from the DATA block (live signals, open trades, the trader's own past trades, archived news with "
+                  "credibility and pump/fear flags, and option maths calculated by the app). Never recalculate option "
+                  "numbers yourself: quote option_math. Treat flagged items as manipulation, not news. If the data does "
+                  "not cover the question, say so. Answer in short numbered points.")
+        msgs = [{"role": "system", "content": sysmsg + self._playbook()}]
+        for h in (history or [])[-6:]:
+            if h.get("role") in ("user", "assistant") and h.get("content"):
+                msgs.append({"role": h["role"], "content": str(h["content"])[:2000]})
+        msgs.append({"role": "user", "content": f"DATA: {json.dumps(context, default=str)[:int(self.cfg.get('ask_context_chars', 14000))]}\n\n"
+                                                f"QUESTION: {question}"})
+        t0 = time.time()
+        try:
+            with self._llm_lock:
+                r = requests.post(f"{self.host}/api/chat", timeout=float(self.cfg.get("ask_timeout_s", 240)), json={
+                    "model": self.model, "stream": False, "keep_alive": self.cfg.get("keep_alive", "3m"),
+                    "options": {"temperature": 0.3, "num_ctx": int(self.cfg.get("ask_num_ctx", 8192)), "num_predict": 900},
+                    "messages": msgs})
+                j = r.json()
+        except Exception as e:
+            return {"answer": "", "error": f"{self.model}: {str(e)[:160]}"}
+        if "error" in j:
+            return {"answer": "", "error": f"{self.model}: {j['error'][:160]}"}
+        self.calls += 1
+        self.today["calls"] += 1
+        self.today["tokens_in"] += j.get("prompt_eval_count", 0)
+        self.today["tokens_out"] += j.get("eval_count", 0)
+        return {"answer": (j.get("message") or {}).get("content", "").strip(), "model": self.model,
+                "seconds": round(time.time() - t0, 1)}
 
     # big, slow jobs: keep them on Claude unless you turn them on for the local engine
     def sector_outlook(self, sectors):

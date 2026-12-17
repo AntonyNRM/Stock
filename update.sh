@@ -5,7 +5,18 @@ set -e
 cd "$(dirname "$0")"
 BRANCH="${1:-claude/project-thread-ilhjh1}"
 echo "Downloading latest code ($BRANCH) ..."
-curl -sL "https://codeload.github.com/AntonyNRM/Stock/tar.gz/refs/heads/$BRANCH" | tar xz --strip-components=1 -C "$(pwd)"
+NEW="$(mktemp -d)"
+curl -sL "https://codeload.github.com/AntonyNRM/Stock/tar.gz/refs/heads/$BRANCH" | tar xz --strip-components=1 -C "$NEW"
+if [ ! -f "$NEW/trader/__init__.py" ]; then echo "Download failed (branch $BRANCH not found?). Nothing changed."; rm -rf "$NEW"; exit 1; fi
+# remove old code files that the new version no longer has (only .py in trader/, tests/, scripts/; data/ and .env are never touched)
+for d in trader tests scripts; do
+  [ -d "$d" ] || continue
+  find "$d" -name "*.py" -type f | while read -r f; do
+    [ -f "$NEW/$f" ] || { echo "  removing old file $f"; rm -f "$f"; }
+  done
+done
+cp -R "$NEW"/. "$(pwd)"/
+rm -rf "$NEW"
 chmod +x start.sh stop.sh update.sh scripts/install_autostart.sh scripts/install_local_ai.sh scripts/open_browser.sh
 echo "Installing packages ..."
 .venv/bin/pip install -q -r requirements.txt
