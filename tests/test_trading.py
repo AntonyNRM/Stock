@@ -1487,3 +1487,14 @@ def test_ask_box_sends_option_maths_and_memory(tmp_path, monkeypatch):
     om = item["option_math"][0]
     assert om["symbol"] == "NIFTY22DEC2625650PE" and om["normal_vol_pct"] >= 14.7 and "theta_per_day" in om
     assert "memory" in item and "top_signals_now" in loc.ctx
+
+
+def test_option_iv_check_makes_no_angel_calls(tmp_path, monkeypatch):
+    # 21 Dec: _ltp inside the IV check ran under the trade lock for every pick and page poll (/api/trades ~60 s)
+    tm, b = make(tmp_path, monkeypatch, payload=_best_payload())
+    def boom(*a, **k):
+        raise AssertionError("Angel quote call from the IV check")
+    monkeypatch.setattr(tm, "_ltp", boom)
+    row = {"u_ex": "NSE", "u_token": "99", "price": 1000.0, "key": "ABC", "category": "stock"}
+    tm._option_overpriced("ABC29DEC261000CE", 20.0, row)
+    tm.snapshot()

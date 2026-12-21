@@ -564,6 +564,18 @@ class TradeManager:
             return book_of(q)
         return self.book.get(f"{exchange}:{token}")
 
+    def _cached_ltp(self, exchange: str, token: str, max_age: float = 120.0) -> float | None:
+        """Last price from the stream / live-quote cache only: never an Angel call (safe inside the lock)."""
+        feed = getattr(self, "feed", None)
+        q = feed.fresh(exchange, str(token), max_age) if feed is not None else None
+        try:
+            if q and float(q.get("ltp") or 0) > 0:
+                return float(q["ltp"])
+        except (TypeError, ValueError):
+            pass
+        b = self.book.get(f"{exchange}:{token}") or {}
+        return b.get("ltp") or b.get("last") or None
+
     def _ltp(self, exchange: str, token: str) -> float | None:
         c = self.get_client()
         if not c:
@@ -1696,12 +1708,13 @@ class TradeManager:
         if not self.cfg.get("option_iv_check", True) or not prem or not row:
             return None, info
         o = optmodel.parse(symbol)
-        spot = None
-        if row.get("u_token"):
-            try:
-                spot = self._ltp(row.get("u_ex") or "NSE", str(row["u_token"]))
-            except Exception:
-                spot = None
+        ck = (symbol, round(float(prem), 1), row.get("u_ex"), str(row.get("u_token")))
+        hit = self._iv_cache.get(ck) if hasattr(self, "_iv_cache") else None
+        if hit and time.time() - hit[0] < 60:
+            return hit[1], hit[2]
+        # cached prices only: an Angel call here ran inside the trade lock for every pick and every page poll,
+        # and slowed /api/trades to ~60 s and the 3-second price loop to ~60 s (21 Dec)
+        spot = self._cached_ltp(row.get("u_ex") or "NSE", str(row["u_token"])) if row.get("u_token") else None
         spot = spot or row.get("price")
         if not o or not spot:
             return None, info
@@ -1726,10 +1739,14 @@ class TradeManager:
             lim = float(lim_cfg.get("MCX" if (row.get("u_ex") or row.get("exchange")) == "MCX" else "NSE", 1.5))
         else:
             lim = float(lim_cfg)
+        why = None
         if ratio > lim:
-            return (f"option overpriced: implied volatility {iv * 100:.0f}% vs normal {ref * 100:.0f}% "
-                    f"({ratio:.1f}x, limit {lim:.1f}x); premium likely to shrink"), info
-        return None, info
+            why = (f"option overpriced: implied volatility {iv * 100:.0f}% vs normal {ref * 100:.0f}% "
+                   f"({ratio:.1f}x, limit {lim:.1f}x); premium likely to shrink")
+        if not hasattr(self, "_iv_cache") or len(self._iv_cache) > 500:
+            self._iv_cache = {}
+        self._iv_cache[ck] = (time.time(), why, info)
+        return why, info
 
     def _bot_quality(self, row: dict, o: dict, sure: float, mode: str = "paper") -> str | None:
         """Why this pick is not good enough for an automatic trade (None = OK). Added after the 8 Dec losses:
@@ -1752,11 +1769,7 @@ class TradeManager:
         if first and now_ist().strftime("%H:%M") < str(first):
             return f"too early: no auto entries before {first} (the first minutes after the open are the jumpiest; 11 Dec)"
         if o.get("kind") == "option_buy":
-            prem = None
-            try:
-                prem = self._ltp(o.get("exchange") or "NFO", str(o.get("token")))
-            except Exception:
-                prem = None
+            prem = self._cached_ltp(o.get("exchange") or "NFO", str(o.get("token")))
             bad_iv, _i = self._option_overpriced(o.get("symbol", ""), prem or row.get("entry"), row)
             if bad_iv:
                 return bad_iv
@@ -3621,7 +3634,7 @@ class TradeManager:
                 res["trigger"] = verdict
                 self.dlog.write("AI", f"{res.get('engine', 'claude')} {verdict}: {res['decision']} ({res['confidence']}%)", t,
                                 reason=res.get("reason"), estimate_view=res.get("estimate_view"),
-                                votes=getattr(getattr(self.analyst, "current", lambda: None)(), "last_votes", None)
+                                votes=getattr(getattr(self.analyst, "current", None), "last_votes", None)
                                 if hasattr(self.analyst, "current") else None)
                 with self.lock:
                     t["ai"] = res
