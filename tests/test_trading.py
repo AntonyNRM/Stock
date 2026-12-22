@@ -262,6 +262,7 @@ def test_live_news_breaking_triggers_claude_and_context(tmp_path, monkeypatch):
 
 def test_day_rules_max_trades_and_profit_target(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch)
+    tm.cfg["paper_day_limits"] = True                       # the day caps, as used for real trading
     tm.set_switches({"rules": {"max_trades_per_day": 2, "daily_profit_target_inr": 4500, "exit_on_target": True}})
     a = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1000, "price": 100})
     c = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1000, "price": 100})
@@ -810,6 +811,7 @@ def test_auto_trade_stops_at_max_loss_and_kill_switch(tmp_path, monkeypatch):
     tm.tick()
     assert tm.snapshot()["bots"]["stocks"]["on"]          # 22 Dec (Antony): paper keeps trading and learning after a loss
     tm.cfg["paper_day_loss_stop"] = True
+    tm.cfg["paper_day_limits"] = True                       # (paper has no day caps by default since 22 Dec)
     tm.tick()
     bot = tm.snapshot()["bots"]["stocks"]
     assert not bot["on"] and "max loss" in bot["status"] and t["state"] == "CLOSED"
@@ -1705,3 +1707,13 @@ def test_dynamic_stepping_stop_gives_room_when_strong(tmp_path, monkeypatch):
     strong["book"]["bid_qty"], strong["book"]["ask_qty"] = 1000, 9000
     assert tm._ladder_keep(strong, 6000) >= ks                               # never moves down
     assert tm._ladder_keep(trade(9000, 1000, path), 300) is None             # too small to start
+
+
+def test_paper_has_no_daily_trade_cap(tmp_path, monkeypatch):
+    # Antony 22 Dec: no limit on the number of trades or losses per day in paper
+    tm, b = make(tmp_path, monkeypatch)
+    tm.state.setdefault("rules", {})["max_trades_per_day"] = 1
+    for _ in range(3):
+        tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1, "price": 100, "max_loss_pct": 5})
+    assert tm.trades_today("paper") == 3
+    assert tm._risk_per_trade({"mode": "paper", "max_loss": 9000, "max_trades": 3}, {"net": -20000, "entered": 9}) == 3000

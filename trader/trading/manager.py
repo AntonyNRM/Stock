@@ -662,7 +662,7 @@ class TradeManager:
                 if self.today_net("real") <= -abs(float(self.cfg.get("daily_max_loss_inr", 500))):
                     raise ValueError("Daily loss limit reached. No more real orders today.")
             rules = self.rules()
-            if rules["max_trades_per_day"] and self.trades_today(mode) >= rules["max_trades_per_day"]:
+            if rules["max_trades_per_day"] and not self._no_day_caps(mode) and self.trades_today(mode) >= rules["max_trades_per_day"]:
                 raise ValueError(f"Daily limit reached: {rules['max_trades_per_day']} {mode} trades today. "
                                  "Change it under 'Day rules' at the top if you really want more.")
             if self.target_hit(mode):
@@ -851,10 +851,24 @@ class TradeManager:
         tag = f"{b['cat']}:{b['run']}"
         return [t for t in self.state["trades"] if t.get("bot") == tag]
 
+    def _risk_per_trade(self, b: dict, st: dict) -> float:
+        """Rupees one new trade may lose. Paper with no day caps: the run's max loss split over its planned trades,
+        the same for every trade (it does not shrink after losses, or the next trades would get a 1% stop)."""
+        if self._no_day_caps(b.get("mode")):
+            return float(b["max_loss"]) / max(1, int(b.get("max_trades") or 1))
+        left = b["max_loss"] + min(0.0, st["net"])                     # loss budget still unused
+        n = b["max_trades"] - st["entered"]
+        return left / max(1, n) if n > 1 else left
+
+    def _no_day_caps(self, mode: str | None) -> bool:
+        """Antony (22 Dec): paper has no daily cap on the number of trades or losses: just carry on.
+        Real trading keeps its limits (and is locked anyway)."""
+        return mode == "paper" and not self.cfg.get("paper_day_limits", False)
+
     def _loss_stops(self, b: dict) -> bool:
         """Antony (22 Dec): paper is the analysis phase, so a paper run keeps trading (and learning) after a bad day;
         each trade's own stop and early exits still apply. Real runs always stop at their max loss."""
-        return b.get("mode") == "real" or bool(self.cfg.get("paper_day_loss_stop", False))
+        return not self._no_day_caps(b.get("mode")) and (b.get("mode") == "real" or bool(self.cfg.get("paper_day_loss_stop", False)))
 
     def _bot_stop(self, cat: str, b: dict, why: str, exit_open: bool = True) -> None:
         b["on"], b["status"], b["stopped"] = False, f"stopped: {why}", now_ist().strftime("%H:%M:%S")
@@ -902,7 +916,7 @@ class TradeManager:
                 b["status"] = (f"in a trade ({st['entered']}/{b['max_trades']}), P&L {st['net']:+,.0f}" if st["open"]
                                else "waiting for the right entry on its pick")
                 continue
-            if st["entered"] >= b["max_trades"]:
+            if st["entered"] >= b["max_trades"] and not self._no_day_caps(b.get("mode")):
                 self._bot_stop(cat, b, f"all {b['max_trades']} trades done, P&L ₹{st['net']:+,.0f}"); continue
             if not self._exchange_open("MCX" if cat in ("commodities", "comopt") else "NSE"):
                 b["status"] = "market closed: waiting for it to open"; continue
@@ -916,11 +930,10 @@ class TradeManager:
                 continue
             row, why = pick
             o = row["order"]
-            left = b["max_loss"] + min(0.0, st["net"])                  # loss budget still unused
             units = (row.get("units") or o.get("lot") or 1) if o.get("kind") != "stock" else (row.get("qty") or 1)
             entry = row.get("entry") or row.get("price")
             stop_loss_rs = abs(entry - row["stop"]) * units if row.get("stop") else entry * units * 0.05
-            per_trade_cap = left / max(1, b["max_trades"] - st["entered"]) if b["max_trades"] - st["entered"] > 1 else left
+            per_trade_cap = self._risk_per_trade(b, st)
             max_loss_pct = max(1.0, min(self._bot_max_loss_pct(o.get("kind"), float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5))),
                                         per_trade_cap / (entry * units) * 100))
             req = {"mode": b["mode"], "side": o["side"], "key": row.get("key"), "order": o,
@@ -1431,9 +1444,8 @@ class TradeManager:
                     continue
                 n_sh = None
                 if o.get("kind") == "stock":
-                    left = b["max_loss"] + min(0.0, st["net"])
                     n_sh, size_why = self._stock_size(r, o.get("side") or r["action"], cash or 0,
-                                                      max_loss_rs=left / max(1, b["max_trades"] - st["entered"]),
+                                                      max_loss_rs=self._risk_per_trade(b, st),
                                                       fill_all=False)
                     if n_sh < 1:
                         b.setdefault("small", {})[o["token"]] = size_why
@@ -1972,7 +1984,7 @@ class TradeManager:
         if busy >= b["picks"]:
             b["status"] = f"{st['open']} open, {st['waiting']} waiting for entry · trades {st['entered']}/{b['max_trades']} · P&L {st['net']:+,.0f}"
             return
-        if st["entered"] + st["waiting"] >= b["max_trades"]:
+        if st["entered"] + st["waiting"] >= b["max_trades"] and not self._no_day_caps(b.get("mode")):
             if not busy:
                 self._bot_stop("best", b, f"all {b['max_trades']} trades done, P&L ₹{st['net']:+,.0f}")
             return
@@ -2235,7 +2247,8 @@ class TradeManager:
         if str(t["created"])[:10] != now.strftime("%Y-%m-%d") or now.time() >= close_at:
             t["state"] = "EXPIRED"; self._note(t, "Auto order expired at the end of the day without entering"); return
         r = self.rules()
-        if self.target_hit(t["mode"]) or (r["max_trades_per_day"] and self.trades_today(t["mode"]) >= r["max_trades_per_day"]):
+        if self.target_hit(t["mode"]) or (r["max_trades_per_day"] and not self._no_day_caps(t["mode"])
+                                          and self.trades_today(t["mode"]) >= r["max_trades_per_day"]):
             t["state"] = "CANCELLED"; self._note(t, "Auto order cancelled: day rule reached (profit target or max trades)"); return
         if not self._exchange_open(t["exchange"]):
             t["watch"] = {"status": "waiting for the market to open", "reasons": []}; return
@@ -3302,7 +3315,7 @@ class TradeManager:
         w_max = float(self.cfg.get("lesson_max_win_pct", 25))
         out = {}
         for g, st in self.tdb.tag_stats().items():
-            if g.startswith(("bet on a fall (", "bet on a rise (", "entry ", "confidence ", "bet with the")):
+            if g.startswith(("bet on a fall (", "bet on a rise (", "entry ", "confidence ", "bet with the", "2+ losing")):
                 continue    # direction, time of day and confidence have their own settings; they go to the AI as data
             if st["n"] >= n_min and st["win_pct"] <= w_max and st["net"] < 0:
                 out[g] = f"lost {st['n'] - st['wins']} of {st['n']}, net ₹{st['net']:,}"
