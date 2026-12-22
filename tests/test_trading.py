@@ -1498,3 +1498,18 @@ def test_option_iv_check_makes_no_angel_calls(tmp_path, monkeypatch):
     row = {"u_ex": "NSE", "u_token": "99", "price": 1000.0, "key": "ABC", "category": "stock"}
     tm._option_overpriced("ABC29DEC261000CE", 20.0, row)
     tm.snapshot()
+
+
+def test_missed_square_off_closes_overnight_paper_trade(tmp_path, monkeypatch):
+    # 21 Dec: the Mac slept through 3:15 PM; three intraday paper trades stayed open overnight
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "target": 150, "stop": 50,
+                  "max_loss_pct": 50, "signal": {"action": "BUY", "score": 0.4, "confidence": 60}})
+    assert t["state"] == "OPEN"
+    b.price = 101.0
+    tm.tick()                                          # app still sees prices on the 7th
+    monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 8, 9, 10, tzinfo=M.IST))
+    monkeypatch.setattr(tm, "_exchange_open", lambda ex: False)
+    tm.tick()
+    assert t["state"] == "CLOSED" and "missed" in t["exit_reason"], t["log"][-3:]
+    assert t["closed"] == "2026-12-07 15:15:00" and t["exit_price"] == 101.0

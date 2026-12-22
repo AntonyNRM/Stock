@@ -2772,6 +2772,43 @@ class TradeManager:
     def _order(self, oid: str | None) -> dict:
         return (getattr(self, "orders", {}) or {}).get(str(oid), {}) if oid else {}
 
+    def _missed_square_off(self, t: dict) -> bool:
+        """Close a paper intraday trade still open after its day's square-off time (15:15 NSE/BSE, 23:15 MCX)."""
+        try:
+            day = datetime.strptime(str(t.get("created"))[:10], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return False
+        hh, mm = (23, 15) if t["exchange"] == "MCX" else (15, 15)
+        deadline = datetime(day.year, day.month, day.day, hh, mm, tzinfo=IST)
+        now = now_ist()
+        if now < deadline + timedelta(minutes=5):
+            return False
+        if day == now.date() and self._exchange_open(t["exchange"]):
+            return False                                   # still trading today: the normal square-off handles it
+        when = deadline.strftime("%Y-%m-%d %H:%M:%S")
+        px, src = None, None
+        if not t.get("sq_tried"):
+            t["sq_tried"] = True
+            c = self.get_client()
+            if c is not None and hasattr(c, "candles"):
+                try:
+                    got = self._angel_price_at(c, t, when)
+                    if got:
+                        px, src = got[0], f"Angel 1-min close {got[1]} on {day}"
+                except Exception as e:
+                    self.log(f"Missed square-off price for {t['symbol']}: {e}")
+        if px is None:
+            px, src = t.get("ltp") or t.get("entry_price"), "last price the app saw"
+        if not px:
+            return False
+        self.log(f"MISSED SQUARE-OFF: {t['symbol']} was still open after {hh}:{mm:02d} on {day} "
+                 f"(app stopped or Mac asleep); closing at {px} ({src})")
+        self.dlog.write("EXIT", f"missed square-off: {t['symbol']} closed at {px} ({src})", t)
+        self._close(t, px, f"intraday square-off at {hh}:{mm:02d} on {day} (missed: app stopped or Mac asleep; priced at {src})")
+        t["closed"] = when
+        t["exit_quote"] = {"price": px, "source": src, "quoted_at": when}
+        return True
+
     def _tick_trade(self, t: dict, prices: dict) -> None:
         k = f'{t["exchange"]}:{t["token"]}'
         ltp = prices.get(k, prices.get(t["token"]))
@@ -2791,6 +2828,13 @@ class TradeManager:
             t["ltp_ts"] = time.time()
         ltp = t.get("ltp")
         sgn = self._sign(t)
+
+        # 0) missed square-off: the app was stopped / the Mac slept through 3:15 PM (21 Dec: three paper trades
+        #    stayed open overnight and logged 200 exit decisions while NSE was closed). The broker squares off
+        #    intraday positions itself, so paper closes them at Angel's price at that day's square-off time.
+        if t["state"] in ("OPEN", "EXITING") and t["mode"] == "paper" and (t.get("product") or "INTRADAY") == "INTRADAY":
+            if self._missed_square_off(t):
+                return
 
         if t["state"] == "ARMED":
             self._tick_armed(t, ltp)
