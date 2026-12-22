@@ -921,7 +921,8 @@ class TradeManager:
             entry = row.get("entry") or row.get("price")
             stop_loss_rs = abs(entry - row["stop"]) * units if row.get("stop") else entry * units * 0.05
             per_trade_cap = left / max(1, b["max_trades"] - st["entered"]) if b["max_trades"] - st["entered"] > 1 else left
-            max_loss_pct = max(1.0, min(float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5)), per_trade_cap / (entry * units) * 100))
+            max_loss_pct = max(1.0, min(self._bot_max_loss_pct(o.get("kind"), float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5))),
+                                        per_trade_cap / (entry * units) * 100))
             req = {"mode": b["mode"], "side": o["side"], "key": row.get("key"), "order": o,
                    "lots": row.get("qty") if o.get("kind") == "stock" else 1,
                    "qty": row.get("qty") if o.get("kind") == "stock" else 1, "entry_mode": "auto",
@@ -2076,7 +2077,7 @@ class TradeManager:
                 whys.append(self._miss(p, last_bad))
                 continue
             row, o = p["row"], p["row"]["order"]
-            max_loss_pct = float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5))
+            max_loss_pct = self._bot_max_loss_pct(o.get("kind"), float(DEFAULT_MAX_LOSS.get(o.get("kind"), 5)))
             req = {"mode": b["mode"], "side": o["side"], "key": row.get("key"), "order": o, "lots": n, "qty": n,
                    "entry_mode": "auto", "target": row.get("target"), "stop": row.get("stop"), "max_loss_pct": max_loss_pct,
                    "product": "INTRADAY", "auto_target": True, "smart_stop": True, "exit_on_bad_news": True,
@@ -3469,10 +3470,23 @@ class TradeManager:
                     or t.get("stop_mode") == "claude"
                     or any(str(x.get("msg", "")).startswith("Placed by ") for x in t.get("log") or []))
 
+    def _bot_max_loss_pct(self, kind: str | None, default: float) -> float:
+        """22 Dec replay: option buys lost 17-26% before any exit; a tighter cap (bot_option_max_loss_pct, 0 = off)."""
+        cap = float(self.cfg.get("bot_option_max_loss_pct", 0) or 0)
+        return min(default, cap) if cap and kind == "option_buy" else default
+
+    def _quick_profit(self, t: dict) -> str | None:
+        """Antony's way (22 Dec): take ₹2,000-3,000 and move on. bot_option_take_profit_inr (0 = off)."""
+        tp = float(self.cfg.get("bot_option_take_profit_inr", 0) or 0)
+        net = t.get("net_pnl")
+        if not tp or t.get("kind") != "option_buy" or not self._automated(t) or net is None or net < tp:
+            return None
+        return f"quick profit: net ₹{net:,.0f} after charges reached ₹{tp:,.0f} (take it and look for the next trade)"
+
     def _book_profit(self, t: dict) -> str | None:
         if t.get("scalp"):
             return None
-        return self._profit_lock(t) or self._book_profit_rule(t)
+        return self._quick_profit(t) or self._profit_lock(t) or self._book_profit_rule(t)
 
     # Default "decent profit" levels (P&L % of the money in the trade) until enough trades are recorded.
     # 7-22 Dec (64 paper trades): no option that reached +5% ended in a loss, but winners gave back 9-18 points

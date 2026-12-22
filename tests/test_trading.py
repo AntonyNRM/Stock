@@ -1658,3 +1658,13 @@ def test_day22_rules(tmp_path, monkeypatch):
     assert tm._day22_rules({"entry": 20}, call, "paper") is None
     tm.state["trades"].append({"mode": "paper", "bot": "best:x", "opened_ts": time.time() - 120})
     assert "one new entry per 10" in tm._day22_rules({"entry": 20}, call, "paper")
+
+
+def test_quick_profit_and_option_loss_cap(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    assert tm._bot_max_loss_pct("option_buy", 30) == 30
+    tm.cfg.update(bot_option_max_loss_pct=8, bot_option_take_profit_inr=2500)
+    assert tm._bot_max_loss_pct("option_buy", 30) == 8 and tm._bot_max_loss_pct("stock", 5) == 5
+    t = {"kind": "option_buy", "bot": "best:x", "net_pnl": 2600}
+    assert "quick profit" in tm._quick_profit(t)
+    assert tm._quick_profit(dict(t, net_pnl=1900)) is None

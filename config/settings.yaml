@@ -38,6 +38,8 @@ trading:
   bot_min_option_premium: 5    # no automatic option buys under this premium (₹)
   bot_min_liquidity: 80         # no automatic option buys with order-book liquidity under this score
   bot_entry_gap_min: 10         # minutes between two automatic entries
+  bot_option_take_profit_inr: 0   # automatic option buys exit once net profit after charges reaches this (0 = off)
+  bot_option_max_loss_pct: 0      # automatic option buys: max loss % per trade (0 = default 30%)
   lesson_gate: true            # skip Auto picks whose set-up keeps losing (see Logs: "lesson from past losses")
   lesson_min_trades: 6         # a set-up needs this many past automatic trades before it can block picks
   lesson_max_win_pct: 25       # ... and to have won this % or less with a net loss
