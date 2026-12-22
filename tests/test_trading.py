@@ -843,6 +843,7 @@ def test_profit_booked_at_4000_when_chance_is_low(tmp_path, monkeypatch):
 
 def test_profit_held_when_chance_high_then_protected(tmp_path, monkeypatch):
     tm, b = make(tmp_path, monkeypatch)
+    tm.cfg["profit_ladder"] = False                        # tests the older rule on its own
     t = _auto_trade(tm)
     monkeypatch.setattr(M.estimate, "open_trade", _est(75))
     b.price = 109; tm.tick()
@@ -1544,6 +1545,7 @@ def test_unfilled_bot_entry_cancels_after_10_min(tmp_path, monkeypatch):
 def test_profit_lock_keeps_most_of_a_good_option_run(tmp_path, monkeypatch):
     # 22 Dec (Antony): take a decent profit by %, not a fixed ₹4,000; DRREDDY ran to +28% and closed at +10%
     tm, b = make(tmp_path, monkeypatch)
+    tm.cfg["profit_ladder"] = False                        # tests the older rule on its own
     o = dict(ORDER, kind="option_buy", symbol="DRREDDY29DEC261320PE", lot=625)
     tm.state.setdefault("rules", {})["book_profit_inr"] = 1_000_000      # Antony's ₹10 lakh booking level
     t = tm.place({"mode": "paper", "side": "BUY", "order": o, "qty": 1, "target": 150, "stop": 60,
@@ -1668,3 +1670,18 @@ def test_quick_profit_and_option_loss_cap(tmp_path, monkeypatch):
     t = {"kind": "option_buy", "bot": "best:x", "net_pnl": 2600}
     assert "quick profit" in tm._quick_profit(t)
     assert tm._quick_profit(dict(t, net_pnl=1900)) is None
+
+
+def test_stepping_stop_in_rupees(tmp_path, monkeypatch):
+    # Antony 22 Dec: best ₹2,000 keeps ₹1,500; ₹4,000 keeps ₹3,000; ₹5,000 keeps ₹4,000; then ₹1,000 behind
+    tm, b = make(tmp_path, monkeypatch)
+    t = {"bot": "best:x", "kind": "option_buy"}
+    assert tm._ladder_keep(t, 1200) is None
+    assert tm._ladder_keep(t, 1600) == 1000 and tm._ladder_keep(t, 2000) == 1500 and tm._ladder_keep(t, 3500) == 2250
+    assert tm._ladder_keep(t, 4200) == 3000 and tm._ladder_keep(t, 5000) == 4000 and tm._ladder_keep(t, 7300) == 6300
+    assert tm._ladder_keep({"kind": "option_buy"}, 5000) is None             # hand trades: your own exits
+    t.update(peak_net=4200, net_pnl=2900)
+    assert "stepping stop" in tm._ladder_exit(t)
+    q = {"entry_price": 100.0, "qty": 100, "side": "BUY", "kind": "option_buy", "max_loss_pct": 8, "bot": "best:x",
+         "charges": {"total": 100}, "peak_net": 3500}
+    assert abs(tm._protect_levels(q) - (100 + (2250 + 100) / 100)) < 1e-6

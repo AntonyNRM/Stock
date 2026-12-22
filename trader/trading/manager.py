@@ -3146,6 +3146,7 @@ class TradeManager:
         below = t.get("soft_stop") and ((ltp < t["soft_stop"]) if sgn > 0 else (ltp > t["soft_stop"]))
         if not below:
             t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]
+                          + ([t["ladder_why"]] if t.get("ladder_why") else [])
                           + ([t["lock_why"]] if t.get("lock_why") else [])
                           + ([t["book_why"]] if t.get("book_why") else [])
                           + ([t["liq_why"]] if t.get("liq_why") else [])
@@ -3475,6 +3476,36 @@ class TradeManager:
         cap = float(self.cfg.get("bot_option_max_loss_pct", 0) or 0)
         return min(default, cap) if cap and kind == "option_buy" else default
 
+    LADDER = [(1500, 1000), (2000, 1500), (3000, 2250), (4000, 3000), (5000, 4000)]
+
+    def _ladder_keep(self, t: dict, peak_net: float | None = None) -> float | None:
+        """Antony (22 Dec): a stepping stop in rupees after charges that only moves up. Best ₹2,000 keeps ₹1,500,
+        ₹4,000 keeps ₹3,000, ₹5,000 keeps ₹4,000, then it stays ₹1,000 behind the best. No fixed exit: it runs on."""
+        if not self.cfg.get("profit_ladder", True) or not self._automated(t) or t.get("scalp"):
+            return None
+        pk = float(peak_net if peak_net is not None else (t.get("peak_net") or 0))
+        steps = [tuple(x) for x in (self.cfg.get("profit_ladder_steps") or self.LADDER)]
+        trail = float(self.cfg.get("profit_ladder_trail_inr", 1000))
+        keep = None
+        for th, k in steps:
+            if pk >= th:
+                keep = float(k)
+        if steps and pk >= steps[-1][0]:
+            keep = max(keep or 0, pk - trail)
+        return keep
+
+    def _ladder_exit(self, t: dict) -> str | None:
+        """Exit check behind the stepping stop (the protective stop normally fires first)."""
+        net = t.get("net_pnl")
+        k = self._ladder_keep(t)
+        if k is None or net is None:
+            t.pop("ladder_why", None)
+            return None
+        t["ladder_why"] = f"Stepping stop: best ₹{float(t.get('peak_net') or 0):,.0f} net, keeps at least ₹{k:,.0f}."
+        if net <= k:
+            return f"stepping stop: best ₹{float(t.get('peak_net') or 0):,.0f} net, fell to ₹{net:,.0f}; kept the ₹{k:,.0f} step"
+        return None
+
     def _quick_profit(self, t: dict) -> str | None:
         """Antony's way (22 Dec): take ₹2,000-3,000 and move on. bot_option_take_profit_inr (0 = off)."""
         tp = float(self.cfg.get("bot_option_take_profit_inr", 0) or 0)
@@ -3486,7 +3517,7 @@ class TradeManager:
     def _book_profit(self, t: dict) -> str | None:
         if t.get("scalp"):
             return None
-        return self._quick_profit(t) or self._profit_lock(t) or self._book_profit_rule(t)
+        return self._quick_profit(t) or self._ladder_exit(t) or self._profit_lock(t) or self._book_profit_rule(t)
 
     # Default "decent profit" levels (P&L % of the money in the trade) until enough trades are recorded.
     # 7-22 Dec (64 paper trades): no option that reached +5% ended in a loss, but winners gave back 9-18 points
@@ -3710,6 +3741,9 @@ class TradeManager:
             lvls.append(e + sg * (floor + ch) / q)
         if peak_net >= 1000:
             lvls.append(e + sg * (0.5 * (peak_net + ch)) / q)
+        k = self._ladder_keep(t, peak_net)
+        if k is not None:                                                # Antony's stepping stop (₹ kept after charges)
+            lvls.append(e + sg * (k + ch) / q)
         if t.get("lock_floor_pct"):                                      # profit lock: stop sits at the lock floor
             lvls.append(e * (1 + sg * float(t["lock_floor_pct"]) / 100))
         best = max(lvls) if sg > 0 else min(lvls)
