@@ -1641,3 +1641,20 @@ def test_loose_json_repairs_cut_off_answers():
     assert loose_json('{"decision": "EXIT", "reason": "price fell') == {"decision": "EXIT", "reason": "price fell"}
     assert loose_json('Sure: {"a": [1, 2,], "b": {"c": 3') == {"a": [1, 2], "b": {"c": 3}}
     assert loose_json('{"a": 1}') == {"a": 1}
+
+
+def test_day22_rules(tmp_path, monkeypatch):
+    import time
+    tm, b = make(tmp_path, monkeypatch)
+    o = {"kind": "option_buy", "symbol": "TMPV29DEC26245PE", "side": "BUY", "exchange": "NFO", "token": "9"}
+    assert tm._day22_rules({"entry": 2.5}, o, "paper") is None          # off by default
+    tm.cfg.update(bot_min_option_premium=5, bot_bounce_block_pct=0.3, bot_entry_gap_min=10)
+    assert "under ₹5" in tm._day22_rules({"entry": 2.5}, o, "paper")
+    t0 = time.time() - 1800
+    for i, px in enumerate([25300, 25250, 25260, 25290, 25330]):
+        tm.paths.note("NSE:99926000", px, ts=t0 + i * 450)
+    assert "bounced" in tm._day22_rules({"entry": 20}, o, "paper")
+    call = dict(o, symbol="TMPV29DEC26245CE")
+    assert tm._day22_rules({"entry": 20}, call, "paper") is None
+    tm.state["trades"].append({"mode": "paper", "bot": "best:x", "opened_ts": time.time() - 120})
+    assert "one new entry per 10" in tm._day22_rules({"entry": 20}, call, "paper")

@@ -34,6 +34,10 @@ trading:
     MCX: 1.5                  # commodity options normally run 1.2-1.4x
   bot_pending_cancel_min: 10   # an Auto buy / Auto Trade limit order not filled in 10 min is cancelled (frees its slot)
   paper_day_loss_stop: false   # 22 Dec (Antony): paper Auto buy / Auto Trade keep trading after a bad day (analysis phase); real always stops
+  bot_bounce_block_pct: 0.3      # 22 Dec rules, Antony chose them (0 = off): no puts once Nifty bounced this % off its low and is rising (calls likewise)
+  bot_min_option_premium: 5    # no automatic option buys under this premium (₹)
+  bot_min_liquidity: 80         # no automatic option buys with order-book liquidity under this score
+  bot_entry_gap_min: 10         # minutes between two automatic entries
   lesson_gate: true            # skip Auto picks whose set-up keeps losing (see Logs: "lesson from past losses")
   lesson_min_trades: 6         # a set-up needs this many past automatic trades before it can block picks
   lesson_max_win_pct: 25       # ... and to have won this % or less with a net loss
