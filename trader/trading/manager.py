@@ -3258,6 +3258,7 @@ class TradeManager:
             t["lock_noted"] = True
             self._note(t, f"Decent profit reached: +{peak:.1f}% (lock level +{lvl}%, {how}). "
                           f"Now keeps at least +{floor:.1f}%.")
+        t["lock_floor_pct"] = round(floor, 2)        # the protective stop moves up to this too (22 Dec: TMPV kept +3.3%, not +7.3%)
         t["lock_why"] = f"Profit locked: best +{peak:.1f}%, exits below +{floor:.1f}% (keeps {int(keep * 100)}% of the best)."
         if pnl <= floor and net > 0:
             return (f"profit locked: best +{peak:.1f}%, fell back to {pnl:+.1f}% (floor +{floor:.1f}%, lock level +{lvl}% from {how}). "
@@ -3431,6 +3432,8 @@ class TradeManager:
             lvls.append(e + sg * (floor + ch) / q)
         if peak_net >= 1000:
             lvls.append(e + sg * (0.5 * (peak_net + ch)) / q)
+        if t.get("lock_floor_pct"):                                      # profit lock: stop sits at the lock floor
+            lvls.append(e * (1 + sg * float(t["lock_floor_pct"]) / 100))
         best = max(lvls) if sg > 0 else min(lvls)
         old = t.get("sl_trigger")
         if old is not None:

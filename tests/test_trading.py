@@ -1562,3 +1562,11 @@ def test_trade_db_records_closed_trades_and_learns_runs(tmp_path):
                    "peak_pct": pk, "pnl_pct": pk / 2, "net_pnl": 100, "bot": "best:x", "created": "2026-12-22 12:00:00"})
     st = db.run_stats(max_age=0)["option_buy"]
     assert st["n"] == 10 and st["runners"] == 8 and st["runner_med"] == 16
+
+
+def test_profit_lock_moves_protective_stop_to_floor(tmp_path, monkeypatch):
+    # 22 Dec: TMPV lock said "keeps +7.3%" but the protective stop stayed at break-even (+3.3%)
+    tm, b = make(tmp_path, monkeypatch)
+    t = {"entry_price": 100.0, "qty": 1000, "side": "BUY", "kind": "option_buy", "max_loss_pct": 30,
+         "charges": {"total": 50}, "peak_net": 12000, "lock_floor_pct": 7.3}
+    assert abs(tm._protect_levels(t) - 107.3) < 1e-6
