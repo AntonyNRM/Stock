@@ -9,6 +9,11 @@ LABEL="com.stocksignals.dashboard"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 [ -d .venv ] || python3 -m venv .venv
 
+if [ "$1" != "--here" ] && systemctl --user cat stock-dashboard >/dev/null 2>&1; then      # Linux, set up with --autostart
+  systemctl --user start stock-dashboard
+  echo "Dashboard started. Open http://localhost:8000 (first scan takes 2-5 minutes)."
+  exit 0
+fi
 if [ "$1" == "--here" ] || [ "$(uname)" != "Darwin" ]; then
   [ "$1" == "--here" ] && shift
   .venv/bin/pip install -q -r requirements.txt

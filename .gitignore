@@ -4,6 +4,8 @@
 
 # runtime data and logs
 /data/
+/data-before-restore-*/
+/.restore-*/
 /logs/
 
 # python

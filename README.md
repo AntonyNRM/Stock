@@ -39,6 +39,30 @@ Automated, news-aware intraday trading. **Paper mode only for now** (no real ord
    - `ANGEL_TOTP_SECRET` – the text secret shown when you enable TOTP (not the 6-digit code)
    - `ANGEL_PUBLIC_IP` – the same IP you entered as Primary Static IP on the app
 
+## Set up on another Mac, Linux or Windows computer
+
+1. Install Python 3.10+, git and GitHub's tool `gh` (https://cli.github.com). On Windows tick "Add Python to PATH".
+2. Sign in to GitHub once: `gh auth login`
+3. Download the code: `gh repo clone AntonyNRM/Stock -- -b claude/project-thread-ilhjh1`, then `cd Stock`
+4. Run the setup: `./setup.sh` (Windows: `setup.bat`). It installs the packages, restores the newest data backup,
+   downloads the local AI models and builds your trader model again. Options: `--no-ai`, `--no-restore`, `--autostart`.
+5. Fill in your keys in `.env`. They are never in the backup, so keep them in a password manager.
+6. If the internet connection is different, register its IP address on your SmartAPI app.
+7. Start: `./start.sh` (Windows: `start.bat`), then open http://localhost:8000
+
+Run Auto buy on ONE computer at a time. Updates: `./update.sh` (Windows: `update.bat`).
+
+## Backup and restore
+
+1. `./backup.sh` (Windows: `backup.bat`) saves trades, decisions, lessons, news archive and the database to this repository,
+   as files on the "Data backup" release. It refuses to upload while the repository is public. After the first one,
+   the dashboard repeats it every day at 23:50 IST and the newest 14 are kept.
+2. `./backup.sh list` shows them. `./backup.sh restore` brings the newest back (run `./stop.sh` first); the files it
+   replaces are kept in `data-before-restore-...`.
+3. `./backup.sh file FOLDER` writes the backup to a USB disk or cloud folder instead.
+4. Not included: `.env`, the price cache and the AI model files, which are downloaded or built again.
+5. Never make the repository public again while it holds backups: they would become public too.
+
 ## Live dashboard (runs continuously)
 
 1. Start it:  `./start.sh`  then open **http://localhost:8000**

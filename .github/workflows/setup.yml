@@ -1,0 +1,58 @@
+# Proves that a new Mac, Linux or Windows computer can be set up, restored and started. Runs only when those files change.
+name: New computer setup
+on:
+  pull_request:
+    paths: [setup.*, start.*, backup.*, update.*, requirements*.txt, scripts/setup_computer.py, scripts/backup.py,
+            scripts/get_code.sh, trader/backup.py, tests/test_backup.py, .github/workflows/setup.yml]
+permissions:
+  contents: read
+jobs:
+  setup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up (Mac, Linux)
+        if: runner.os != 'Windows'
+        run: ./setup.sh --no-ai --no-restore
+      - name: Set up (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call setup.bat --no-ai --no-restore
+      - name: Tests
+        run: |
+          PY=.venv/bin/python; [ -x "$PY" ] || PY=.venv/Scripts/python
+          PYTHONUTF8=1 $PY -m pytest -q
+      - name: Back up, lose the data, restore
+        run: |
+          mkdir -p data/trades data/news_archive
+          echo '{"trades": []}' > data/trades/trades.json
+          echo '{"id": "a1", "title": "₹ test", "published": "2026-12-22T10:00:00+05:30"}' > data/news_archive/2026-12.jsonl
+          run() { if [ "$RUNNER_OS" = Windows ]; then ./backup.bat "$@"; else ./backup.sh "$@"; fi; }
+          run file out
+          rm -rf data
+          run restore out/*.tar.gz
+          grep -q trades data/trades/trades.json && grep -q '₹ test' data/news_archive/2026-12.jsonl
+      - name: Start the dashboard
+        run: |
+          PY=.venv/bin/python; [ -x "$PY" ] || PY=.venv/Scripts/python
+          PYTHONUTF8=1 $PY scripts/serve.py --offline > serve.txt 2>&1 &
+          for i in $(seq 1 30); do curl -sf -o page.html http://localhost:8000 && break; sleep 2; done
+          test -s page.html || { cat serve.txt; exit 1; }
+      - name: Local AI models (Linux only, large download)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ./setup.sh --no-restore | tee setup.txt
+          grep -q 'Local AI: OK' setup.txt
+          ollama list | grep trader-gemma3
