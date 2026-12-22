@@ -167,6 +167,17 @@ class TradeManager:
         self.dlog.prune()
         self.lock = threading.RLock()
         self.state = self._load()
+        # trade history database (data/market.db): every closed trade + each open trade's price path
+        try:
+            from trader.trading.tradedb import TradeDB
+            dbp = (settings.get("database") or {}).get("path")
+            root = Path(__file__).resolve().parents[2]
+            path = (root / dbp) if dbp else (self.dir.parent / "market.db" if self.dir.name == "trades" else self.dir / "market.db")
+            self.tdb = TradeDB(path)
+            self.tdb.backfill(self.state.get("trades") or [])
+        except Exception as e:                          # the database is a record, never a reason to stop trading
+            self.tdb = None
+            log(f"Trade database unavailable: {e}")
         self.funds_cache: tuple[float, dict] = (0.0, {})
         self.market_change: float | None = None
         self.vix: float | None = None
@@ -2613,6 +2624,8 @@ class TradeManager:
         self._note(t, f"Closed @ {price:.2f} ({reason}). P&L ₹{t['pnl']:,.2f} ({t['pnl_pct']:+.2f}%), "
                       f"charges ₹{(t.get('charges') or {}).get('total', 0):,.2f}, net ₹{t.get('net_pnl', t['pnl']):,.2f}")
         self._journal(t)
+        if getattr(self, "tdb", None):
+            self.tdb.closed(t)
 
     def _journal(self, t: dict) -> None:
         if self.journal.exists():
@@ -2807,6 +2820,8 @@ class TradeManager:
         self._close(t, px, f"intraday square-off at {hh}:{mm:02d} on {day} (missed: app stopped or Mac asleep; priced at {src})")
         t["closed"] = when
         t["exit_quote"] = {"price": px, "source": src, "quoted_at": when}
+        if getattr(self, "tdb", None):
+            self.tdb.closed(t)
         return True
 
     def _tick_trade(self, t: dict, prices: dict) -> None:
@@ -2936,6 +2951,8 @@ class TradeManager:
         t["pnl"], t["pnl_pct"] = self._pnl(t, ltp)
         self._costs(t, ltp)
         t["peak_pct"] = max(t.get("peak_pct", 0), t["pnl_pct"])
+        if getattr(self, "tdb", None):
+            self.tdb.mark(t)
         self._estimate(t)
         if t.get("sl_state") is None and not t.get("protect_tried") and self._protected(t):
             t["protect_tried"] = True                # trades opened before the 22 Dec fix had no protective stop
@@ -3107,6 +3124,7 @@ class TradeManager:
         below = t.get("soft_stop") and ((ltp < t["soft_stop"]) if sgn > 0 else (ltp > t["soft_stop"]))
         if not below:
             t["watch"] = {"status": "OK", "reasons": [f"P&L {t['pnl_pct']:+.2f}%. Max loss allowed {t['max_loss_pct']}%."]
+                          + ([t["lock_why"]] if t.get("lock_why") else [])
                           + ([t["book_why"]] if t.get("book_why") else [])
                           + ([t["liq_why"]] if t.get("liq_why") else [])
                           + ([f"Protective stop at {t['sl_trigger']} ({'resting order at Angel One' if t.get('sl_order_id') else 'paper'}): "
@@ -3194,7 +3212,57 @@ class TradeManager:
     def _book_profit(self, t: dict) -> str | None:
         if t.get("scalp"):
             return None
-        return self._book_profit_rule(t)
+        return self._profit_lock(t) or self._book_profit_rule(t)
+
+    # Default "decent profit" levels (P&L % of the money in the trade) until enough trades are recorded.
+    # 7-22 Dec (64 paper trades): no option that reached +5% ended in a loss, but winners gave back 9-18 points
+    # (DRREDDY +28% -> +10%, SUNPHARMA +31% -> +15%); stocks rarely move more than 1% intraday.
+    LOCK_DEFAULT = {"option_buy": 10.0, "stock": 0.5, "future": 0.5, "option_sell": 12.0}
+    LOCK_BOUNDS = {"option_buy": (6.0, 25.0), "stock": (0.4, 2.0), "future": (0.3, 1.5), "option_sell": (8.0, 30.0)}
+
+    def _lock_level(self, t: dict) -> tuple[float, str]:
+        """P&L % at which a trade counts as 'in decent profit', learned from past trades of the same kind
+        (median best % they reached, from data/market.db), bounded; thin contracts lock in at 60% of it."""
+        kind = t.get("kind") or "stock"
+        lvl, how = self.LOCK_DEFAULT.get(kind, 1.0), "default"
+        st = (self.tdb.run_stats() if getattr(self, "tdb", None) else {}).get(kind) or {}
+        if st.get("runners", 0) >= int(self.cfg.get("profit_lock_min_trades", 8)) and st.get("runner_med", 0) > 0:
+            lo, hi = self.LOCK_BOUNDS.get(kind, (0.5, 30.0))
+            lvl = min(hi, max(lo, 0.6 * st["runner_med"]))
+            how = f"60% of the median best ({st['runner_med']:.1f}%) of {st['runners']} past {kind} trades that got going"
+        liq = (t.get("liquidity") or {}).get("score")
+        if liq is not None and liq < int(self.cfg.get("profit_lock_thin_score", 80)):
+            lvl, how = lvl * 0.6, how + f", thin contract (liquidity {liq}/100): earlier"
+        return round(lvl, 2), how
+
+    def _profit_lock(self, t: dict) -> str | None:
+        """Antony (22 Dec): don't wait for a fixed ₹ amount; once a trade is in decent profit (by %, from past
+        trades), keep most of it. After the lock level is reached the trade exits if it gives back more than
+        40% of its best % (25% for thin contracts), and never lets a locked profit turn into a loss."""
+        if not self.cfg.get("profit_lock", True) or not self._automated(t):
+            return None
+        pnl, peak, net = t.get("pnl_pct"), t.get("peak_pct") or 0, t.get("net_pnl")
+        if pnl is None or net is None:
+            return None
+        lvl, how = self._lock_level(t)
+        if peak < lvl:
+            t["lock_why"] = f"Profit lock at +{lvl}% ({how}); best so far {peak:+.1f}%."
+            return None
+        thin = "thin" in how
+        keep = float(self.cfg.get("profit_lock_keep_thin", 0.75) if thin else self.cfg.get("profit_lock_keep", 0.6))
+        floor = max(peak * keep, lvl * 0.5)
+        value = float(t.get("entry_price") or 0) * float(t.get("qty") or 0) * float(t.get("mult") or 1)
+        ch_pct = 100 * float((t.get("charges") or {}).get("total") or 0) / value if value else 0.0   # same basis as pnl_pct
+        floor = max(floor, ch_pct)                   # never let a locked profit become a loss after charges
+        if not t.get("lock_noted"):
+            t["lock_noted"] = True
+            self._note(t, f"Decent profit reached: +{peak:.1f}% (lock level +{lvl}%, {how}). "
+                          f"Now keeps at least +{floor:.1f}%.")
+        t["lock_why"] = f"Profit locked: best +{peak:.1f}%, exits below +{floor:.1f}% (keeps {int(keep * 100)}% of the best)."
+        if pnl <= floor and net > 0:
+            return (f"profit locked: best +{peak:.1f}%, fell back to {pnl:+.1f}% (floor +{floor:.1f}%, lock level +{lvl}% from {how}). "
+                    f"Took ₹{net:,.0f} net instead of giving it back")
+        return None
 
     def _book_profit_rule(self, t: dict) -> str | None:
         """Book about ₹4,000 net (after charges, before income tax) and look for the next trade.

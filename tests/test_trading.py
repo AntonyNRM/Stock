@@ -1536,3 +1536,29 @@ def test_unfilled_bot_entry_cancels_after_10_min(tmp_path, monkeypatch):
     monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 11, 11, tzinfo=M.IST))
     tm.tick()
     assert t["state"] == "CANCELLED"
+
+
+def test_profit_lock_keeps_most_of_a_good_option_run(tmp_path, monkeypatch):
+    # 22 Dec (Antony): take a decent profit by %, not a fixed ₹4,000; DRREDDY ran to +28% and closed at +10%
+    tm, b = make(tmp_path, monkeypatch)
+    o = dict(ORDER, kind="option_buy", symbol="DRREDDY29DEC261320PE", lot=625)
+    tm.state.setdefault("rules", {})["book_profit_inr"] = 1_000_000      # Antony's ₹10 lakh booking level
+    t = tm.place({"mode": "paper", "side": "BUY", "order": o, "qty": 1, "target": 150, "stop": 60,
+                  "max_loss_pct": 40, "bot": "best:x", "signal": {"action": "BUY", "score": 0.4, "confidence": 60}})
+    for px in (101, 110, 128):                         # runs to +28%
+        b.price = px
+        tm.tick()
+    assert t["state"] == "OPEN" and "Profit locked" in t.get("lock_why", ""), (t.get("exit_reason"), t["qty"], t["log"][-2:])
+    b.price = 116                                       # back to +16%: below 60% of the best (+16.8%)
+    tm.tick()
+    assert t["state"] == "CLOSED" and "profit locked" in t["exit_reason"] and t["net_pnl"] > 0
+
+
+def test_trade_db_records_closed_trades_and_learns_runs(tmp_path):
+    from trader.trading.tradedb import TradeDB
+    db = TradeDB(tmp_path / "m.db")
+    for i, pk in enumerate([28, 31, 16, 16, 9, 15, 15, 32, 2, 1]):
+        db.closed({"id": f"t{i}", "state": "CLOSED", "entry_price": 10, "exit_price": 11, "symbol": "X", "kind": "option_buy",
+                   "peak_pct": pk, "pnl_pct": pk / 2, "net_pnl": 100, "bot": "best:x", "created": "2026-12-22 12:00:00"})
+    st = db.run_stats(max_age=0)["option_buy"]
+    assert st["n"] == 10 and st["runners"] == 8 and st["runner_med"] == 16
