@@ -41,6 +41,7 @@ trading:
   bot_option_take_profit_inr: 0   # automatic option buys exit once net profit after charges reaches this (0 = off)
   bot_option_max_loss_pct: 8      # automatic option buys: max loss % per trade (0 = default 30%); 22 Dec replay: 8% cut the losses most
   profit_ladder: true             # Antony's stepping stop for automatic trades, in ₹ after charges, only moves up
+  profit_ladder_dynamic: true     # step follows live buyers vs sellers, volume pace, 3-min price direction, win chance; room = 1.5 normal swings
   profit_ladder_steps: [[1500, 1000], [2000, 1500], [3000, 2250], [4000, 3000], [5000, 4000]]   # [best ₹, keep ₹]
   profit_ladder_trail_inr: 1000   # above the last step: keep ₹1,000 behind the best
   lesson_gate: true            # skip Auto picks whose set-up keeps losing (see Logs: "lesson from past losses")

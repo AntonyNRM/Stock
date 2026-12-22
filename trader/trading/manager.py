@@ -2748,7 +2748,7 @@ class TradeManager:
                         hold = float(self.cfg.get("after_gap_hold_seconds", 120))
                         self.hold_entries_until = now_ + hold
                         for x in self.state["trades"]:        # price history from before the gap is not comparable
-                            x.pop("px_hist", None); x.pop("px", None)
+                            x.pop("px_hist", None); x.pop("px", None); x.pop("vol_hist", None)
                         self.dlog.write("FEED", f"No live prices for {gap:.0f}s (internet down or Mac asleep). Prices are back: "
                                                 f"no new auto entries for {hold:.0f}s while fresh data comes in", None,
                                         gap_s=round(gap), resumed=now_ist().strftime("%H:%M:%S"))
@@ -3478,30 +3478,115 @@ class TradeManager:
 
     LADDER = [(1500, 1000), (2000, 1500), (3000, 2250), (4000, 3000), (5000, 4000)]
 
-    def _ladder_keep(self, t: dict, peak_net: float | None = None) -> float | None:
-        """Antony (22 Dec): a stepping stop in rupees after charges that only moves up. Best ₹2,000 keeps ₹1,500,
-        ₹4,000 keeps ₹3,000, ₹5,000 keeps ₹4,000, then it stays ₹1,000 behind the best. No fixed exit: it runs on."""
-        if not self.cfg.get("profit_ladder", True) or not self._automated(t) or t.get("scalp"):
-            return None
-        pk = float(peak_net if peak_net is not None else (t.get("peak_net") or 0))
+    def _ladder_table(self, pk: float) -> float | None:
+        """The fixed steps (fallback when live order-book data is missing)."""
         steps = [tuple(x) for x in (self.cfg.get("profit_ladder_steps") or self.LADDER)]
-        trail = float(self.cfg.get("profit_ladder_trail_inr", 1000))
         keep = None
         for th, k in steps:
             if pk >= th:
                 keep = float(k)
         if steps and pk >= steps[-1][0]:
-            keep = max(keep or 0, pk - trail)
+            keep = max(keep or 0, pk - float(self.cfg.get("profit_ladder_trail_inr", 1000)))
         return keep
+
+    def _flow(self, t: dict) -> dict:
+        """Live reading of the contract, from the stream / quote cache only (no Angel call): buyers vs sellers
+        waiting in the best-5 book, volume pace over the last 3 minutes vs the 3 before, the price's own 3-minute
+        swing (noise) and its 3-minute direction, plus the live win chance and the signal confidence."""
+        bk = t.get("book") or {}
+        q = float(t.get("qty") or 0) * float(t.get("mult") or 1)
+        sg = 1 if t.get("side") == "BUY" else -1
+        out: dict = {}
+        bq, aq = float(bk.get("bid_qty") or 0), float(bk.get("ask_qty") or 0)
+        if bq + aq > 0:
+            out["buyers_pct"] = round(100 * bq / (bq + aq))
+            out["flow"] = (bq / (bq + aq)) if sg > 0 else (aq / (bq + aq))      # support for our side, 0..1
+        now = time.time()
+        vh = t.setdefault("vol_hist", [])
+        vol = bk.get("volume")
+        if vol and (not vh or now - vh[-1][0] >= 10):
+            vh.append([now, float(vol)])
+        while vh and now - vh[0][0] > 420:
+            vh.pop(0)
+        if len(vh) >= 3 and now - vh[0][0] >= 300:
+            mid = next((v for ts, v in vh if now - ts <= 180), None)
+            a, b = (mid or 0) - vh[0][1], vh[-1][1] - (mid or 0)
+            if mid and a > 0:
+                out["vol_pace"] = round(b / a, 2)                          # >1 = trading picking up
+        h = t.get("px_hist") or []
+        if len(h) >= 6 and q:
+            rngs = []
+            for k in range(len(h)):
+                w = [p for ts, p in h[k:] if ts - h[k][0] <= 180]
+                if len(w) >= 3:
+                    rngs.append(max(w) - min(w))
+            if rngs:
+                rngs.sort()
+                out["noise_rs"] = round(rngs[len(rngs) // 2] * q, 0)      # a normal 3-minute swing, in ₹
+            old = next((p for ts, p in h if now - ts <= 200), None)
+            if old:
+                out["mom_pct"] = round(sg * (h[-1][1] - old) / old * 100, 2)
+        if bk.get("bid") and bk.get("ask") and q:
+            out["spread_rs"] = round((float(bk["ask"]) - float(bk["bid"])) * q, 0)
+        wp = (t.get("est") or {}).get("win_prob")
+        if wp is not None:
+            out["win_prob"] = wp
+        conf = (t.get("signal") or {}).get("confidence")
+        if conf is not None:
+            out["conf"] = conf
+        return out
+
+    def _ladder_keep(self, t: dict, peak_net: float | None = None) -> float | None:
+        """Antony (22 Dec): a stepping stop in ₹ after charges that only moves up, and DYNAMIC: how much of the best
+        profit it keeps follows the live market. Strong (buyers outnumber sellers, volume picking up, price still
+        rising, good win chance) = more room so a normal swing doesn't shake the trade out; weak = tighter.
+        Never closer than 1.5 normal 3-minute swings plus the spread; never below 40% of the best; never moves down.
+        Falls back to the fixed table (₹2k keeps ₹1.5k, ₹4k keeps ₹3k, ...) when live data is missing."""
+        if not self.cfg.get("profit_ladder", True) or not self._automated(t) or t.get("scalp"):
+            return None
+        pk = float(peak_net if peak_net is not None else (t.get("peak_net") or 0))
+        prev = t.get("ladder_keep")
+        f = self._flow(t) if t.get("book") is not None or t.get("px_hist") else {}
+        noise = float(f.get("noise_rs") or 0) + float(f.get("spread_rs") or 0)
+        if not self.cfg.get("profit_ladder_dynamic", True) or "flow" not in f or "noise_rs" not in f:
+            keep, how = self._ladder_table(pk), "fixed steps (no live order-book reading yet)"
+        else:
+            start = min(max(1000.0, 2.5 * noise), 2500.0)
+            if pk < start:
+                keep, how = None, None
+                t["ladder_why"] = (f"Stepping stop starts at ₹{start:,.0f} best profit (2.5 normal swings of ₹{noise:,.0f}); "
+                                   f"best so far ₹{pk:,.0f}.")
+            else:
+                mom = f.get("mom_pct")
+                parts = {"buyers": (f["flow"], 0.4),
+                         "price": (0.5 if mom is None else min(1.0, max(0.0, 0.5 + mom / 4)), 0.3),
+                         "volume": (0.5 if f.get("vol_pace") is None else min(1.0, max(0.0, f["vol_pace"] / 2)), 0.15),
+                         # sure % / win chance did not predict wins in the reviews, so it counts least
+                         "odds": (0.5 if f.get("win_prob") is None else min(1.0, max(0.0, float(f["win_prob"]) / 100)), 0.15)}
+                st = sum(v * w for v, w in parts.values())
+                ratio = min(0.9, max(0.55, 0.75 - 0.3 * (st - 0.5) * 2))
+                keep = pk * ratio
+                keep = min(keep, pk - 1.5 * noise)                    # room for a normal swing
+                keep = max(keep, 0.4 * pk)
+                t["ladder_strength"] = round(st, 2)
+                how = (f"strength {st:.2f} → keeps {int(100 * keep / pk) if pk else 0}%: buyers {f.get('buyers_pct')}% of the book, "
+                       f"price {mom if mom is not None else '?'}% in 3 min, volume pace {f.get('vol_pace', '?')}x, "
+                       f"win chance {f.get('win_prob', '?')}%, normal swing ₹{noise:,.0f}")
+        if keep is None:
+            return prev
+        keep = max(keep, prev or 0)                                   # never moves down
+        t["ladder_keep"] = round(keep, 0)
+        t["ladder_how"] = how
+        return t["ladder_keep"]
 
     def _ladder_exit(self, t: dict) -> str | None:
         """Exit check behind the stepping stop (the protective stop normally fires first)."""
         net = t.get("net_pnl")
         k = self._ladder_keep(t)
         if k is None or net is None:
-            t.pop("ladder_why", None)
             return None
-        t["ladder_why"] = f"Stepping stop: best ₹{float(t.get('peak_net') or 0):,.0f} net, keeps at least ₹{k:,.0f}."
+        t["ladder_why"] = (f"Stepping stop: best ₹{float(t.get('peak_net') or 0):,.0f} net, keeps at least ₹{k:,.0f} "
+                           f"({t.get('ladder_how') or 'fixed steps'}).")
         if net <= k:
             return f"stepping stop: best ₹{float(t.get('peak_net') or 0):,.0f} net, fell to ₹{net:,.0f}; kept the ₹{k:,.0f} step"
         return None

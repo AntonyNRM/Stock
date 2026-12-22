@@ -50,6 +50,10 @@ class TradeDB:
         self.con = sqlite3.connect(self.path, check_same_thread=False)
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(trade_marks)")}
+        for c in ("bid_qty", "ask_qty", "volume", "oi", "keep", "strength"):      # 22 Dec: order-flow readings
+            if c not in cols:
+                self.con.execute(f"ALTER TABLE trade_marks ADD COLUMN {c} REAL")
         self._last_mark: dict[str, float] = {}
         self._stats: dict | None = None
         self._stats_at = 0.0
@@ -65,8 +69,11 @@ class TradeDB:
         bk = t.get("book") or {}
         try:
             with self.lock, self.con:
-                self.con.execute("INSERT OR REPLACE INTO trade_marks VALUES (?,?,?,?,?,?,?)",
-                                 (t["id"], now, t.get("ltp"), bk.get("bid"), bk.get("ask"), t.get("pnl_pct"), t.get("net_pnl")))
+                self.con.execute("INSERT OR REPLACE INTO trade_marks (trade_id, ts, ltp, bid, ask, pnl_pct, net, bid_qty, "
+                                 "ask_qty, volume, oi, keep, strength) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                 (t["id"], now, t.get("ltp"), bk.get("bid"), bk.get("ask"), t.get("pnl_pct"), t.get("net_pnl"),
+                                  bk.get("bid_qty"), bk.get("ask_qty"), bk.get("volume"), bk.get("oi"),
+                                  t.get("ladder_keep"), t.get("ladder_strength")))
         except sqlite3.Error:
             pass
 

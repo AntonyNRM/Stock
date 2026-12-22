@@ -1685,3 +1685,23 @@ def test_stepping_stop_in_rupees(tmp_path, monkeypatch):
     q = {"entry_price": 100.0, "qty": 100, "side": "BUY", "kind": "option_buy", "max_loss_pct": 8, "bot": "best:x",
          "charges": {"total": 100}, "peak_net": 3500}
     assert abs(tm._protect_levels(q) - (100 + (2250 + 100) / 100)) < 1e-6
+
+
+def test_dynamic_stepping_stop_gives_room_when_strong(tmp_path, monkeypatch):
+    # Antony 22 Dec: the step follows live buyers/sellers, volume, price direction and odds; never moves down
+    import time
+    tm, b = make(tmp_path, monkeypatch)
+    now = time.time()
+    path = [[now - 300 + 10 * i, 100 + i * 0.4] for i in range(31)]        # rising steadily, small swings
+    def trade(bid_qty, ask_qty, hist):
+        return {"bot": "best:x", "kind": "option_buy", "side": "BUY", "qty": 100, "mult": 1, "px_hist": [list(x) for x in hist],
+                "book": {"bid_qty": bid_qty, "ask_qty": ask_qty, "bid": 112, "ask": 112.1, "volume": 0},
+                "est": {"win_prob": 70}, "signal": {"confidence": 55}}
+    strong = trade(9000, 1000, path)
+    weak = trade(1000, 9000, [[ts, 112 - (p - 100)] for ts, p in path])     # sellers heavy, price falling
+    ks, kw = tm._ladder_keep(strong, 6000), tm._ladder_keep(weak, 6000)
+    assert ks is not None and kw is not None and ks < kw                     # strong = more room, weak = tighter
+    assert "buyers 90%" in strong["ladder_how"]
+    strong["book"]["bid_qty"], strong["book"]["ask_qty"] = 1000, 9000
+    assert tm._ladder_keep(strong, 6000) >= ks                               # never moves down
+    assert tm._ladder_keep(trade(9000, 1000, path), 300) is None             # too small to start
