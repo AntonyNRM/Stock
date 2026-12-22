@@ -510,7 +510,7 @@ def test_one_click_claude_buy_sets_its_own_plan(tmp_path, monkeypatch):
     b.price = 97.9                                       # Claude's own SL: exits at once, no second thoughts
     t["px"] = []
     tm.tick()
-    assert t["state"] == "CLOSED" and "stop-loss" in t["exit_reason"]
+    assert t["state"] == "CLOSED" and ("stop-loss" in t["exit_reason"] or "protective stop" in t["exit_reason"])  # 22 Dec: Claude-managed trades get the protective stop too
 
 
 def test_instant_exit_on_abnormal_spike(tmp_path, monkeypatch):
@@ -1513,3 +1513,15 @@ def test_missed_square_off_closes_overnight_paper_trade(tmp_path, monkeypatch):
     tm.tick()
     assert t["state"] == "CLOSED" and "missed" in t["exit_reason"], t["log"][-3:]
     assert t["closed"] == "2026-12-07 15:15:00" and t["exit_price"] == 101.0
+
+
+def test_claude_managed_trade_gets_trailing_protective_stop(tmp_path, monkeypatch):
+    # 22 Dec: BANKNIFTY PE (Claude exit on) was +₹2,185 at its peak but never got a break-even stop
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 1000, "target": 120, "stop": 90,
+                  "max_loss_pct": 30, "stop_mode": "claude", "ai_exit": True, "ai_manage": True, "bot": "best:x",
+                  "signal": {"action": "BUY", "score": 0.4, "confidence": 60}})
+    assert t["state"] == "OPEN" and t.get("sl_state") == "open"
+    b.price = 103.0
+    tm.tick()
+    assert t["sl_trigger"] > t["entry_price"]          # moved to break-even (+ charges) or better

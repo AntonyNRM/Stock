@@ -2927,6 +2927,9 @@ class TradeManager:
         self._costs(t, ltp)
         t["peak_pct"] = max(t.get("peak_pct", 0), t["pnl_pct"])
         self._estimate(t)
+        if t.get("sl_state") is None and not t.get("protect_tried") and self._protected(t):
+            t["protect_tried"] = True                # trades opened before the 22 Dec fix had no protective stop
+            self._protect_start(t)
         if self._protect_tick(t, ltp):
             return
         if t.get("pending_exit") and self._exchange_open(t["exchange"]):
@@ -3295,10 +3298,11 @@ class TradeManager:
                         entry_quote=t.get("entry_quote"), signal=t.get("signal"), target=t.get("target"),
                         stop=t.get("soft_stop"), max_loss_pct=t.get("max_loss_pct"), stop_mode=t.get("stop_mode"),
                         ai_manage=t.get("ai_manage"), liquidity=t.get("liquidity"))
+        t["protect_tried"] = True
+        protected = self._protect_start(t)        # also for Claude-managed exits: the stop must trail (22 Dec bug)
         if t.get("ai_manage") and t.get("target"):
             self._note(t, f"Claude exit is on: no fixed target order. At {t['target']} Claude decides to take profit or hold.")
             return
-        protected = self._protect_start(t)
         if t.get("auto_target") and t.get("target"):
             if t["mode"] == "paper":
                 self._note(t, f"Paper target {t['target']} active")
