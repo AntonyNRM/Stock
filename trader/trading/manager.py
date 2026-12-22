@@ -1819,7 +1819,7 @@ class TradeManager:
             if ok < need:
                 return (f"minute charts don't confirm the {'rise' if d == 'up' else 'fall'} right now: only {ok} of "
                         f"{len(micro)} ({', '.join(f'{tf} {tfs[tf]:+.2f}' for tf in micro)}) agree, needs {need}")
-        why = self._lesson_block(row, o, mode)
+        why = self._lesson_block(row, o, mode) or self._day22_rules(row, o, mode)
         if why:
             return why
         mc, lim = self.market_change, float(self.cfg.get("bot_trend_filter_pct", 0.3))
@@ -3305,6 +3305,41 @@ class TradeManager:
             if st["n"] >= n_min and st["win_pct"] <= w_max and st["net"] < 0:
                 out[g] = f"lost {st['n'] - st['wins']} of {st['n']}, net ₹{st['net']:,}"
         return out
+
+    def _day22_rules(self, row: dict, o: dict, mode: str) -> str | None:
+        """Rules from the 22 Dec loss (each 0 = off): puts bought after the market had bounced off its low,
+        a ₹2.50 thin option, two entries in the same second."""
+        kind = o.get("kind", "stock")
+        if kind in ("option_buy", "option_sell"):
+            mp = float(self.cfg.get("bot_min_option_premium", 0) or 0)
+            if mp and float(row.get("entry") or 0) < mp:
+                return f"option premium ₹{float(row.get('entry') or 0):.2f} is under ₹{mp:g} (each tick is too big a %)"
+            ml = float(self.cfg.get("bot_min_liquidity", 0) or 0)
+            bk = self.book.get(f"{o.get('exchange') or 'NSE'}:{o.get('token')}")
+            if ml and bk:
+                sc = liquidity_of(bk, o.get("side") or row.get("action"), int(o.get("lot") or 1), kind).get("score")
+                if sc is not None and sc < ml:
+                    return f"order book liquidity {sc}/100 is under {ml:g}"
+        gap = float(self.cfg.get("bot_entry_gap_min", 0) or 0) * 60
+        if gap:
+            for x in self.state["trades"]:
+                ts = x.get("opened_ts") or x.get("fired_ts")
+                if x.get("mode") == mode and not x.get("scalp") and x.get("bot") and ts and time.time() - float(ts) < gap:
+                    return f"another automatic entry {int((time.time() - float(ts)) / 60)} min ago (one new entry per {gap / 60:g} min)"
+        bp = float(self.cfg.get("bot_bounce_block_pct", 0) or 0)
+        if bp and (o.get("exchange") or "NSE") != "MCX":
+            d = self._direction_of(kind, o.get("symbol", ""), o.get("side") or row.get("action"))
+            nk = "NSE:99926000"
+            mv = self.paths.move(nk, 30)
+            if d == "down":
+                off = self.paths.off_low(nk)
+                if off is not None and off >= bp and (mv or 0) > 0:
+                    return f"bets on a fall but Nifty has bounced {off:.2f}% off today's low (up {mv:+.2f}% in 30 min)"
+            else:
+                off = self.paths.off_high(nk)
+                if off is not None and off >= bp and (mv or 0) < 0:
+                    return f"bets on a rise but Nifty has dropped {off:.2f}% from today's high ({mv:+.2f}% in 30 min)"
+        return None
 
     def _lesson_block(self, row: dict, o: dict, mode: str = "paper") -> str | None:
         """Antony (22 Dec): learn from losses. A pick whose set-up has kept losing is skipped, with the lesson named."""
