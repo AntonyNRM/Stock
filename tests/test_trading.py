@@ -1568,5 +1568,5 @@ def test_profit_lock_moves_protective_stop_to_floor(tmp_path, monkeypatch):
     # 22 Dec: TMPV lock said "keeps +7.3%" but the protective stop stayed at break-even (+3.3%)
     tm, b = make(tmp_path, monkeypatch)
     t = {"entry_price": 100.0, "qty": 1000, "side": "BUY", "kind": "option_buy", "max_loss_pct": 30,
-         "charges": {"total": 50}, "peak_net": 12000, "lock_floor_pct": 7.3}
+         "charges": {"total": 50}, "peak_net": 2000, "lock_floor_pct": 7.3}
     assert abs(tm._protect_levels(t) - 107.3) < 1e-6
