@@ -83,7 +83,7 @@ def book_of(q: dict) -> dict:
         oi = 0.0
     return {"bid": best("buy"), "ask": best("sell"), "last_trade_ts": ltt, "volume": vol, "ltp": ltp,
             "bid_qty": qty("buy"), "ask_qty": qty("sell"), "oi": oi, "has_depth": "depth" in q,
-            "fetched": q.get("_ts") or time.time()}
+            "fetched": q.get("_ts") or time.time(), "high": q.get("high"), "low": q.get("low")}
 
 
 def liquidity_of(bk: dict | None, side: str, qty: float, kind: str = "stock", exiting: bool = False) -> dict:
@@ -178,6 +178,15 @@ class TradeManager:
         except Exception as e:                          # the database is a record, never a reason to stop trading
             self.tdb = None
             log(f"Trade database unavailable: {e}")
+        from trader.trading.lessons import PathBook
+        self.paths = PathBook()                          # minute prices today (index, underlyings) for the lessons
+        self.playbook_refresh = None                     # set by serve.py: rebuilds the local AI's playbook
+        self._ai_review_busy = False
+        self._ai_review_at = 0.0
+        try:
+            self._lessons_backfill()
+        except Exception as e:
+            log(f"Lessons backfill: {e}")
         self.funds_cache: tuple[float, dict] = (0.0, {})
         self.market_change: float | None = None
         self.vix: float | None = None
@@ -842,6 +851,11 @@ class TradeManager:
         tag = f"{b['cat']}:{b['run']}"
         return [t for t in self.state["trades"] if t.get("bot") == tag]
 
+    def _loss_stops(self, b: dict) -> bool:
+        """Antony (22 Dec): paper is the analysis phase, so a paper run keeps trading (and learning) after a bad day;
+        each trade's own stop and early exits still apply. Real runs always stop at their max loss."""
+        return b.get("mode") == "real" or bool(self.cfg.get("paper_day_loss_stop", False))
+
     def _bot_stop(self, cat: str, b: dict, why: str, exit_open: bool = True) -> None:
         b["on"], b["status"], b["stopped"] = False, f"stopped: {why}", now_ist().strftime("%H:%M:%S")
         for t in self._bot_trades(b):
@@ -874,7 +888,7 @@ class TradeManager:
             b.update(net=st["net"], entered=st["entered"])
             if self.state.get("kill_switch"):
                 self._bot_stop(cat, b, "kill switch", exit_open=False); continue
-            if st["net"] <= -b["max_loss"]:
+            if st["net"] <= -b["max_loss"] and self._loss_stops(b):
                 self._bot_stop(cat, b, f"max loss reached (₹{st['net']:,.0f})"); continue
             if st["net"] >= b["profit_target"]:
                 self._bot_stop(cat, b, f"profit target reached (+₹{st['net']:,.0f})"); continue
@@ -1805,6 +1819,9 @@ class TradeManager:
             if ok < need:
                 return (f"minute charts don't confirm the {'rise' if d == 'up' else 'fall'} right now: only {ok} of "
                         f"{len(micro)} ({', '.join(f'{tf} {tfs[tf]:+.2f}' for tf in micro)}) agree, needs {need}")
+        why = self._lesson_block(row, o, mode)
+        if why:
+            return why
         mc, lim = self.market_change, float(self.cfg.get("bot_trend_filter_pct", 0.3))
         if mc is not None and lim and ex != "MCX":
             d = self._direction_of(o.get("kind", "stock"), o.get("symbol", ""), o.get("side") or row.get("action"))
@@ -1935,7 +1952,7 @@ class TradeManager:
         b.update(net=st["net"], entered=st["entered"])
         if self.state.get("kill_switch"):
             return self._bot_stop("best", b, "kill switch", exit_open=False)
-        if st["net"] <= -b["max_loss"]:
+        if st["net"] <= -b["max_loss"] and self._loss_stops(b):
             return self._bot_stop("best", b, f"max loss reached (₹{st['net']:,.0f})")
         if st["net"] >= b["profit_target"]:
             return self._bot_stop("best", b, f"profit target reached (+₹{st['net']:,.0f})")
@@ -2626,6 +2643,7 @@ class TradeManager:
         self._journal(t)
         if getattr(self, "tdb", None):
             self.tdb.closed(t)
+            self._lesson_closed(t)
 
     def _journal(self, t: dict) -> None:
         if self.journal.exists():
@@ -2711,6 +2729,7 @@ class TradeManager:
                     except Exception as e:
                         errs.append(f"{ex}: {e}")
                 self.last_tick_error = f"price feed: {'; '.join(errs)}" if errs else None
+                self._note_paths(prices)
                 if errs:
                     self.dlog.write("FEED", self.last_tick_error[:300], None, every=30)
                 st = getattr(feed, "stream_status", None) if feed is not None else None
@@ -2752,6 +2771,7 @@ class TradeManager:
                 self.log("Daily real loss limit hit: kill switch ON")
                 self.set_kill(True)
             self._check_target()
+            self._ai_loss_tick()
             w = time.time()
             if self._last_tick_wall and w - self._last_tick_wall > 60:
                 self.dlog.write("FEED", f"The app was paused for {w - self._last_tick_wall:.0f}s (Mac asleep or busy): "
@@ -2822,6 +2842,7 @@ class TradeManager:
         t["exit_quote"] = {"price": px, "source": src, "quoted_at": when}
         if getattr(self, "tdb", None):
             self.tdb.closed(t)
+            self._lesson_closed(t)
         return True
 
     def _tick_trade(self, t: dict, prices: dict) -> None:
@@ -3203,6 +3224,210 @@ class TradeManager:
                         win=est.get("win_prob"), expected=est.get("expected"), liquidity=liq.get("score"),
                         momentum_3m=self._momentum(t, t.get("ltp")) if t["state"] == "OPEN" else None, **info)
 
+    # ---- lessons: why trades lost, and which set-ups keep losing (trader/trading/lessons.py) -----------------
+    def _note_paths(self, prices: dict) -> None:
+        """Once a minute: remember index / underlying prices so entries know what the market did in the last 30 min."""
+        now = time.time()
+        if now - getattr(self, "_paths_at", 0) < 55:
+            return
+        self._paths_at = now
+        for k, px in (prices or {}).items():
+            b = self.book.get(k) or {}
+            self.paths.note(k, px, b.get("high"), b.get("low"), now)
+        feed = getattr(self, "feed", None)
+        qs = {}
+        try:
+            with feed.lock:
+                qs = dict(feed.quotes)
+        except Exception:
+            pass
+        for k, q in qs.items():
+            if k not in (prices or {}) and now - float(q.get("ts") or 0) < 120:
+                self.paths.note(k, q.get("ltp"), q.get("high"), q.get("low"), now)
+
+    def _today_closed(self, mode: str, before: float | None = None) -> list[dict]:
+        day = now_ist().strftime("%Y-%m-%d")
+        out = []
+        for x in self.state["trades"]:
+            if x["state"] == "CLOSED" and x.get("mode") == mode and str(x.get("closed") or "")[:10] == day \
+                    and not x.get("scalp") and self._automated(x):
+                out.append(x)
+        return out
+
+    def _setup(self, *, kind: str, symbol: str, side: str, key: str | None, mode: str, entry, conf, liq,
+               u_ex: str | None, u_token, hhmm: str, now: float, self_id: str | None = None) -> dict:
+        d = self._direction_of(kind, symbol, side)
+        nk = "NSE:99926000"
+        uk = f"{u_ex or 'NSE'}:{u_token}" if u_token else None
+        closed = self._today_closed(mode)
+        lost = [x for x in closed if (x.get("net_pnl", x.get("pnl")) or 0) < 0]
+        near = 0
+        for x in self.state["trades"]:
+            if x.get("id") == self_id or x.get("mode") != mode or x.get("scalp"):
+                continue
+            ts = x.get("opened_ts") or x.get("fired_ts")
+            if ts and 0 <= now - float(ts) <= 120:
+                near += 1
+        c = {"kind": kind, "dir": d, "hhmm": hhmm, "liq": liq, "premium": float(entry) if entry else None,
+             "conf": float(conf) if conf is not None else None, "losses_today": len(lost),
+             "same_lost_today": bool(key) and any(x.get("key") == key for x in lost), "entries_near": near,
+             "idx_move30": self.paths.move(nk, 30), "idx_off_low": self.paths.off_low(nk),
+             "idx_off_high": self.paths.off_high(nk)}
+        if uk:
+            c.update(und_move30=self.paths.move(uk, 30), und_off_low=self.paths.off_low(uk), und_off_high=self.paths.off_high(uk))
+        if c["kind"] not in ("option_buy", "option_sell"):
+            c["premium"] = None
+        return {k: (round(v, 3) if isinstance(v, float) else v) for k, v in c.items()}
+
+    def _entry_ctx(self, t: dict) -> None:
+        from trader.trading.lessons import tags_for
+        if t.get("lesson_tags") is not None:
+            return
+        if "option" in str(t.get("kind")):
+            self._underlying(t)
+        sig = t.get("signal") or {}
+        c = self._setup(kind=t["kind"], symbol=t["symbol"], side=t["side"], key=t.get("key"), mode=t.get("mode", "paper"),
+                        entry=t.get("entry_price"), conf=sig.get("confidence"), liq=(t.get("liquidity") or {}).get("score"),
+                        u_ex=t.get("u_ex"), u_token=t.get("u_token"), hhmm=t.get("opened") or now_ist().strftime("%H:%M"),
+                        now=float(t.get("opened_ts") or time.time()), self_id=t.get("id"))
+        t["entry_ctx"], t["lesson_tags"] = c, tags_for(c)
+
+    def _bad_tags(self) -> dict:
+        """Set-ups that keep losing: enough automatic trades, few wins, net loss. {tag: 'lost 7 of 8, ₹-9,100'}."""
+        if not getattr(self, "tdb", None):
+            return {}
+        n_min = int(self.cfg.get("lesson_min_trades", 6))
+        w_max = float(self.cfg.get("lesson_max_win_pct", 25))
+        out = {}
+        for g, st in self.tdb.tag_stats().items():
+            if g.startswith(("bet on a fall (", "bet on a rise (", "entry ", "confidence ", "bet with the")):
+                continue    # direction, time of day and confidence have their own settings; they go to the AI as data
+            if st["n"] >= n_min and st["win_pct"] <= w_max and st["net"] < 0:
+                out[g] = f"lost {st['n'] - st['wins']} of {st['n']}, net ₹{st['net']:,}"
+        return out
+
+    def _lesson_block(self, row: dict, o: dict, mode: str = "paper") -> str | None:
+        """Antony (22 Dec): learn from losses. A pick whose set-up has kept losing is skipped, with the lesson named."""
+        if not self.cfg.get("lesson_gate", True):
+            return None
+        bad = self._bad_tags()
+        if not bad:
+            return None
+        from trader.trading.lessons import tags_for
+        ex = o.get("exchange") or "NSE"
+        liq = None
+        try:
+            bk = self.book.get(f"{ex}:{o.get('token')}")
+            if bk:
+                liq = liquidity_of(bk, o.get("side") or row.get("action"), int(o.get("lot") or 1), o.get("kind", "stock")).get("score")
+        except Exception:
+            liq = None
+        c = self._setup(kind=o.get("kind", "stock"), symbol=o.get("symbol", ""), side=o.get("side") or row.get("action"),
+                        key=o.get("key") or row.get("key"), mode=mode,
+                        entry=row.get("entry"), conf=row.get("confidence"), liq=liq, u_ex=row.get("u_ex"),
+                        u_token=row.get("u_token"), hhmm=now_ist().strftime("%H:%M"), now=time.time())
+        hit = [g for g in tags_for(c) if g in bad]
+        if hit:
+            return "lesson from past losses: " + "; ".join(f"{g} ({bad[g]})" for g in hit)
+        return None
+
+    def _lesson_closed(self, t: dict) -> None:
+        from trader.trading.lessons import explain, tags_for
+        if not getattr(self, "tdb", None) or t.get("scalp"):
+            return
+        try:
+            if t.get("lesson_tags") is None:
+                self._entry_ctx(t)
+            if not t.get("closed_ts"):
+                t["closed_ts"] = time.time()
+            marks = [m[2] for m in self.tdb.marks_of(t["id"])]
+            why = explain(t, t["lesson_tags"], self._bad_tags(), marks)
+            t["lesson_why"] = why
+            self.tdb.lesson(t, t["lesson_tags"], why, t.get("entry_ctx"))
+            if (t.get("net_pnl", t.get("pnl")) or 0) < 0:
+                self.dlog.write("NOTE", f"LESSON {t['symbol']}: {why}", t, tags=t["lesson_tags"])
+        except Exception as e:
+            self.dlog.write("ERROR", f"lesson: {e}", t, every=300)
+
+    def _lessons_backfill(self) -> None:
+        """Past closed trades get their set-up tags from what was saved on them (no index path for old trades)."""
+        if not getattr(self, "tdb", None):
+            return
+        from trader.trading.lessons import explain, tags_for
+        trades = sorted((x for x in self.state.get("trades") or [] if x.get("state") == "CLOSED" and x.get("entry_price")
+                         and not x.get("scalp") and self._automated(x)), key=lambda x: str(x.get("created")))
+        done = {}
+        for x in trades:
+            if x.get("lesson_tags") is None:
+                day = str(x.get("created") or "")[:10]
+                prev = [y for y in done.get(day, [])]
+                lost = [y for y in prev if (y.get("net_pnl", y.get("pnl")) or 0) < 0]
+                sig = x.get("signal") or {}
+                hh = str(x.get("opened") or str(x.get("created") or "")[11:16])[:5]
+                c = {"kind": x.get("kind"), "dir": self._direction_of(x.get("kind", "stock"), x["symbol"], x["side"]),
+                     "hhmm": hh, "liq": (x.get("liquidity") or {}).get("score"),
+                     "premium": x.get("entry_price") if "option" in str(x.get("kind")) else None,
+                     "conf": sig.get("confidence"), "losses_today": len(lost),
+                     "same_lost_today": any(y.get("key") == x.get("key") for y in lost) if x.get("key") else False,
+                     "entries_near": sum(1 for y in prev if y.get("opened") and hh and abs(
+                         (int(str(y["opened"])[:2]) * 60 + int(str(y["opened"])[3:5])) - (int(hh[:2]) * 60 + int(hh[3:5]))) <= 2)}
+                x["entry_ctx"], x["lesson_tags"] = c, tags_for(c)
+            done.setdefault(str(x.get("created") or "")[:10], []).append(x)
+            self.tdb.lesson(x, x["lesson_tags"], x.get("lesson_why") or explain(x, x["lesson_tags"]), x.get("entry_ctx"))
+
+    def lessons_text(self, top: int = 8) -> str:
+        """For the local AI's playbook: which set-ups won and lost, and its own lessons from recent losses."""
+        if not getattr(self, "tdb", None):
+            return ""
+        st = sorted(((g, v) for g, v in self.tdb.tag_stats().items() if v["n"] >= 3), key=lambda kv: kv[1]["net"])
+        lines = [f"{g}: {v['n']} trades, {v['win_pct']}% won, net ₹{v['net']:,}" for g, v in st[:top]]
+        good = [f"{g}: {v['n']} trades, {v['win_pct']}% won, net ₹{v['net']:,}" for g, v in st[::-1][:3] if v["net"] > 0]
+        out = []
+        if lines:
+            out.append("SET-UPS THAT LOST MOST (automatic paper trades): " + "; ".join(lines) + ".")
+        if good:
+            out.append("SET-UPS THAT WORKED: " + "; ".join(good) + ".")
+        ai = self.tdb.ai_lessons(8)
+        if ai:
+            out.append("YOUR OWN LESSONS FROM RECENT LOSSES: " + " | ".join(f"{a['day']} {a['symbol']} (₹{a['net']:,.0f}): {a['lesson']}" for a in ai))
+        return "\n".join(out)
+
+    def _ai_loss_tick(self) -> None:
+        """Every 2 min at most: the local AI explains one losing trade it has not looked at yet (background thread)."""
+        if self._ai_review_busy or time.time() - self._ai_review_at < 120 or not getattr(self, "tdb", None) \
+                or not self.cfg.get("lesson_ai_review", True):
+            return
+        local = getattr(self.analyst, "local", None)
+        if not local or not getattr(local, "active", False) or not hasattr(local, "loss_review"):
+            return
+        todo = self.tdb.needs_ai(1)
+        if not todo:
+            return
+        self._ai_review_at, self._ai_review_busy = time.time(), True
+        job = todo[0]
+        t = next((x for x in self.state["trades"] if x.get("id") == job["id"]), {})
+        facts = {"symbol": job["symbol"], "kind": job["kind"], "side": t.get("side"), "net_rs": job["net"],
+                 "entry": t.get("entry_price"), "exit": t.get("exit_price"), "opened": t.get("opened"),
+                 "closed": str(t.get("closed") or "")[11:], "best_pct": t.get("peak_pct"), "final_pct": t.get("pnl_pct"),
+                 "exit_reason": str(t.get("exit_reason") or "")[:200], "setup_tags": job["tags"], "setup": job["ctx"],
+                 "code_says": job["why"], "pnl_pct_each_minute": [round(m[2], 1) for m in self.tdb.marks_of(job["id"]) if m[2] is not None][:40]}
+
+        def run():
+            try:
+                r = local.loss_review(facts)
+                if r:
+                    self.tdb.set_ai(job["id"], str(r.get("why") or "")[:500], str(r.get("lesson") or "")[:300])
+                    self.dlog.write("AI", f"Loss review {job['symbol']}: {r.get('why')} | Lesson: {r.get('lesson')}", None)
+                    if callable(self.playbook_refresh):
+                        self.playbook_refresh()
+                else:
+                    self.tdb.set_ai(job["id"], "", "")              # don't retry the same trade forever
+            except Exception as e:
+                self.dlog.write("ERROR", f"AI loss review: {e}", None, every=600)
+            finally:
+                self._ai_review_busy = False
+        threading.Thread(target=run, daemon=True).start()
+
     def _automated(self, t: dict) -> bool:
         """Placed or managed by the app: Auto Trade, Auto/Claude buy-sell, Claude SL/exit."""
         return bool(t.get("bot") or t.get("auto_from") or t.get("ai_manage") or t.get("claude_full")
@@ -3377,6 +3602,10 @@ class TradeManager:
                         entry_quote=t.get("entry_quote"), signal=t.get("signal"), target=t.get("target"),
                         stop=t.get("soft_stop"), max_loss_pct=t.get("max_loss_pct"), stop_mode=t.get("stop_mode"),
                         ai_manage=t.get("ai_manage"), liquidity=t.get("liquidity"))
+        try:
+            self._entry_ctx(t)                   # the set-up at entry, for the lessons (lessons.py)
+        except Exception as e:
+            self.dlog.write("ERROR", f"entry context: {e}", t, every=300)
         t["protect_tried"] = True
         protected = self._protect_start(t)        # also for Claude-managed exits: the stop must trail (22 Dec bug)
         if t.get("ai_manage") and t.get("target"):

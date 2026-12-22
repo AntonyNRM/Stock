@@ -3,6 +3,7 @@
 Tables
   trade_marks   one row per open trade per minute: price, bid/ask, P&L %, net ₹ (the path each trade took)
   trades_closed one row per closed trade: entry/exit, best % reached (peak), what it kept, exit reason, liquidity
+  trade_lessons one row per closed trade: the set-up tags at entry, why it won/lost (code + local AI), see lessons.py
 
 The profit lock (manager._profit_lock) learns from trades_closed: how far trades of each kind usually run before
 they turn, so exits take a decent profit instead of waiting for a fixed rupee amount (22 Dec, Antony).
@@ -23,6 +24,8 @@ CREATE TABLE IF NOT EXISTS trades_closed (trade_id TEXT PRIMARY KEY, day TEXT, s
     mode TEXT, source TEXT, exchange TEXT, qty REAL, entry REAL, exit REAL, peak_pct REAL, pnl_pct REAL, net REAL,
     charges REAL, liquidity INTEGER, sure REAL, confidence REAL, opened TEXT, closed TEXT, exit_reason TEXT, raw TEXT);
 CREATE INDEX IF NOT EXISTS ix_closed_kind ON trades_closed(kind, day);
+CREATE TABLE IF NOT EXISTS trade_lessons (trade_id TEXT PRIMARY KEY, day TEXT, symbol TEXT, kind TEXT, source TEXT,
+    net REAL, win INTEGER, tags TEXT, why TEXT, ai_why TEXT, ai_lesson TEXT, ctx TEXT, at REAL);
 """
 
 
@@ -50,6 +53,8 @@ class TradeDB:
         self._last_mark: dict[str, float] = {}
         self._stats: dict | None = None
         self._stats_at = 0.0
+        self._tag: dict | None = None
+        self._tag_at = 0.0
 
     def mark(self, t: dict, every: float = 60.0) -> None:
         """Save where an open trade stands, at most once a minute."""
@@ -118,3 +123,75 @@ class TradeDB:
                       "gave_back_pct": round(100 * sum(1 for p, pl in up if pl <= 0) / len(up)) if up else None}
         self._stats, self._stats_at = out, time.time()
         return out
+
+    # ---- lessons (trader/trading/lessons.py) ------------------------------------------------------------
+    def lesson(self, t: dict, tags: list[str], why: str, ctx: dict | None = None) -> None:
+        net = float(t.get("net_pnl") or 0)
+        try:
+            with self.lock, self.con:
+                old = self.con.execute("SELECT ai_why, ai_lesson FROM trade_lessons WHERE trade_id=?", (t["id"],)).fetchone()
+                self.con.execute("INSERT OR REPLACE INTO trade_lessons VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                 (t["id"], str(t.get("created") or "")[:10], t.get("symbol"), t.get("kind"), source_of(t),
+                                  net, 1 if net > 0 else 0, json.dumps(tags), why, old[0] if old else None,
+                                  old[1] if old else None, json.dumps(ctx or {}, default=str), time.time()))
+            self._tag = None
+        except sqlite3.Error:
+            pass
+
+    def set_ai(self, trade_id: str, why: str, lesson: str) -> None:
+        try:
+            with self.lock, self.con:
+                self.con.execute("UPDATE trade_lessons SET ai_why=?, ai_lesson=? WHERE trade_id=?", (why, lesson, trade_id))
+        except sqlite3.Error:
+            pass
+
+    def needs_ai(self, limit: int = 3) -> list[dict]:
+        """Losing trades the local AI has not explained yet (newest first)."""
+        try:
+            with self.lock:
+                rows = self.con.execute("SELECT trade_id, symbol, kind, net, tags, why, ctx FROM trade_lessons "
+                                        "WHERE win=0 AND ai_why IS NULL ORDER BY at DESC LIMIT ?", (limit,)).fetchall()
+        except sqlite3.Error:
+            return []
+        return [{"id": r[0], "symbol": r[1], "kind": r[2], "net": r[3], "tags": json.loads(r[4] or "[]"), "why": r[5],
+                 "ctx": json.loads(r[6] or "{}")} for r in rows]
+
+    def marks_of(self, trade_id: str) -> list[tuple]:
+        try:
+            with self.lock:
+                return self.con.execute("SELECT ts, ltp, pnl_pct FROM trade_marks WHERE trade_id=? ORDER BY ts",
+                                        (trade_id,)).fetchall()
+        except sqlite3.Error:
+            return []
+
+    def tag_stats(self, max_age: float = 300.0, source: str | None = None) -> dict:
+        """{tag: {n, wins, win_pct, net}} over automatic trades (scalps left out)."""
+        if getattr(self, "_tag", None) is not None and time.time() - self._tag_at < max_age:
+            return self._tag
+        out: dict = {}
+        try:
+            with self.lock:
+                rows = self.con.execute("SELECT tags, win, net FROM trade_lessons WHERE source != 'scalp'"
+                                        + (" AND source=?" if source else ""), ((source,) if source else ())).fetchall()
+        except sqlite3.Error:
+            rows = []
+        for tg, w, net in rows:
+            for g in json.loads(tg or "[]"):
+                o = out.setdefault(g, {"n": 0, "wins": 0, "net": 0.0})
+                o["n"] += 1
+                o["wins"] += int(w or 0)
+                o["net"] += float(net or 0)
+        for o in out.values():
+            o["win_pct"] = round(100 * o["wins"] / o["n"]) if o["n"] else 0
+            o["net"] = round(o["net"])
+        self._tag, self._tag_at = out, time.time()
+        return out
+
+    def ai_lessons(self, n: int = 8) -> list[dict]:
+        try:
+            with self.lock:
+                rows = self.con.execute("SELECT day, symbol, net, ai_lesson FROM trade_lessons WHERE ai_lesson IS NOT NULL "
+                                        "AND ai_lesson != '' ORDER BY at DESC LIMIT ?", (n,)).fetchall()
+        except sqlite3.Error:
+            return []
+        return [{"day": r[0], "symbol": r[1], "net": r[2], "lesson": r[3]} for r in rows]

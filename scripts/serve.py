@@ -305,10 +305,13 @@ def main() -> int:
     tm.memory = Memory(ROOT, settings.get("ai_memory") or {}, log=log) if (settings.get("ai_memory") or {}).get("enabled", True) else None
     if local is not None:
         from trader.ai import playbook
-        try:
-            local.playbook = playbook.build(settings, tm.memory)
-        except Exception as e:
-            log(f"playbook: {e}")
+        def _pb():
+            try:
+                local.playbook = playbook.build(settings, tm.memory, tm.lessons_text())
+            except Exception as e:
+                log(f"playbook: {e}")
+        _pb()
+        tm.playbook_refresh = _pb                # rebuilt after each loss review, so the AI sees its new lessons
     threading.Thread(target=loop, args=(state, settings, pipe, log), daemon=True).start()
     if not pipe.offline:
         threading.Thread(target=analysis_loop, args=(state, settings, eng, log), daemon=True).start()

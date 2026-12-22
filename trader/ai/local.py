@@ -17,6 +17,7 @@ turns (Ollama loads one at a time); FinBERT and Chronos are small and stay in me
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -131,6 +132,55 @@ class LocalModels:
 OLLAMA_APP = "/Applications/Ollama.app"
 OLLAMA_BINS = ("/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/Applications/Ollama.app/Contents/Resources/ollama")
 FIX_INSTALL = "In Terminal run ./scripts/install_local_ai.sh once (installs Ollama + the models), then pick Engine: Local again."
+
+
+def loose_json(text: str):
+    """Parse a small model's JSON answer, repairing the usual faults (22 Dec: llama3.2 'Unterminated string'):
+    text around the object, an answer cut off mid-string by the token limit, missing closing brackets,
+    trailing commas."""
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    s = str(text or "")
+    i = s.find("{")
+    if i < 0:
+        raise ValueError("no JSON object in the answer")
+    s = s[i:]
+    try:
+        return json.loads(s[:s.rfind("}") + 1])
+    except Exception:
+        pass
+    stack, out, inq, esc = [], [], False, False
+    for ch in s:
+        out.append(ch)
+        if inq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                inq = False
+            continue
+        if ch == '"':
+            inq = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack:
+            stack.pop()
+            if not stack:
+                break
+    fixed = "".join(out)
+    if esc:
+        fixed = fixed[:-1]
+    if inq:
+        fixed += '"'
+    fixed = re.sub(r",\s*$", "", fixed.rstrip())
+    if fixed.endswith(":"):
+        fixed += " null"
+    fixed += "".join(reversed(stack))
+    fixed = re.sub(r",\s*([}\]])", r"\1", fixed)
+    return json.loads(fixed)
 
 
 def find_ollama() -> tuple[str, str] | None:
@@ -280,7 +330,7 @@ class LocalAnalyst(Analyst):
                 self.today["tokens_in"] += j.get("prompt_eval_count", 0)
                 self.today["tokens_out"] += j.get("eval_count", 0)
                 self.last_error = None
-                return json.loads(j["message"]["content"])
+                return loose_json(j["message"]["content"])
         except Exception as e:
             self.last_error = f"{model}: {str(e)[:120]}"
             return None
@@ -417,6 +467,26 @@ class LocalAnalyst(Analyst):
         main["reason"] = (main.get("reason", "") + (" | " + "; ".join(notes) if notes else ""))[:600]
         self.last_votes = {"at": time.time(), "symbol": trade.get("symbol"), "decision": main.get("decision"), "notes": notes}
         return main | {"engine": "local", "at": time.time()}
+
+    def loss_review(self, facts: dict) -> dict | None:
+        """22 Dec (Antony): the local AI studies each losing trade and writes why it lost and what to do next time.
+        The lesson is saved in data/market.db and added to the playbook for future entry and exit checks."""
+        if not self.active:
+            return None
+        schema = {"type": "object", "properties": {"why": {"type": "string"}, "lesson": {"type": "string"}},
+                  "required": ["why", "lesson"]}
+        prompt = ("A paper trade lost money. Facts measured by the app (trust them, do not invent numbers):\n"
+                  + json.dumps(facts, default=str)[:3500]
+                  + "\n\nsetup: idx = Nifty 50, und = the stock/index behind the option; move30 = % change in the last 30 "
+                  "minutes; off_low / off_high = % away from today's low / high; dir = 'down' means the trade wins if it falls. "
+                  "pnl_pct_each_minute is the trade's own P&L % once a minute.\n"
+                  "Answer in JSON: why = 1-2 short sentences on the main reason it lost (direction, timing, chasing, a "
+                  "reversal, thin book, cheap option, re-entry after a loss...). lesson = ONE rule to follow next time, "
+                  "under 25 words, concrete (e.g. 'do not buy puts once Nifty has bounced 0.3% off its low').")
+        r = self._ask(prompt, schema, max_tokens=500)
+        if not r or not r.get("lesson"):
+            return None
+        return {"why": str(r.get("why", ""))[:500], "lesson": str(r["lesson"])[:300]}
 
     def _playbook(self, trade: bool = False) -> str:
         """The app's rules and lessons (trader/ai/playbook.py), set by the dashboard at start-up."""

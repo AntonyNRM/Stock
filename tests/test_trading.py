@@ -808,6 +808,9 @@ def test_auto_trade_stops_at_max_loss_and_kill_switch(tmp_path, monkeypatch):
     t = next(x for x in tm.state["trades"] if x["state"] == "OPEN")
     b.price = 89.9
     tm.tick()
+    assert tm.snapshot()["bots"]["stocks"]["on"]          # 22 Dec (Antony): paper keeps trading and learning after a loss
+    tm.cfg["paper_day_loss_stop"] = True
+    tm.tick()
     bot = tm.snapshot()["bots"]["stocks"]
     assert not bot["on"] and "max loss" in bot["status"] and t["state"] == "CLOSED"
     tm.autotrade({"cat": "futures", "on": True, "max_trades": 1, "max_loss": 100, "profit_target": 100})
@@ -1570,3 +1573,71 @@ def test_profit_lock_moves_protective_stop_to_floor(tmp_path, monkeypatch):
     t = {"entry_price": 100.0, "qty": 1000, "side": "BUY", "kind": "option_buy", "max_loss_pct": 30,
          "charges": {"total": 50}, "peak_net": 2000, "lock_floor_pct": 7.3}
     assert abs(tm._protect_levels(t) - 107.3) < 1e-6
+
+
+def test_lesson_tags_and_path():
+    from trader.trading.lessons import PathBook, tags_for
+    pb = PathBook()
+    t0 = 1_700_000_000.0
+    for i, px in enumerate([100, 99.5, 99.0, 99.2, 99.4, 99.6]):      # fell, then bounced off the low
+        pb.note("NSE:1", px, ts=t0 + i * 600)
+    assert round(pb.move("NSE:1", 30), 2) == round(100 * (99.6 - 99.0) / 99.0, 2)
+    assert pb.off_low("NSE:1") > 0.5
+    c = {"kind": "option_buy", "dir": "down", "hhmm": "13:32", "liq": 60, "premium": 2.5, "conf": 59,
+         "losses_today": 2, "same_lost_today": True, "entries_near": 1,
+         "idx_move30": pb.move("NSE:1", 30), "idx_off_low": pb.off_low("NSE:1")}
+    tg = tags_for(c)
+    for want in ("thin order book (liquidity under 80)", "cheap option (premium under ₹5)", "2+ losing trades earlier today",
+                 "same stock/index already lost today", "another entry within 2 minutes", "bet against the index's last 30 minutes",
+                 "bet on a fall after a bounce of 0.3%+ off the day's low", "entry 13:00-14:00"):
+        assert want in tg, want
+
+
+def test_lessons_block_a_setup_that_keeps_losing(tmp_path, monkeypatch):
+    # 22 Dec (Antony): learn from losses so the next picks are better
+    tm, b = make(tmp_path, monkeypatch)
+    for i in range(6):
+        t = {"id": f"L{i}", "state": "CLOSED", "symbol": "X26DEC2PE", "kind": "option_buy", "side": "BUY", "bot": "best:x",
+             "entry_price": 2.5, "net_pnl": -500, "created": "2026-12-22 13:00:00", "mode": "paper"}
+        tm.tdb.lesson(t, ["cheap option (premium under ₹5)", "entry 13:00-14:00"], "lost")
+    tm.tdb.lesson({"id": "W", "net_pnl": 900, "bot": "best:x", "created": "2026-12-22"}, ["entry 13:00-14:00"], "won")
+    bad = tm._bad_tags()
+    assert "cheap option (premium under ₹5)" in bad and "entry 13:00-14:00" not in bad   # time of day has its own setting
+    why = tm._lesson_block({"entry": 2.4, "confidence": 60}, {"kind": "option_buy", "symbol": "X26DEC2PE", "side": "BUY"})
+    assert why and "cheap option" in why
+    dear = tm._lesson_block({"entry": 120, "confidence": 60}, {"kind": "option_buy", "symbol": "X26DEC2PE", "side": "BUY"})
+    assert "cheap option" not in (dear or "")            # a ₹120 option is not the losing set-up
+    assert "SET-UPS THAT LOST MOST" in tm.lessons_text()
+
+
+def test_closed_trade_gets_a_lesson_and_ai_review(tmp_path, monkeypatch):
+    import time
+    tm, b = make(tmp_path, monkeypatch)
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100, "max_loss_pct": 5,
+                  "target": 120, "stop": 96})
+    t["bot"] = "best:x"
+    tm.tick()
+    b.price = 94
+    tm.tick()
+    assert t["state"] == "CLOSED" and t.get("lesson_tags") and "wrong from the start" in t["lesson_why"]
+    got = {}
+
+    class L:
+        active = True
+        def loss_review(self, facts):
+            got.update(facts); return {"why": "bought into a falling market", "lesson": "wait for the 5-minute chart to turn"}
+    tm.analyst = type("R", (), {"local": L()})()
+    tm._ai_loss_tick()
+    for _ in range(50):
+        if not tm._ai_review_busy:
+            break
+        time.sleep(0.02)
+    assert got["symbol"] == t["symbol"] and tm.tdb.ai_lessons()[0]["lesson"].startswith("wait for")
+    assert "YOUR OWN LESSONS" in tm.lessons_text()
+
+
+def test_loose_json_repairs_cut_off_answers():
+    from trader.ai.local import loose_json
+    assert loose_json('{"decision": "EXIT", "reason": "price fell') == {"decision": "EXIT", "reason": "price fell"}
+    assert loose_json('Sure: {"a": [1, 2,], "b": {"c": 3') == {"a": [1, 2], "b": {"c": 3}}
+    assert loose_json('{"a": 1}') == {"a": 1}

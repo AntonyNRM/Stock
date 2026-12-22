@@ -59,7 +59,7 @@ class LiveQuotes:
             return None
         return {"ltp": self._f(q, "ltp"), "chg": self._f(q, "netChange"), "pct": self._f(q, "percentChange"),
                 "close": self._f(q, "close"), "vol": self._f(q, "tradeVolume"), "oi": self._f(q, "opnInterest"),
-                "bid": best("buy"), "ask": best("sell"), "ts": time.time()}
+                "bid": best("buy"), "ask": best("sell"), "high": self._f(q, "high"), "low": self._f(q, "low"), "ts": time.time()}
 
     def ingest(self, ex: str, q: dict, src: str = "rest") -> bool:
         p = self._parse(q)

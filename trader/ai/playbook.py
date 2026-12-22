@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 
-def build(settings: dict, memory=None) -> str:
+def build(settings: dict, memory=None, lessons: str = "") -> str:
     tr = settings.get("trading") or {}
     g = tr.get
 
@@ -63,6 +63,9 @@ def build(settings: dict, memory=None) -> str:
                 rules.append("TRACK RECORD SO FAR (paper): " + "; ".join(lines))
         except Exception:
             pass
+    if lessons:
+        rules.append("LESSONS LEARNED FROM CLOSED TRADES (updated after every loss; follow them when judging a new "
+                     "entry or an exit): " + lessons.replace("\n", " "))
     rules.append("ANSWERS: short numbered points, plain English, rupees for money. Say what the data does not cover.")
     return "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
 
