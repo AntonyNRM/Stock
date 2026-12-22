@@ -27,8 +27,8 @@ TEMPLATE = r"""<!DOCTYPE html>
 [data-theme=dark]{color-scheme:dark;--bg:#1c1f22;--card:#24282c;--soft:#2a2f33;--soft2:#2e2b25;--ink:#d6d2c9;--ink2:#bdb8ae;--mute:#8e8a82;--line:#353a3f;--line3:#4d4637;--buy:#86c08a;--buybg:#1f3326;--buyline:#3c5e43;--buyrgb:134,192,138;--sell:#e3907f;--sellbg:#3b2523;--sellline:#6b3e37;--sellrgb:227,144,127;--wait:#a7a299;--waitbg:#2e3337;--warn:#e0b26a;--warnbg:#3a3020;--warnline:#6b5630;--accent:#d0925f;--accent2:#a86a3e;--onacc:#1c1f22;--holdbg:#2c3224;--hold:#b4c189;--strongbg:#24402b;--strongink:#a5d6a0;--weakbg:#3d2c20;--weakink:#e8a77c;--ok:#6fae6c;--bad:#d06a58;--amber:#d9a03a;--idle:#6b675f;--idle2:#4a4f55;--flashup:#2f5d36;--flashdn:#6a3229;--shadow:rgba(0,0,0,.45)}
 input,select,textarea{color:var(--ink);background:var(--card)}a{color:var(--accent)}
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
-header{background:var(--card);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
-h1{font-size:18px;margin:0}.sub{color:var(--mute);font-size:12px}
+header{position:sticky;top:0;z-index:60;background:var(--card);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+h1{font-size:18px;margin:0}#clock{font-variant-numeric:tabular-nums;font-weight:800;font-size:20px;color:var(--accent);line-height:1.1;min-width:118px}#clock small{display:block;font-size:11px;font-weight:600;color:var(--mute)}.sub{color:var(--mute);font-size:12px}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}.paper{background:var(--warnbg);color:var(--warn)}
 .status{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--mute)}
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px;vertical-align:middle}
@@ -144,9 +144,10 @@ tr.pos.win>td{background:rgba(var(--buyrgb),.09)}tr.pos.lose>td{background:rgba(
 .heat td{padding:4px 3px;text-align:center;font-size:11px;min-width:34px}.heat td.nm{text-align:left;white-space:nowrap;font-size:12px;padding-left:8px}
 .eff{font-size:11px;font-variant-numeric:tabular-nums;color:var(--mute)}
 </style></head><body>
-<header><div><h1>Trading Signals</h1><div class="status" id="status"></div></div>
+<header><div style="display:flex;gap:18px;align-items:center"><div id="clock" title="Present time in India (IST)"></div><div><h1>Trading Signals</h1><div class="status" id="status"></div></div></div>
 <div style="display:flex;gap:10px;align-items:center"><span class="sub">Signals, not guarantees. Paper-trade first. Always respect the max loss.</span><button class="btn" id="themeBtn" onclick="toggleTheme()" title="Switch between the dark (easy on the eyes) and light page"></button></div></header>
 <script>function themeLabel(){document.getElementById('themeBtn').textContent=document.documentElement.dataset.theme==='dark'?'☀ Light page':'☾ Dark page'}
+function tickClock(){const d=new Date(),o={timeZone:'Asia/Kolkata'};document.getElementById('clock').innerHTML=d.toLocaleTimeString('en-IN',{...o,hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true})+'<small>'+d.toLocaleDateString('en-IN',{...o,weekday:'short',day:'numeric',month:'short'})+' · IST</small>'}tickClock();setInterval(tickClock,1000)
 function toggleTheme(){const t=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=t;localStorage.setItem('theme',t);themeLabel()}themeLabel()</script>
 <div class="acct" id="acct" style="display:none"></div>
 <div id="bestbar" style="display:none"></div>
