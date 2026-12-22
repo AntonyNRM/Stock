@@ -2841,6 +2841,16 @@ class TradeManager:
             return
 
         # 1) waiting for entry fill
+        if t["state"] == "PENDING" and t.get("bot") and not t.get("rest"):
+            mins = float(self.cfg.get("bot_pending_cancel_min", 10))
+            try:
+                age = (now_ist() - datetime.strptime(str(t["created"])[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)).total_seconds()
+            except (KeyError, ValueError):
+                age = 0
+            if mins and age > mins * 60:
+                # 22 Dec: ICICIBANK PE waited at 13.30 for 20+ min while the price ran to 14.60, holding a slot
+                self._cancel_entry(t, f"not filled within {mins:.0f} min (price moved away from the limit {t.get('entry_limit')})")
+                return
         if t["state"] == "PENDING":
             if t.get("rest"):
                 t.setdefault("rest_since", time.time())

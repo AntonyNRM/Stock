@@ -32,6 +32,7 @@ trading:
   option_max_iv_ratio:         # overpriced = implied volatility > this x the underlying's 20-day volatility (index: also VIX)
     NSE: 1.3                  # stock + index options (NSE/BSE): 1.3-1.5x lost 4 of 4 in the 7-16 Dec backtest
     MCX: 1.5                  # commodity options normally run 1.2-1.4x
+  bot_pending_cancel_min: 10   # an Auto buy / Auto Trade limit order not filled in 10 min is cancelled (frees its slot)
   bot_one_per_underlying: true  # Auto buy holds at most one trade per stock/index (no option + shares on the same name)
   scalp_paused: true          # 15 Dec: Scalp lost ₹5.5k on its first day; paused (pattern code kept)
   bot_first_entry_mcx: "09:15"

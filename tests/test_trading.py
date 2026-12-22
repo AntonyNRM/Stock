@@ -1525,3 +1525,14 @@ def test_claude_managed_trade_gets_trailing_protective_stop(tmp_path, monkeypatc
     b.price = 103.0
     tm.tick()
     assert t["sl_trigger"] > t["entry_price"]          # moved to break-even (+ charges) or better
+
+
+def test_unfilled_bot_entry_cancels_after_10_min(tmp_path, monkeypatch):
+    tm, b = make(tmp_path, monkeypatch)
+    b.price = 105.0                                     # limit 100 is below the market: no fill
+    t = tm.place({"mode": "paper", "side": "BUY", "order": ORDER, "qty": 10, "price": 100, "target": 110,
+                  "stop": 95, "bot": "best:x", "signal": {"action": "BUY", "score": 0.4, "confidence": 60}})
+    assert t["state"] == "PENDING"
+    monkeypatch.setattr(M, "now_ist", lambda: datetime(2026, 12, 7, 11, 11, tzinfo=M.IST))
+    tm.tick()
+    assert t["state"] == "CANCELLED"
