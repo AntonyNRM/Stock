@@ -323,6 +323,13 @@ def main() -> int:
         tm.live = live
         threading.Thread(target=live.loop, daemon=True).start()
     threading.Thread(target=monitor, args=(tm, settings, log), daemon=True).start()
+    backup_cfg = settings.get("backup") or {}
+    if not pipe.offline and backup_cfg.get("daily", True):
+        from trader.backup import daily_loop
+        threading.Thread(target=daily_loop, args=(ROOT, backup_cfg, log), daemon=True).start()
+    if sys.platform == "win32":                    # keep Windows awake while the dashboard runs (macOS: caffeinate)
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
     from trader.data.livequotes import LiveQuotes, tokens_from_payload
 
     def live_tokens():

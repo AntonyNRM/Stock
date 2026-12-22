@@ -183,3 +183,7 @@ ai_memory:                    # the AI's memory of your own history (trader/ai/m
   news_months: 3              # months of data/news_archive kept searchable
   news_items: 5               # archived headlines added per trade question
   refresh_minutes: 10         # re-read trades and news this often
+
+backup:                       # trades, news archive and AI lessons -> the private GitHub repository
+  daily: true                 # once a day from the dashboard; starts after your first ./backup.sh
+  time: "23:50"               # IST, after MCX closes; caught up later if the computer was off
