@@ -160,6 +160,22 @@ def monitor(tm: TradeManager, settings: dict, log) -> None:
         time.sleep(every)
 
 
+def oi_recorder(state: State, settings: dict, pipe: Pipeline, tm: TradeManager, ex_open, log):
+    """Saves open interest and the put-call ratio beside each trade. Study data only: nothing reads it to pick trades."""
+    from trader.data.instruments import load_instruments
+    from trader.data.oi_recorder import OIRecorder
+
+    def trades():
+        with tm.lock:
+            return [{k: t.get(k) for k in ("id", "state", "created", "closed", "symbol", "exchange", "token")}
+                    for t in tm.state["trades"]]
+    db = (settings.get("database") or {}).get("path", "data/market.db")
+    return OIRecorder(ROOT / db, lambda: pipe.client, trades,
+                      lambda: load_instruments(pipe.cache, settings["cache"]["instruments_max_age_hours"]), ex_open,
+                      busy=lambda: state.status["state"] in ("starting", "updating"),
+                      minutes=float((settings.get("oi_recorder") or {}).get("minutes", 5)), log=log)
+
+
 def make_handler(state: State, tm: TradeManager, token: str, allow_orders: bool):
     html = page(token=token).encode()
 
@@ -350,6 +366,12 @@ def main() -> int:
                 tm.dlog.write("FEED", f"live stream: {m}"[:300], None)
             st = AngelStream(lambda: pipe.client, live_tokens, lq, log=stream_log)
             threading.Thread(target=st.loop, daemon=True).start()
+    if not pipe.offline and (settings.get("oi_recorder") or {}).get("enabled", True):
+        try:
+            rec = oi_recorder(state, settings, pipe, tm, ex_open, log)
+            threading.Thread(target=rec.loop, daemon=True).start()
+        except Exception as e:                     # a record, never a reason not to start
+            log(f"OI recorder unavailable: {e}")
     # page token survives restarts (./update.sh), so an open browser tab keeps working; kept out of git in data/
     tok_file = Path(tm.dir) / ".page_token"
     try:

@@ -214,3 +214,20 @@ class AngelClient:
             "todate": end.strftime("%Y-%m-%d %H:%M"),
         })
         return (resp or {}).get("data") or []
+
+    def oi_history(self, exchange: str, token: str, interval: str, start: datetime, end: datetime) -> list:
+        """Open interest over time for a futures / options contract. Same intervals and rate limit as candles()."""
+        return self._data(self.api.getOIData({
+            "exchange": exchange, "symboltoken": token, "interval": interval,
+            "fromdate": start.strftime("%Y-%m-%d %H:%M"), "todate": end.strftime("%Y-%m-%d %H:%M")}))
+
+    def put_call_ratio(self) -> list:
+        """Put-call ratio for every underlying in one call: [{"pcr": 1.04, "tradingSymbol": "NIFTY..FUT"}, ...]."""
+        return self._data(self.api.putCallRatio())
+
+    @staticmethod
+    def _data(resp) -> list:
+        if not isinstance(resp, dict) or not resp.get("status"):
+            r = resp if isinstance(resp, dict) else {}
+            raise RuntimeError(f"Angel: {r.get('message') or 'no response'} {r.get('errorcode') or ''}".strip())
+        return resp.get("data") or []

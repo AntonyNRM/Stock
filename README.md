@@ -151,6 +151,7 @@ data/, logs/           created at runtime, git-ignored
    - Every signal shows "How it connects": chart, own news, related companies and events → the stock → BUY / SELL / WAIT.
 4. **Database**
    - Everything is saved in `data/market.db` (SQLite). Tables: companies, relations, news, news_links, events, signals.
+   - For study only: `trade_oi`, `oi_bars` and `pcr_marks` hold the open interest and put-call ratio around each trade (`oi_recorder` in `config/settings.yaml`). They never affect which trades are picked.
    - `MarketDB.export_json()` dumps all tables to JSON, for moving to another database later.
    - Claude gets the same structured block for each signal.
 
