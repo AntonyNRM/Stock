@@ -166,6 +166,10 @@ live_quotes:                  # live prices on every tab (LTP, day change, bid/a
   seconds: 3                  # REST refresh while the market is open (Angel caps requests; 1 call/s max is enforced)
   closed_seconds: 300         # REST refresh for a closed exchange
 
+oi_recorder:                  # saves open interest + put-call ratio beside each trade (data/market.db); never used to pick trades
+  enabled: true
+  minutes: 5                  # between readings; no requests while a scan is running
+
 local_ai:                     # the "Engine: Local" choice in the top bar (runs on this Mac, no API credit)
   enabled: true
   ollama_url: http://localhost:11434
